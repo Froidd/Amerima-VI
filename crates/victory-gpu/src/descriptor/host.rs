@@ -671,6 +671,13 @@ impl HostHeap {
             };
             if self.sampler {
                 null_sampler(start);
+            } else if cfg!(feature = "diagnostics")
+                && std::env::var("VICTORY_NULL_VIEW").is_ok_and(|v| v == "buffer")
+            {
+                // Diagnostics: never-written slots as null raw buffers instead
+                // of null 2D textures, to tell whether a hang is a shader
+                // reading one as a buffer.
+                null_buffer_view(start);
             } else {
                 null_view(start);
             }
