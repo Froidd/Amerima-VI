@@ -370,6 +370,30 @@ struct Physical {
     pages: HashMap<usize, Slice>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
+    /// The same views by what they show: (section, index of the first
+    /// page in it, address) and the pages they hold. With the longest
+    /// view's pages so far, it finds the views that show given pages
+    /// ([`shown`]) without a walk over all of them: the title holds
+    /// tens of thousands, and every DirectStorage request asks.
+    by_page: BTreeMap<(usize, usize, usize), usize>,
+    longest: usize,
+}
+
+impl Physical {
+    /// Notes a view mapped at `base`.
+    fn insert(&mut self, base: usize, len: usize, slice: Slice) {
+        let pages = len.div_ceil(PAGE);
+        self.by_page.insert((slice.section.0 as usize, slice.index, base), pages);
+        self.longest = self.longest.max(pages);
+        self.views.insert(base, (len, slice));
+    }
+
+    /// Takes the view at `base` out.
+    fn remove(&mut self, base: usize) -> Option<(usize, Slice)> {
+        let (len, slice) = self.views.remove(&base)?;
+        self.by_page.remove(&(slice.section.0 as usize, slice.index, base));
+        Some((len, slice))
+    }
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -590,6 +614,97 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+/// The title addresses that show bytes `[offset, offset + len)` of `pages`
+/// (64 KiB each) right now, each with its length: none for pages mapped
+/// nowhere, several for bytes mapped more than once. Empty too if a page
+/// is unknown.
+pub(crate) fn shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let Some(runs) = runs(pages, offset, len) else {
+        return Vec::new();
+    };
+    let physical = physical();
+    let mut found = Vec::new();
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, n) in &runs {
+        let k = (n * PAGE - within).min(len - done);
+        // The run's bytes, counted from the start of its section.
+        let (from, to) = (slice.index * PAGE + within, slice.index * PAGE + within + k);
+        // The views of this section that begin before the run's end and
+        // no further before its start than the longest view is long.
+        let section = slice.section.0 as usize;
+        let first = (section, (from / PAGE).saturating_sub(physical.longest), 0);
+        let last = (section, to.div_ceil(PAGE), 0);
+        for (&(_, index, base), &pages) in physical.by_page.range(first..last) {
+            let start = index * PAGE;
+            let (a, b) = (from.max(start), to.min(start + pages * PAGE));
+            if a < b {
+                found.push((base + (a - start), b - a));
+            }
+        }
+        (within, done) = (0, done + k);
+    }
+    found
+}
+
+/// Bytes `[offset, offset + len)` of `pages` were written through a view
+/// of our own (a DirectStorage request with page destinations): the GPU
+/// side is told of every title address that shows them, as it is of a
+/// kernel read into title memory.
+///
+/// The GPU side takes a host copy of view memory and leaves the blocks it
+/// took read-only, to learn of the title's next write by the fault
+/// (`victory_gpu`'s `watch`). A write through another view of the same
+/// pages raises none, so a copy taken before the write kept what the pages
+/// held before. That was taken to concern textures only, and those to be
+/// found by their hash. The title maps the pages of what it
+/// streams first and has them filled afterwards: every such request of a
+/// run completed into pages mapped already (90,112 of 90,112, 12.7 GB,
+/// in seven minutes). A copy covers more than what a draw named (a window
+/// of 4 MiB, and one span per copy and submission), so the pages of a
+/// model still on its way were copied with a neighbour's, empty, and the
+/// model was then culled or drawn from nothing for good: in the room after
+/// the opening, the walls, floor and ceiling, and in other runs a body's
+/// torso. Textures picked by a computed index are uploaded once and kept
+/// the picture of whatever their memory held then.
+///
+/// After the write, not before it: a copy taken while the request decodes
+/// guards its blocks again, and what the request writes after that would
+/// be missed as before.
+/// `VICTORY_PAGE_WRITES=0` tells the GPU side nothing, as before.
+pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    use std::sync::atomic::AtomicU64;
+    /// Requests with page destinations; those with bytes mapped when they
+    /// completed; and those bytes.
+    static PAGE_WRITES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static TELL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_PAGE_WRITES").is_none_or(|v| v != "0"));
+    let shown = shown(pages, offset, len);
+    let writes = PAGE_WRITES[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if !shown.is_empty() {
+        PAGE_WRITES[1].fetch_add(1, Ordering::Relaxed);
+        PAGE_WRITES[2].fetch_add(shown.iter().map(|s| s.1 as u64).sum(), Ordering::Relaxed);
+    }
+    if writes.is_multiple_of(2048) {
+        let (views, longest) = {
+            let physical = physical();
+            (physical.views.len(), physical.longest)
+        };
+        tracing::info!(
+            requests = writes,
+            mapped = PAGE_WRITES[1].load(Ordering::Relaxed),
+            mapped_mb = PAGE_WRITES[2].load(Ordering::Relaxed) >> 20,
+            told = *TELL,
+            views,
+            longest,
+            "DirectStorage requests into physical pages so far, and those whose pages the title had mapped when they completed (and the views mapped now, the longest ever in pages)"
+        );
+    }
+    if *TELL {
+        for (at, n) in shown {
+            victory_gpu::kernel_will_write(at, n);
+        }
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -740,7 +855,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
+    physical.insert(base, len, slice);
     true
 }
 
@@ -815,7 +930,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = physical.remove(at) else {
             continue;
         };
         victory_gpu::title_memory_remapped(at, size);
@@ -1233,6 +1348,51 @@ mod tests {
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// Bytes of physical pages are found at every title address that
+    /// shows them, and nowhere when the pages are not mapped.
+    #[test]
+    fn written_pages_are_found_where_the_title_mapped_them() {
+        let pages = allocate(3);
+        // Not mapped yet.
+        assert_eq!(shown(&pages, 0, 3 * PAGE), vec![]);
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                3 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (a, b) = (reserve() as usize, reserve() as usize);
+        assert!(a != 0 && b != 0);
+        // All three at `a`; the last one again at `b + PAGE`.
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 3, pages.as_ptr()) as usize, a);
+        assert_eq!(
+            XMemMapPhysicalPages((b + PAGE) as *mut c_void, 1, pages[2..].as_ptr()) as usize,
+            b + PAGE
+        );
+        let sorted = |mut v: Vec<(usize, usize)>| {
+            v.sort_unstable();
+            v
+        };
+        // Bytes inside the first two pages: at `a` only, to the byte.
+        assert_eq!(shown(&pages, 5, PAGE), vec![(a + 5, PAGE)]);
+        // Bytes reaching into the third page: there, and at its second address.
+        let mut both = vec![(a + PAGE + 16, PAGE + 32), (b + PAGE, 48)];
+        both.sort_unstable();
+        assert_eq!(sorted(shown(&pages, PAGE + 16, PAGE + 32)), both);
+        // The pages named out of order are still found where they are.
+        assert_eq!(shown(&[pages[1]], 8, 16), vec![(a + PAGE + 8, 16)]);
+        // Unmapped again at `a`: only the second address is left.
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 3, std::ptr::null()) as usize, a);
+        assert_eq!(shown(&pages, 0, 3 * PAGE), vec![(b + PAGE, PAGE)]);
+        // An unknown page: nothing (the write itself fails).
+        assert_eq!(shown(&[0x10], 0, 16), vec![]);
+        assert_eq!(XMemMapPhysicalPages((b + PAGE) as *mut c_void, 1, std::ptr::null()) as usize, b + PAGE);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     /// `n` pages of one new allocation.

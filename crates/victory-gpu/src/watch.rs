@@ -14,11 +14,15 @@
 //! wholly uncommitted are skipped while they remain so; one query can
 //! confirm a whole region, including ordinary reservations between views.
 //!
-//! shortcut: writes into physical pages through another view (xmem's
-//! `write_physical`, DirectStorage's page destinations) are not seen at
-//! the guarded addresses; they go to the texture pool, whose textures are
-//! hashed, not guarded. A system call writing into a guarded block fails
-//! (none is known to).
+//! Writes into physical pages through another view raise no fault at the
+//! guarded addresses. The runtime's own (DirectStorage requests with page
+//! destinations, which is how the title fills every model and
+//! texture it streams, into pages it has mapped already) are told to us
+//! when they are done, for each address that shows the pages
+//! ([`writing`], from xmem's `pages_written`).
+//! shortcut: a write of the title's own through a second view of pages we
+//! guard at the first is not seen (none is known). A system call writing
+//! into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -578,7 +582,10 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
+/// reads into its own memory, and after it wrote physical pages through a
+/// view of its own, for each title address that shows them: the blocks are
+/// then written already, and a copy taken while they were being written is
+/// taken again.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
@@ -810,6 +817,55 @@ mod tests {
             )
         };
         title_memory_remapped(view, 2 * BLOCK);
+    }
+
+    /// A write through a second view of guarded pages raises no fault, so
+    /// the guarded address still counts as unwritten (how the runtime
+    /// fills pages for DirectStorage); told of it, the block is written.
+    #[test]
+    fn a_write_through_another_view_is_seen_once_told() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of two blocks, mapped twice read-write.
+        let (title, ours) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let views = [(); 2].map(|()| MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize);
+            CloseHandle(section);
+            (views[0], views[1])
+        };
+        assert!(title != 0 && ours != 0 && title != ours);
+        let blocks = |written: Option<Vec<usize>>| -> Vec<usize> {
+            written.unwrap().into_iter().map(|page| page - title / PAGE).collect()
+        };
+        // A copy takes both blocks: guarded and clean.
+        assert_eq!(blocks(guard(title, title + 2 * BLOCK)), [0, 1]);
+        assert_eq!(blocks(guard(title, title + 2 * BLOCK)), []);
+        // The runtime fills the second block through its own view.
+        // SAFETY: our second view of the same pages, read-write.
+        unsafe { ((ours + BLOCK + 40) as *mut u8).write_volatile(7) };
+        // SAFETY: the guarded view shows the byte.
+        assert_eq!(unsafe { ((title + BLOCK + 40) as *const u8).read_volatile() }, 7);
+        assert_eq!(blocks(guard(title, title + 2 * BLOCK)), [], "no fault, so nothing is seen");
+        // Told where the title sees those bytes: that block is taken again.
+        writing(title + BLOCK + 40, 1);
+        assert_eq!(blocks(guard(title, title + 2 * BLOCK)), [1]);
+        assert_eq!(blocks(guard(title, title + 2 * BLOCK)), []);
+        for view in [title, ours] {
+            title_memory_remapped(view, 2 * BLOCK);
+            // SAFETY: our views.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        }
     }
 
     #[test]
