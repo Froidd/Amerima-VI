@@ -796,6 +796,16 @@ pub(crate) fn dred_on() -> bool {
     })
 }
 
+/// Whether every noted command runs alone (`VICTORY_GPU_SERIAL`, with
+/// `VICTORY_D3D12_DRED`): a global UAV barrier before each, so a removed
+/// device's breadcrumbs name the one command that was running rather than
+/// the run of commands between two barriers. Slow: nothing overlaps.
+#[cfg(feature = "diagnostics")]
+fn serial() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dred_on() && std::env::var_os("VICTORY_GPU_SERIAL").is_some())
+}
+
 /// Whether each list of a submission runs and is timed on its own, slow
 /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
@@ -1613,6 +1623,10 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if dred_on() {
+            if serial() {
+                // SAFETY: an open list; a UAV barrier on no resource.
+                unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+            }
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
