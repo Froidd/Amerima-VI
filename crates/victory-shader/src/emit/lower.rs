@@ -5607,6 +5607,11 @@ impl<'a> Lower<'a> {
     /// dword 1 bits 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits
     /// 14-29 height - 1, dword 3 identity swizzle, last level at 16, type at
     /// 28, dword 4 depth or layers - 1; buffer dword 2 the record count).
+    /// The kind of view a handle needs comes from what uses the descriptor;
+    /// for a load nothing uses, from the host's table of view kinds by heap
+    /// slot ([`Self::slot_image_sizes`]), or for a buffer view at a constant
+    /// place of a table, its address and record count from the host
+    /// ([`Self::view_address`], [`Self::view_records`]).
     // shortcut: the base level reads 0 (the host view starts at its own
     // level 0, so sizes the code shifts by it come out right) and the other
     // dwords (addresses, formats, tiling) have no host value: reading them
