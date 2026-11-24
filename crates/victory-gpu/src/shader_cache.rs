@@ -24,6 +24,11 @@ use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
+/// The stack of a thread that translates: the translator recurses deeply
+/// on the largest programs (the world's mesh programs overflow the default
+/// 2 MiB). The pipeline workers and `victory precompile` use it.
+pub(crate) const TRANSLATOR_STACK: usize = 64 << 20;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 /// Where the containers the title asks for are kept for `victory
 /// precompile`: one file per container, named by its BLAKE3, beside the
@@ -183,10 +188,8 @@ pub fn precompile(jobs: usize) -> Option<(u64, u64, u64)> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1) {
-            // The translator recurses deeply on the largest programs, as
-            // the pipeline workers' stacks allow for.
             let _ = std::thread::Builder::new()
-                .stack_size(64 << 20)
+                .stack_size(TRANSLATOR_STACK)
                 .spawn_scoped(s, || {
                     while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if let Ok(container) = std::fs::read(path) {

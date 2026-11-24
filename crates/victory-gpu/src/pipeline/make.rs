@@ -314,6 +314,9 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // A worker translates the pipeline's programs: as much stack
+                // as `victory precompile` gives the same work.
+                .stack_size(crate::shader_cache::TRANSLATOR_STACK)
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
