@@ -1,8 +1,9 @@
 # Ray tracing in this fork: what the title does and what has been built
 
 Status, 2026-11-25: **nothing is lit by ray tracing yet.** Most of the
-machinery translates and is unit-tested; it has not yet run end to end in the
-game. Everything here is off by default.
+machinery translates and is unit-tested; the structure builder has run in the
+title (quarantined, on memory it could not all reach; see Known gaps), the
+rest has not run end to end. Everything here is off by default.
 
 ## What the title does
 
@@ -63,12 +64,32 @@ shaders and emulates the one instruction.
 
 ## Known gaps
 
-- With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few
-  of its pipelines are refused by the host (they still ask for 64-lane waves on
-  a 32-lane GPU) or do not translate.
+- Since 2026-11-25 all 53 builder programs the title creates translate for a
+  32-lane GPU. The last three (compute 39321a95223001ed, 77360df21e12ea43,
+  9fc111d3be79364f: a prefix sum over a group of 256 or 512 threads through
+  LDS) stopped at the `v_readfirstlane` that carries the sum of the earlier
+  waves' totals in a loop; that value is the same in every lane of the loop (an
+  LDS read at a scalar address), so the lane's own value is the console's
+  first lane's (`lane_uniform` in `emit/lower.rs`, tests in
+  `emit/prefix_tests.rs`).
+- So the builder now runs on an RTX 5080 (run `bvh-q1`, 2026-11-25, 420 s,
+  `VICTORY_BVH_BUILDER=1 VICTORY_BVH_QUARANTINE=1`): "the ray-tracing
+  structure builder runs: all of its programs have host pipelines
+  pipelines=53", no device removal, none of the 560-870 builder stages a frame
+  dropped before. But it runs on missing memory: within 10 s of its first
+  dispatch the directory of title memory by address had numbered all its
+  1,023 copies ("no number left for another copy; its pages read zeros"), and
+  from then to the end of the run shaders kept touching pages without a copy
+  (50 warnings, 16,676 pages; the first at 0x10000, a pointer read as zero).
+  The world ran at 0.2-0.4 fps (2.7-6.2 s a frame against 0.3-1.2 s with the
+  builder off: preparing 1.2-3.6 s, copying back 1.1-1.9 s), the cost of
+  bringing every numbered copy up to date around each such dispatch
+  (`memory.rs`). Not yet run without quarantine: the builder's results rest
+  on reads that gave zeros.
 - Five shadow-mask trace programs do not translate yet.
 - An access to a title page that has no host copy is lost (a read gives zero, a
-  store is dropped).
+  store is dropped), and there are at most 1,023 copies (`memory.rs`,
+  `COPIES`): the next thing the builder needs.
 - Not publicly documented, and assumed: the instruction's rounding, the order
   of two boxes entered at the same distance, and the result for a ray exactly
   through an edge.
