@@ -7,8 +7,9 @@ open tasks; this file has the habits.
 
 ## What this is
 
-Amerima-VI runs the Xbox Series build of Grand Theft Auto VI natively on
-Windows, from files the user supplies. The title's x86-64 code runs
+Amerima-VI runs an Xbox Series title natively on Windows, from files the
+user supplies. Following the fork this tree is based on, the tree does not
+name the title: say "the title" in comments, documents and commits. The title's x86-64 code runs
 unchanged in our process; we supply the platform under it (system API,
 Direct3D 12) and translate its console shader code (GFX10, AMD RDNA2) to
 DXIL when it creates pipelines. The tree is fxceless's victory-gta6, a fork
