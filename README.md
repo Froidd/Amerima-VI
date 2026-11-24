@@ -1,5 +1,7 @@
 # VIctory
 
+# Amerima DC: https://discord.gg/8turetW9qd
+
 Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
 the user supplies.
 
