@@ -8260,6 +8260,53 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 };
+                // A back edge is taken only below the iteration limit.
+                let back =
+                    |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // A loop the console closes with a wave-wide VCC test
+                // (`s_cbranch_vccz`/`vccnz`) leaves in every lane at once:
+                // when any active lane's bit is set (vccz), or once none is
+                // (vccnz). Structurisation gives each lane its own bit, which
+                // is the same only where the bit is the same in every lane;
+                // a lane whose bit never comes (a helper lane, or one with
+                // data a dropped pass left) would loop on alone to the
+                // iteration limit, nested loops multiplying it (pixel
+                // shaders running for seconds on an RTX 5080). The test
+                // stays the wave's: over the host's active lanes.
+                let vcc_test = self.x.p.blocks[b]
+                    .insts
+                    .last()
+                    .map(|i| i.name())
+                    .filter(|n| matches!(*n, "s_cbranch_vccz" | "s_cbranch_vccnz"));
+                let (cond, taken, not_taken) = match vcc_test {
+                    Some(name) if back(self, taken) || back(self, not_taken) => {
+                        let lane = self
+                            .boolean(when, self.cur)
+                            .map_err(|w| unsupported(offset, w))?;
+                        let i1 = self.s.t.i1;
+                        let c = self.cur;
+                        let wave = if name == "s_cbranch_vccz" {
+                            // Taken while no lane has VCC: the lane's own
+                            // "not taken" is its VCC bit.
+                            // (Negated by selects, not `xor`: see below.)
+                            let (t, f) = (self.s.m.bool(true), self.s.m.bool(false));
+                            let bit = self.s.m.select(c, lane, f, t);
+                            let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[bit]);
+                            self.s.m.select(c, any, f, t)
+                        } else {
+                            self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[lane])
+                        };
+                        self.s.flags |= flags::WAVE_OPS;
+                        let (orig_taken, orig_not) = match self.x.st.exits[b] {
+                            LaneExit::Branch {
+                                taken, not_taken, ..
+                            } => (taken, not_taken),
+                            _ => unreachable!("a branch"),
+                        };
+                        (wave, orig_taken, orig_not)
+                    }
+                    _ => (cond, taken, not_taken),
+                };
                 self.branch_term(b, cond, taken, not_taken)
             }
             LaneExit::End => {
