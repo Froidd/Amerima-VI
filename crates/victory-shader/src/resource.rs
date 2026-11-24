@@ -12,6 +12,8 @@
 //! memory address is traced through the SSA values back to those
 //! parameters, by data flow: copies, phis that agree, and additions.
 
+use std::collections::HashMap;
+
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -167,8 +169,26 @@ pub struct Resources {
     /// User SGPRs holding root parameters: value on entry, layout index,
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
+    /// Scalar loads from the user-data spill table (see [`SPILL_FIRST`]):
+    /// the dwords they write are root parameters' ([`Self::params`]), so
+    /// the loads themselves read nothing.
+    pub spills: Vec<Site>,
     pub waterfall: Waterfall,
 }
+
+/// The first user-data dword that is not in an SGPR. A root signature with
+/// more user data than the user SGPRs hold keeps the rest in a table in
+/// memory, the spill table, whose address the hardware puts in two user
+/// SGPRs that are no root parameter (40 bits: the code masks the high
+/// half with 0xff). The program loads the dwords it needs with
+/// `s_load_dword*` at constant offsets: dword n of the table is user-data
+/// dword `SPILL_FIRST + n`, as the layout numbers it.
+pub const SPILL_FIRST: u32 = 16;
+
+/// The pseudo register of a spilled user-data dword among the tracer's
+/// inputs: `Reg::S(SPILL_REG + n)` for dword n of the spill table.
+/// (Operand codes from 128 on are constants, never registers.)
+const SPILL_REG: u8 = 128;
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
 /// reads the first active lane's descriptor with `v_readfirstlane_b32`,
@@ -213,6 +233,17 @@ pub fn track(
             .collect(),
         ..Resources::default()
     };
+    // What the spill table's loads write, each a root parameter's dword.
+    let mut spilled: Vec<_> = t.spills.iter().collect();
+    spilled.sort_unstable();
+    for (&site, values) in spilled {
+        out.spills.push(site);
+        for &v in values {
+            let reg = t.inputs[v.0 as usize].expect("marked with the spill");
+            let (param, dword) = t.param_of(reg).expect("checked with the spill");
+            out.params.push((v, param, dword));
+        }
+    }
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
@@ -256,6 +287,7 @@ pub fn track(
                 Fields::Smem { base, .. } if inst.name().starts_with("s_buffer_") => {
                     descriptor(base, Role::Resource)?;
                 }
+                Fields::Smem { .. } if t.spills.contains_key(&site) => {}
                 Fields::Smem {
                     base,
                     offset,
@@ -355,6 +387,15 @@ struct Tracer<'a> {
     /// Register per input value.
     inputs: Vec<Option<Reg>>,
     origin: Vec<Term>,
+    /// Loads from the spill table ([`SPILL_FIRST`]) and the values they
+    /// write: those count as inputs ([`Self::inputs`], with a pseudo
+    /// register) and have no defining instruction.
+    spills: HashMap<Site, Vec<Value>>,
+    /// A value a spill load writes whose dword an earlier load already
+    /// gave: that load's value, the origin of both.
+    canon: HashMap<Value, Value>,
+    /// The program's inputs and one value per spilled dword it loads.
+    entry: Vec<(Reg, Value)>,
     /// Per value: made from an `s_getpc_b64` (through any instruction or
     /// phi that reads one that is).
     from_code: Vec<bool>,
@@ -446,12 +487,124 @@ impl<'a> Tracer<'a> {
             phis,
             inputs,
             origin: Vec::new(),
+            spills: HashMap::new(),
+            canon: HashMap::new(),
+            entry: p.inputs.clone(),
             from_code,
             lanes,
             rpo,
         };
         t.origin = t.propagate_copies(n)?;
+        if t.find_spills() {
+            // Again with the spilled dwords as inputs.
+            t.origin = t.propagate_copies(n)?;
+        }
         Ok(t)
+    }
+
+    /// Marks the loads from the spill table ([`SPILL_FIRST`]): an
+    /// `s_load_dword*` at a constant offset from two input SGPRs that are no
+    /// root parameter, whose dwords the layout gives to root parameters.
+    /// True if there are any.
+    fn find_spills(&mut self) -> bool {
+        if !self
+            .layout
+            .iter()
+            .any(|p| u32::from(p.user_data) >= SPILL_FIRST)
+        {
+            return false;
+        }
+        let mut found = Vec::new();
+        for (b, block) in self.p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let Fields::Smem {
+                    data: Some(Operand::Scalar { code: dst, .. }),
+                    base: Operand::Scalar { code, .. },
+                    offset,
+                    soffset,
+                    ..
+                } = inst.fields
+                else {
+                    continue;
+                };
+                let count = match inst.name().strip_prefix("s_load_dword") {
+                    Some("") => 1u32,
+                    Some("x2") => 2,
+                    Some("x4") => 4,
+                    Some("x8") => 8,
+                    Some("x16") => 16,
+                    _ => continue,
+                };
+                if self.term(inst, &soffset) != Some(Term::Const(0)) {
+                    continue;
+                }
+                let word = |k| inst.read(Reg::S(code + k)).map(|v| self.origin(v));
+                let (Some(Term::Value(lo)), Some(hi)) = (word(0), word(1)) else {
+                    continue;
+                };
+                let Some(Reg::S(a)) = self.inputs[lo.0 as usize] else {
+                    continue;
+                };
+                // Two of the user SGPRs, and no root parameter.
+                let user = self.stage.user_sgpr(0)..self.stage.user_sgpr(SPILL_FIRST as u8) - 1;
+                if !user.contains(&a) || self.param_of(Reg::S(a)).is_some() {
+                    continue;
+                }
+                // The next SGPR on entry, whole or its low byte.
+                let next = |t: Term| {
+                    matches!(t, Term::Value(h) if self.inputs[h.0 as usize] == Some(Reg::S(a + 1)))
+                };
+                let masked = |t: Term| {
+                    let Term::Value(h) = t else { return false };
+                    self.sop2(h, &["s_and_b32"]).is_some_and(|(_, [x, y])| {
+                        let byte = Term::Const(0xFF);
+                        next(x) && y == byte || next(y) && x == byte
+                    })
+                };
+                if !(next(hi) || masked(hi)) || offset < 0 || offset % 4 != 0 {
+                    continue;
+                }
+                let first = SPILL_FIRST + offset as u32 / 4;
+                let values: Option<Vec<Value>> = (0..count)
+                    .map(|j| {
+                        self.spilled_param(first + j)?;
+                        inst.write(Reg::S(dst + j as u8))
+                    })
+                    .collect();
+                if let Some(values) = values {
+                    found.push(((b, i), first, values));
+                }
+            }
+        }
+        for (site, first, values) in &found {
+            for (j, &v) in values.iter().enumerate() {
+                let reg = Reg::S(SPILL_REG + (first + j as u32 - SPILL_FIRST) as u8);
+                self.inputs[v.0 as usize] = Some(reg);
+                self.defs[v.0 as usize] = None;
+                match self.entry.iter().find(|e| e.0 == reg) {
+                    Some(&(_, first)) => {
+                        self.canon.insert(v, first);
+                    }
+                    None => self.entry.push((reg, v)),
+                }
+            }
+            self.spills.insert(*site, values.clone());
+        }
+        !found.is_empty()
+    }
+
+    /// The layout index of the root parameter holding user-data dword
+    /// `index` of the spill table's part ([`SPILL_FIRST`] on), and the
+    /// dword within it.
+    fn spilled_param(&self, index: u32) -> Option<(usize, u32)> {
+        if index - SPILL_FIRST >= u32::from(SPILL_REG) {
+            return None;
+        }
+        self.layout.iter().enumerate().find_map(|(i, p)| {
+            let first = u32::from(p.user_data);
+            (first >= SPILL_FIRST && index >= first && index - first < p.sgprs)
+                .then(|| (i, index - first))
+        })
     }
 
     /// Optimistic copy propagation: a move's result is its source's
@@ -486,7 +639,7 @@ impl<'a> Tracer<'a> {
                         let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
+                            None => Some(Term::Value(*self.canon.get(&v).unwrap_or(&v))),
                         };
                         if new.is_some() && new != o[v.0 as usize] {
                             o[v.0 as usize] = new;
@@ -540,7 +693,15 @@ impl<'a> Tracer<'a> {
     /// Layout index and dword of the root parameter `reg` holds on entry.
     fn param_of(&self, reg: Reg) -> Option<(usize, u32)> {
         let Reg::S(code) = reg else { return None };
+        if code >= SPILL_REG {
+            return self.spilled_param(SPILL_FIRST + u32::from(code - SPILL_REG));
+        }
         self.layout.iter().enumerate().find_map(|(i, p)| {
+            // (Not a parameter in the spill table: an SGPR of that number
+            // holds something else.)
+            if u32::from(p.user_data) >= SPILL_FIRST {
+                return None;
+            }
             let first = self.stage.user_sgpr(p.user_data);
             let dword = u32::from(code).checked_sub(first.into())?;
             (dword < p.sgprs).then_some((i, dword))
@@ -752,14 +913,17 @@ impl<'a> Tracer<'a> {
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
-        let (param, _) = self
+        let (param, dword) = self
             .param_of(reg)
             .ok_or("an address not from a root parameter")?;
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
             RootType::Descriptor => {
-                let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
-                let input = self.p.inputs.iter().find(|i| i.0 == high);
+                // The parameter's second dword, in an SGPR or spilled as
+                // its first is.
+                let Reg::S(code) = reg else { unreachable!() };
+                let high = Reg::S(code - dword as u8 + 1);
+                let input = self.entry.iter().find(|i| i.0 == high);
                 Some(input.ok_or("a root descriptor without its high half")?.1)
             }
             _ => return Err("an address from a root parameter that is no address"),
@@ -2138,6 +2302,51 @@ pub(crate) mod tests {
                 what: "a descriptor changed after loading"
             }
         );
+    }
+
+    /// User data past the SGPRs: the spill table's address is in s0 and
+    /// the low byte of s1, and its dwords are the root parameters the
+    /// layout numbers from 16 on. Dword 2 of the table is loaded twice.
+    #[test]
+    fn spill_table_loads_are_root_parameters() {
+        let code: Vec<u8> = [
+            0x8703_FF01,
+            0x0000_00FF, // s_and_b32 s3, s1, 0xff
+            0xBE82_0300, // s_mov_b32 s2, s0
+            0xF408_0201,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], null
+            0xF400_0301,
+            0xFA00_0008, // s_load_dword s12, s[2:3], 8
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [param(Constants, 16, 2), param(Table, 18, 1), param(Constants, 19, 1)];
+        let r = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap();
+        assert_eq!(r.spills, [(0, 2), (0, 3)]);
+        assert!(r.scalar.is_empty());
+        let params: Vec<(usize, u32)> = r.params.iter().map(|&(_, p, d)| (p, d)).collect();
+        assert_eq!(params, [(0, 0), (0, 1), (1, 0), (2, 0), (1, 0)]);
+        // A table dword no parameter holds: the load is no spill load, and
+        // an SGPR that is no root parameter is no address.
+        let err = track(&p, &layout[..2], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 12,
+                what: "an address in an SGPR that is no root parameter"
+            }
+        );
+        // In SGPRs 16 and up the program holds its own values: no root
+        // parameter numbered there is read from them.
+        let own: Vec<u8> = [0xF400_0408, 0xFA00_0000, S_ENDPGM] // s_load_dword s16, s[16:17]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect();
+        let p = crate::ir::build(&own, false, 256).unwrap();
+        assert!(track(&p, &[param(Table, 16, 1)], HwStage::Cs, lanes(&p).as_ref()).is_err());
     }
 
     #[test]

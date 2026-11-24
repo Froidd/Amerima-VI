@@ -3682,6 +3682,11 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        if self.x.res.spills.contains(&site) {
+            // User data from the spill table: each dword is loaded where it
+            // is first read, as a root parameter's (`get`).
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
