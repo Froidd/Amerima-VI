@@ -85,6 +85,8 @@ pub mod address_map;
 mod bitcode;
 #[cfg(test)]
 mod bvh_tests;
+#[cfg(all(test, windows))]
+mod code_table_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;

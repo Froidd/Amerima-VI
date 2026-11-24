@@ -31,11 +31,21 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    /// Subtracted from `dynamic`: the part of `offset` it already holds
+    /// (see [`CODE`]); 0 otherwise.
+    pub held: u32,
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
 /// compiler appends after the code and reads through `s_getpc_b64`; the
 /// offset is then the byte offset in the code.
+///
+/// An address the program computes whole, from `s_getpc_b64` on, in VGPRs
+/// and back to SGPRs (`v_readfirstlane_b32`, the first lane's index): the
+/// emitter lowers `s_getpc_b64` to the next instruction's byte offset, so
+/// the dynamic term is the byte offset itself; `held` is its constant part
+/// (`s_getpc_b64`'s plus the additions'), kept in `offset` too so the
+/// table's extent stays known.
 pub const CODE: usize = usize::MAX;
 
 /// [`Address::param`] of an address only known when the program runs: a
@@ -63,13 +73,17 @@ fn runtime_address(why: &str) -> bool {
 }
 
 /// The address of a memory access, or [`GLOBAL`] when [`runtime_address`]
-/// says why it has none.
-fn or_global(a: Result<Address, &'static str>) -> Result<Address, &'static str> {
+/// says why it has none. Not when the access `reads_code`, a value made
+/// from `s_getpc_b64`: the emitter lowers that to an offset in the code
+/// (see [`CODE`]), which is no address in title memory, so a code address
+/// the tracker cannot prove stays a refusal.
+fn or_global(a: Result<Address, &'static str>, reads_code: bool) -> Result<Address, &'static str> {
     match a {
-        Err(why) if runtime_address(why) => Ok(Address {
+        Err(why) if runtime_address(why) && !reads_code => Ok(Address {
             param: GLOBAL,
             offset: 0,
             dynamic: None,
+            held: 0,
         }),
         a => a,
     }
@@ -249,7 +263,8 @@ pub fn track(
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
                     let address =
-                        or_global(t.smem_address(inst, base, *offset, soffset)).map_err(fail)?;
+                        or_global(t.smem_address(inst, base, *offset, soffset), t.reads_code(inst))
+                            .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
                 Fields::Flat {
@@ -259,8 +274,11 @@ pub fn track(
                     ..
                 } if inst.name().starts_with("global_") => {
                     let address =
-                        or_global(t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset))
-                            .map_err(fail)?;
+                        or_global(
+                            t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset),
+                            t.reads_code(inst),
+                        )
+                        .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
                 _ => {}
@@ -337,6 +355,9 @@ struct Tracer<'a> {
     /// Register per input value.
     inputs: Vec<Option<Reg>>,
     origin: Vec<Term>,
+    /// Per value: made from an `s_getpc_b64` (through any instruction or
+    /// phi that reads one that is).
+    from_code: Vec<bool>,
     lanes: Option<&'a Structured>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
@@ -384,6 +405,32 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let mut from_code = vec![false; n];
+        loop {
+            let mut grew = false;
+            let mut mark = |v: Value, from_code: &mut Vec<bool>| {
+                grew |= !std::mem::replace(&mut from_code[v.0 as usize], true);
+            };
+            for block in &p.blocks {
+                for phi in &block.phis {
+                    if phi.args.iter().any(|a| from_code[a.0 as usize]) {
+                        mark(phi.value, &mut from_code);
+                    }
+                }
+                for inst in &block.insts {
+                    if inst.name() == "s_getpc_b64"
+                        || inst.reads.iter().any(|r| from_code[r.1.0 as usize])
+                    {
+                        for &(_, v) in &inst.writes {
+                            mark(v, &mut from_code);
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         let mut rpo = vec![usize::MAX; p.blocks.len()];
         for (n, b) in crate::ir::reverse_postorder(&p.blocks)
             .into_iter()
@@ -399,6 +446,7 @@ impl<'a> Tracer<'a> {
             phis,
             inputs,
             origin: Vec::new(),
+            from_code,
             lanes,
             rpo,
         };
@@ -467,6 +515,11 @@ impl<'a> Tracer<'a> {
 
     fn def(&self, v: Value) -> Option<&'a Inst> {
         self.defs[v.0 as usize].map(|s| self.inst(s))
+    }
+
+    /// `inst` reads a value made from an `s_getpc_b64`.
+    fn reads_code(&self, inst: &Inst) -> bool {
+        inst.reads.iter().any(|r| self.from_code[r.1.0 as usize])
     }
 
     fn origin(&self, v: Value) -> Term {
@@ -672,6 +725,16 @@ impl<'a> Tracer<'a> {
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
+        if let (None, Term::Value(v)) = (s.base, lo)
+            && let Some(held) = self.whole_code(lo, hi, 0)
+        {
+            return Ok(Address {
+                param: CODE,
+                offset: held.wrapping_add(extra.offset),
+                dynamic: Some(v),
+                held,
+            });
+        }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
@@ -685,6 +748,7 @@ impl<'a> Tracer<'a> {
                     .wrapping_add(s.offset)
                     .wrapping_add(extra.offset),
                 dynamic: s.dynamic.or(extra.dynamic),
+                held: 0,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -712,7 +776,41 @@ impl<'a> Tracer<'a> {
             param,
             offset: s.offset.wrapping_add(extra.offset),
             dynamic: s.dynamic.or(extra.dynamic),
+            held: 0,
         })
+    }
+
+    /// The constant part of a code address the program computes whole (see
+    /// [`CODE`]): `lo` and `hi` hold an `s_getpc_b64` plus additions, read
+    /// back from the first lane (`v_readfirstlane_b32` of each half) or
+    /// joined by phis each of whose arguments is one; the least of those.
+    fn whole_code(&self, lo: Term, hi: Term, depth: usize) -> Option<u32> {
+        if depth > MAX_JOINS {
+            return None;
+        }
+        let s = self.sum(lo);
+        if let Some(pc) = s.base.and_then(|b| self.getpc(b)) {
+            let high = pc.writes.get(1).map(|w| w.1);
+            return (self.high_half(hi, high) || high.is_some_and(|h| self.carried(hi, h)))
+                .then(|| (pc.machine.offset as u32 + 4).wrapping_add(s.offset));
+        }
+        let (Term::Value(l), Term::Value(h)) = (lo, hi) else {
+            return None;
+        };
+        if let (Some(x), Some(y)) = (self.first_lane_source(l), self.first_lane_source(h)) {
+            return self.whole_code(self.vorigin(x), self.vorigin(y), depth + 1);
+        }
+        let ((bl, il), (bh, ih)) = (self.phis[l.0 as usize]?, self.phis[h.0 as usize]?);
+        if bl != bh {
+            return None;
+        }
+        let phis = &self.p.blocks[bl].phis;
+        phis[il]
+            .args
+            .iter()
+            .zip(&phis[ih].args)
+            .map(|(&a, &b)| self.whole_code(self.vorigin(a), self.vorigin(b), depth + 1))
+            .try_fold(u32::MAX, |least, f| Some(least.min(f?)))
     }
 
     /// `hi` is `high` (0 for a table), possibly plus a carry.
@@ -1802,6 +1900,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            held: 0,
         }
     }
 
@@ -2054,6 +2153,95 @@ pub(crate) mod tests {
             ShaderError::Unsupported {
                 offset: 0,
                 what: "an address in an SGPR that is no root parameter"
+            }
+        );
+    }
+
+    /// A code address computed whole: one path computes it in VGPRs and
+    /// reads it back from the first lane, the other in SGPRs from its own
+    /// `s_getpc_b64`; the load reads the join's value.
+    #[test]
+    fn code_addresses_from_the_first_lane_and_joined_are_traced_whole() {
+        let code: Vec<u8> = [
+            0xBF06_8006, // 0: s_cmp_eq_u32 s6, 0
+            0xBF85_000A, // 4: s_cbranch_scc1 48
+            0xBE80_1F00, // 8: s_getpc_b64 s[0:1] (12)
+            0x8000_FF00,
+            64,          // 12: s_add_u32 s0, s0, 64 (76)
+            0x8201_8001, // 20: s_addc_u32 s1, s1, 0
+            0xD70F_6A01,
+            0x0000_0100, // 24: v_add_co_u32 v1, vcc_lo, v0, s0
+            0x5004_0601, // 32: v_add_co_ci_u32 v2, vcc_lo, s1, v3, vcc_lo
+            0x7E04_0501, // 36: v_readfirstlane_b32 s2, v1
+            0x7E06_0502, // 40: v_readfirstlane_b32 s3, v2
+            0xBF82_0004, // 44: s_branch 64
+            0xBE82_1F00, // 48: s_getpc_b64 s[2:3] (52)
+            0x8002_FF02,
+            28,          // 52: s_add_u32 s2, s2, 28 (80)
+            0x8203_8003, // 60: s_addc_u32 s3, s3, 0
+            0xF400_0301,
+            0xFA00_0000, // 64: s_load_dword s12, s[2:3], null
+            S_ENDPGM,    // 72
+            0,           // 76: the table
+            0,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let r = track(&p, &[], HwStage::Cs, lanes(&p).as_ref()).unwrap();
+        let (b, i) = p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, k)| {
+                let i = k.insts.iter().position(|i| i.name() == "s_load_dword")?;
+                Some((b, i))
+            })
+            .unwrap();
+        let joined = p.blocks[b].insts[i].read(Reg::S(2));
+        assert!(p.blocks[b].phis.iter().any(|phi| Some(phi.value) == joined));
+        // The byte is the join's value; 76, the lesser of 76 and 80, its floor.
+        assert_eq!(
+            r.scalar,
+            [(
+                (b, i),
+                Address {
+                    param: CODE,
+                    offset: 76,
+                    dynamic: joined,
+                    held: 76,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_code_address_whose_high_half_is_not_the_codes_fails() {
+        // As above with s3 read back from v4, which holds no address.
+        let code: Vec<u8> = [
+            0xBE80_1F00, // s_getpc_b64 s[0:1]
+            0x8000_FF00,
+            64,          // s_add_u32 s0, s0, 64
+            0x8201_8001, // s_addc_u32 s1, s1, 0
+            0xD70F_6A01,
+            0x0000_0100, // v_add_co_u32 v1, vcc_lo, v0, s0
+            0x7E04_0501, // v_readfirstlane_b32 s2, v1
+            0x7E06_0504, // v_readfirstlane_b32 s3, v4
+            0xF400_0301,
+            0xFA00_0000, // s_load_dword s12, s[2:3], null
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &[], HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 32,
+                what: "an address not from a root parameter"
             }
         );
     }

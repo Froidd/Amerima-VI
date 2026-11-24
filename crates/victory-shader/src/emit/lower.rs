@@ -993,8 +993,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
-            let d = self.i32_of(d)?;
+        if let Some(d) = self.dynamic_term(&a)? {
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
         let h = if a.param == CODE {
@@ -3368,6 +3367,15 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(b));
                     Ok(())
                 }
+                "s_getpc_b64" => {
+                    // The code as if at address 0: the next instruction's
+                    // byte offset (see `resource::CODE`).
+                    let next = self.s.m.i32(inst.machine.offset as u32 + 4);
+                    let z = self.s.m.i32(0);
+                    self.set(lo, Val::I32(next));
+                    self.set(hi, Val::I32(z));
+                    Ok(())
+                }
                 "s_cselect_b64" => {
                     let cond = self.scc_in(inst)?;
                     for (h, v) in [(0, lo), (1, hi)] {
@@ -4036,8 +4044,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
-            let d = self.i32_of(d)?;
+        if let Some(d) = self.dynamic_term(&a)? {
             addr = self.s.m.bin(c, Bin::Add, addr, d);
         }
         for k in 0..count {
@@ -4235,14 +4242,22 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let x = self.dynamic_term(address)?;
                 Ok((address.offset, x))
             }
             _ => Ok((0, None)),
         }
+    }
+
+    /// An address's computed term, less the constant part it holds.
+    fn dynamic_term(&mut self, a: &Address) -> Result<Option<V>, Why> {
+        let Some(d) = a.dynamic else { return Ok(None) };
+        let d = self.i32_of(d)?;
+        if a.held == 0 {
+            return Ok(Some(d));
+        }
+        let held = self.s.m.i32(a.held);
+        Ok(Some(self.s.m.bin(self.cur, Bin::Sub, d, held)))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
