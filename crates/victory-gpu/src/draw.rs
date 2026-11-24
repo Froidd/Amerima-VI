@@ -696,6 +696,15 @@ impl State {
                 _ => 0,
             };
         }
+        if kind == victory_shader::emit::USER_VIEW_RECORDS {
+            // The record count of the buffer view at that dword of the table.
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                    .and_then(|view| crate::descriptor::host::buffer_records(&view))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;

@@ -1533,6 +1533,32 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
+/// The record count of the console's descriptor of buffer view `view` (its dword 2,
+/// `victory_shader::emit::USER_VIEW_RECORDS`): elements of a structured or typed view,
+/// bytes of a raw one (whose descriptor has no stride); `None` for anything else.
+pub(crate) fn buffer_records(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    // SAFETY: buffer views' union members.
+    let (count, stride, raw) = unsafe {
+        if unordered {
+            let b = uav_desc(words).Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+        } else {
+            let b = srv_desc(words).Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+        }
+    };
+    Some(if raw && stride == 0 { count.saturating_mul(4) } else { count })
+}
+
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
     // SAFETY: a buffer view's union member.
@@ -2264,6 +2290,35 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A buffer view's record count is the console descriptor's: elements of a structured
+    /// or typed view, bytes of a raw one; the kind of a texture view is its dimension's.
+    #[test]
+    fn buffer_records_and_view_kinds_follow_the_view_description() {
+        // D3D12_SHADER_RESOURCE_VIEW_DESC as words: format, dimension, mapping, pad, first
+        // element (2), elements, stride, flags, pad
+        let buffer = |format: u32, count: u32, stride: u32, raw: bool| {
+            [format, 1, 0x1688, 0, 7, 0, count, stride, u32::from(raw), 0]
+        };
+        let records = |d| buffer_records(&View::Shader(0, Some(d)));
+        assert_eq!(records(buffer(0, 100, 16, false)), Some(100));
+        assert_eq!(records(buffer(1, 100, 0, true)), Some(400));
+        assert_eq!(records(buffer(41, 100, 0, false)), Some(100));
+        // unordered access views: the same words up to the flags (a counter offset first)
+        let uav = [0, 1, 7, 0, 100, 16, 0, 0, 0, 0];
+        assert_eq!(buffer_records(&View::Unordered(0, 0, Some(uav))), Some(100));
+        let raw_uav = [1, 1, 7, 0, 100, 0, 0, 0, 1, 0];
+        assert_eq!(buffer_records(&View::Unordered(0, 0, Some(raw_uav))), Some(400));
+        // a 2D texture view: no record count, kind 2
+        let texture = [2, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+        assert_eq!(buffer_records(&View::Shader(0, Some(texture))), None);
+        assert_eq!(view_kind(&View::Shader(0, Some(texture))), 2);
+        assert_eq!(view_kind(&View::Shader(0, Some(buffer(0, 1, 16, false)))), 0);
+        assert_eq!(
+            view_kind(&View::Unordered(0, 0, Some([2, 5, 0, 0, 0, 0, 0, 0, 0, 0]))),
+            7 | victory_shader::emit::SLOT_KIND_UAV
+        );
+    }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.

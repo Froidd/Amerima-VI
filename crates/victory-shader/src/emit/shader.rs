@@ -108,6 +108,13 @@ pub const USER_MEMORY_BASE: u32 = 0x100;
 /// its bits from 32 up. (Console code reads the address out of a buffer
 /// descriptor and uses it as a pointer.)
 pub const USER_VIEW_ADDRESS: u32 = 0x101;
+/// `RootType::Other` code of a user-data dword the host computes: the record
+/// count of the console's descriptor of the buffer view at dword `dword` of
+/// the descriptor table of root parameter `slot` (its dword 2: elements of a
+/// structured or typed view, bytes of a raw one), from the title's view
+/// description. (Console code reads it out of a descriptor nothing uses, to
+/// test whether a buffer is empty.)
+pub const USER_VIEW_RECORDS: u32 = 0x104;
 /// `RootType::Other` code of a user-data dword the host computes: the
 /// bytes (0 to 15) by which the raw view the host binds for the root view
 /// of root parameter `slot` begins before the title's address. A raw view

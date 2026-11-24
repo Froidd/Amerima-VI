@@ -2699,6 +2699,23 @@ impl<'a> Lower<'a> {
     /// up; code that takes the address masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
         use super::shader::USER_VIEW_ADDRESS;
+        let (slot, dword) = self.table_buffer_view(site)?;
+        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), slot, dword);
+        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), slot, dword);
+        Some((lo, hi))
+    }
+
+    /// The record count of the buffer view the scalar load at `site` reads the
+    /// descriptor of, as [`Self::view_address`] finds it (`USER_VIEW_RECORDS`).
+    fn view_records(&mut self, site: Site) -> Option<V> {
+        let (slot, dword) = self.table_buffer_view(site)?;
+        Some(self.host_word(RootType::Other(super::shader::USER_VIEW_RECORDS), slot, dword))
+    }
+
+    /// The root parameter slot and table dword of the buffer view (a used-resource
+    /// entry of four dwords) whose descriptor the scalar load at `site` reads from a
+    /// constant place of a descriptor table.
+    fn table_buffer_view(&self, site: Site) -> Option<(u8, u32)> {
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
@@ -2719,9 +2736,7 @@ impl<'a> Lower<'a> {
         if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
             return None;
         }
-        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
-        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
+        Some((rp.slot, dword))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -5597,7 +5612,6 @@ impl<'a> Lower<'a> {
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -5678,24 +5692,23 @@ impl<'a> Lower<'a> {
                 return Err("a sampler's descriptor read as data");
             }
             // A buffer view the code only takes the address of, to walk
-            // the memory behind it (a ray-tracing structure): the address
-            // from the host, the other dwords have no value.
+            // the memory behind it (a ray-tracing structure), or the record
+            // count of, to skip an empty buffer: both from the host, the
+            // other dwords have no value.
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
             {
-                for k in 0..count {
-                    let reg = Reg::S(code + k as u8);
-                    match k {
-                        0 => self.write(inst, reg, lo, None),
-                        1 => self.write(inst, reg, hi, None),
-                        _ => {
-                            if let Some(v) = inst.write(reg) {
-                                self.vals.insert(v, Val::Missing(OTHER));
-                                self.stale.insert(v);
-                            }
-                        }
-                    }
+                // (the count only where something reads it: a host word each program
+                // would otherwise carry)
+                let read = inst.write(Reg::S(code + 2)).is_some_and(|v| {
+                    let mut insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+                    insts.any(|u| u.reads.iter().any(|r| r.1 == v))
+                });
+                let mut words = vec![(0, lo), (1, hi)];
+                if read && let Some(records) = self.view_records(site) {
+                    words.push((2, records));
                 }
+                self.write_descriptor_words(inst, code, count, 0, &words);
                 return Ok(());
             }
             // A view picked from the heap that nothing here uses as a descriptor: the host's

@@ -235,3 +235,116 @@ fn slot_kinds_name_each_texture_view_dimension_and_nothing_else() {
     assert_eq!(uav, [0, 1 | u, 6 | u, 2 | u, 7 | u, 3 | u, 8 | u, 4 | u]);
     assert_eq!(slot_kind(0, false), 0);
 }
+
+/// One thread: the UAV at table dword 0 into s[8:11], the descriptor of the buffer view at
+/// table dword 8 (nothing uses it) into s[12:15], and its dword `read` stored to dword 0.
+fn table_program(read: u8) -> NativeProgram {
+    let words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
+        125 << 25 | 0x20,                   // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F,                        // s_waitcnt lgkmcnt(0)
+        0x7E00_0200 | u32::from(12 + read), // v_mov_b32 v0, s(12 + read)
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let entry = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 16,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![entry(ResourceType::Uav, 0), entry(ResourceType::Srv, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+#[test]
+fn a_table_buffers_record_count_read_as_a_number_comes_from_the_host() {
+    use super::{USER_VIEW_ADDRESS, USER_VIEW_RECORDS};
+    // dword 3 (formats) has no value
+    match lowered(&table_program(3)) {
+        Err(ShaderError::Unsupported { what, .. }) => {
+            assert_eq!(what, "a descriptor's address or format read as data");
+        }
+        other => panic!("dword 3 read as a number: {:?}", other.map(|_| ())),
+    }
+    let shader = lowered(&table_program(2)).expect("lower");
+    let asks = |kind| {
+        shader
+            .user_data
+            .iter()
+            .any(|u| u.root == RootType::Other(kind) && u.slot == 1 && u.dword == 8)
+    };
+    assert!(asks(USER_VIEW_RECORDS), "{:?}", shader.user_data);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // the host's word, whatever it is, is what dword 2 holds
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    for records in [0u32, 1, 0x1234_5678, u32::MAX] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::Other(k) if k == USER_VIEW_RECORDS => records,
+                RootType::Other(k) if k == USER_VIEW_ADDRESS || k == USER_VIEW_ADDRESS + 1 => 0,
+                RootType::Table | RootType::Constants => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        assert_eq!(out[0][0], records);
+    }
+}
