@@ -102,6 +102,8 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod wave_local_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -392,7 +394,7 @@ pub fn emit(
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err((offset, what)) => {
                 if why {
                     eprintln!("WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}");

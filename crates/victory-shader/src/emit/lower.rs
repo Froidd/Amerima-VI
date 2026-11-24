@@ -252,6 +252,11 @@ struct Lower<'a> {
     /// With `local`: every mask read and lane read is taken per host wave
     /// ([`with_local_waves_any`]).
     local_any: bool,
+    /// With `local`, in a program whose wave-wide values are used as [`wave_local`] allows:
+    /// the masks of tests for a lane picked by its number, which each host wave takes in its
+    /// own lane of that number (console lanes n and n + 32), so that each puts its half's
+    /// result into group memory where the console's one lane puts the wave's.
+    relane: HashSet<Value>,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
@@ -527,16 +532,45 @@ enum Wave {
 /// say) and is refused, with the offset and what was found.
 /// Lane masks read as numbers by other instructions and lane reads outside whole-wave sections
 /// are stopped by the lowering itself.
+///
+/// One more use is exact: a wave's result put into thread-group memory by an operation that
+/// combines (`ds_or_b32` of an OR over the wave, `ds_add_u32` of a count, `ds_min_*` ...),
+/// which the program does in one lane per wave, so that later reads see the group's. Each
+/// host wave then puts in its half's result and the dword ends up with the console's, by
+/// the barriers that order LDS accesses between the two host waves (`split_lds`). The one
+/// lane is the wave's first active one, or a lane picked by its number
+/// (`if (WaveGetLaneIndex() == 0)`): the masks of such number tests are returned, and the
+/// lowering takes them in each host wave's lane of that number ([`Lower::relane`]). That is
+/// right only for what this function lets run under them: those accumulations and the
+/// register moves that feed them, in a block every lane runs, with nothing else between the
+/// lane and its EXEC bit (so that both host waves have the lane there or neither has).
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
-pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<HashSet<Value>, (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
+    const NUMBERED: Why = "a lane picked by its number doing more than putting its wave's result into group memory";
+    const NUMBERED_WHERE: Why = "a lane picked by its number where not every lane is sure to run";
+    const NUMBERED_USE: Why = "a value or mask of a lane picked by its number used elsewhere";
+    // `ds_<op>` that combines its operand into a dword, by the reduction it continues
+    fn combines(name: &str) -> Option<super::wave::Op> {
+        Some(match name {
+            "ds_add_u32" => Op::AddU,
+            "ds_or_b32" => Op::Or,
+            "ds_and_b32" => Op::And,
+            "ds_xor_b32" => Op::Xor,
+            "ds_min_u32" => Op::MinU,
+            "ds_max_u32" => Op::MaxU,
+            "ds_min_i32" => Op::MinI,
+            "ds_max_i32" => Op::MaxI,
+            _ => return None,
+        })
+    }
     fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
@@ -563,9 +597,18 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 .any(|a| matches!(a, Atom::Lane(v) if firsts.contains(v)))
         })
     };
+    // a lane condition that asks for a lane picked by its number (`numbered`: the masks of
+    // such tests)
+    let asks_number = |numbered: &HashSet<Value>, g: Bool| {
+        st.bools.support(g).iter().any(|a| matches!(a, Atom::Lane(v) if numbered.contains(v)))
+    };
     // One instruction outside a section: the kind of what it writes, and whether it is a
-    // first lane's reservation.
-    let step = |inst: &Inst, kind: &HashMap<Value, Wave>, firsts: &mut HashSet<Value>| -> Result<(Wave, bool), Why> {
+    // first lane's reservation. `by_number`: it runs in a lane picked by its number.
+    let step = |inst: &Inst,
+                kind: &dyn Fn(Option<Value>) -> Wave,
+                firsts: &mut HashSet<Value>,
+                by_number: bool|
+     -> Result<(Wave, bool), Why> {
         let name = inst.name();
         let val = |op: &Operand| match *op {
             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
@@ -584,9 +627,10 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { data, gds: false, .. } if combines(name).is_some() => data.clone(),
             _ => Vec::new(),
         };
-        let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
+        let kinds: Vec<Wave> = ops.iter().map(|o| kind(val(o))).collect();
         // Everything else it reads (addresses, descriptors, SCC, the high dwords of wide
         // operands) must not depend on the wave. Not EXEC, and not the old value of a VGPR it
         // writes, which only the lanes outside EXEC keep.
@@ -596,7 +640,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             if matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || kept || named.contains(&v) {
                 continue;
             }
-            let k = of(kind, Some(v));
+            let k = kind(Some(v));
             if wild(k) {
                 return Err(why(k));
             }
@@ -671,6 +715,20 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             ("v_lshl_add_u32", [Wave::Prefix, Wave::Plain, c]) if !wild(*c) => {
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
+            // slots of several entries each: the prefix times the entries a slot holds, onto
+            // the base (or onto a plain offset, the base added later)
+            ("v_mad_u32_u24", [Wave::Prefix, Wave::Plain, c] | [Wave::Plain, Wave::Prefix, c]) if !wild(*c) => {
+                if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
+            }
+            // a wave's result combined into group memory by one lane of the wave: each host
+            // wave's lane puts in its half's
+            (_, [Wave::Total(op)]) if combines(name) == Some(*op) => {
+                if !by_number && !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                    return Err(TOTAL);
+                }
+                reserved = true;
+                Wave::Plain
+            }
             // the reservation: the first lane adds its wave's total to a shared counter
             (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
                 let want = match op {
@@ -696,7 +754,25 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+    let all = all_lane_blocks(st);
+    let pass = |kind: &mut HashMap<Value, Wave>,
+                firsts: &mut HashSet<Value>,
+                numbered: &mut HashSet<Value>,
+                check: bool|
+     -> Result<(), (usize, Why)> {
+        // VGPR values holding a constant moved in by a lane picked by its number
+        let mut constants: HashSet<Value> = HashSet::new();
+        // VGPR values a guarded write made plain in the lanes of its guard only (the others
+        // keep an older wave-dependent value), with that guard: plain to an instruction that
+        // runs under the same guard, which reads no other lane. (The write dominates the read
+        // and the guard is a function of values written once, so a lane the read's
+        // instruction runs in ran the write.)
+        let mut fresh: HashMap<Value, Bool> = HashMap::new();
+        // the lane's number: `v_mbcnt_lo(-1, 0)`, then `v_mbcnt_hi(-1, that)`
+        let mut low_number: HashSet<Value> = HashSet::new();
+        let mut number: HashSet<Value> = HashSet::new();
+        // VGPR values written in a lane picked by its number, with the condition
+        let mut by_number: HashMap<Value, Bool> = HashMap::new();
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -743,7 +819,47 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if name.starts_with("s_cbranch") {
                     continue; // with the block's exit, below
                 }
-                let (k, reserved) = match step(inst, kind, firsts) {
+                let here = st.guards[b][i];
+                let seen = |v: Option<Value>| match of(kind, v) {
+                    Wave::Mixed if here.is_some() && v.and_then(|v| fresh.get(&v).copied()) == here => Wave::Plain,
+                    k => k,
+                };
+                // the lane's number, and tests of it against a constant
+                if let Fields::Valu(v) = &inst.fields {
+                    let vreg = |o: Option<&Operand>| match o {
+                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                        _ => None,
+                    };
+                    let all_ones = v.src.first() == Some(&Operand::Const(193));
+                    match name {
+                        "v_mbcnt_lo_u32_b32" if all_ones && v.src.get(1) == Some(&Operand::Const(128)) => {
+                            low_number.extend(inst.writes.iter().map(|w| w.1));
+                        }
+                        "v_mbcnt_hi_u32_b32" if all_ones && vreg(v.src.get(1)).is_some_and(|x| low_number.contains(&x)) => {
+                            number.extend(inst.writes.iter().map(|w| w.1));
+                        }
+                        "v_cmp_eq_i32" | "v_cmp_eq_u32" | "v_cmpx_eq_i32" | "v_cmpx_eq_u32" => {
+                            let fixed = |a: Option<&Operand>, l: Option<&Operand>| {
+                                matches!(a, Some(&Operand::Const(128..=191)))
+                                    && vreg(l).is_some_and(|x| number.contains(&x))
+                            };
+                            if fixed(v.src.first(), v.src.get(1)) || fixed(v.src.get(1), v.src.first()) {
+                                let mask = if name.starts_with("v_cmpx") {
+                                    inst.write(Reg::S(EXEC))
+                                } else {
+                                    match v.dst {
+                                        Some(Operand::Scalar { code, .. }) => inst.write(Reg::S(code)),
+                                        _ => None,
+                                    }
+                                };
+                                numbered.extend(mask);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let picked = here.filter(|&g| asks_number(numbered, g));
+                let (k, reserved) = match step(inst, &seen, firsts, picked.is_some()) {
                     Ok(r) => r,
                     Err(why) if check => return Err((inst.machine.offset, why)),
                     Err(_) => (Wave::Mixed, false),
@@ -759,6 +875,44 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                             || name.contains("permute"));
                 if check && effect && !reserved && first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err((inst.machine.offset, EFFECT));
+                }
+                if let Some(g) = picked {
+                    // Both host waves must have the lane there or neither: nothing but its
+                    // number decides, in a block every lane runs.
+                    let alone = matches!(st.bools.node(g),
+                        Some((Atom::Lane(v), Bool::FALSE, Bool::TRUE)) if numbered.contains(&v));
+                    if check && !(alone && all.as_ref().is_some_and(|all| all[b])) {
+                        return Err((inst.machine.offset, NUMBERED_WHERE));
+                    }
+                    // It puts its wave's result into group memory, at an address that does not
+                    // depend on the lane (a constant moved in under the same condition), and
+                    // moves registers for that.
+                    let fine = if effect {
+                        let constant = match &inst.fields {
+                            Fields::Ds { addr: Some(Operand::Vector { reg, .. }), .. } => {
+                                inst.read(Reg::V(*reg)).is_some_and(|a| constants.contains(&a))
+                            }
+                            _ => false,
+                        };
+                        reserved && combines(name).is_some() && constant
+                    } else {
+                        let moved = name == "v_mov_b32" && inst.writes.iter().all(|w| matches!(w.0, Reg::V(_)));
+                        if moved
+                            && let Fields::Valu(v) = &inst.fields
+                            && matches!(v.src.first(), Some(Operand::Const(_) | Operand::Literal(_)))
+                        {
+                            constants.extend(inst.writes.iter().map(|w| w.1));
+                        }
+                        moved
+                    };
+                    if check && !fine {
+                        return Err((inst.machine.offset, NUMBERED));
+                    }
+                    for &(r, w) in &inst.writes {
+                        if matches!(r, Reg::V(_)) {
+                            by_number.insert(w, g);
+                        }
+                    }
                 }
                 let guarded = st.guards[b][i].is_some();
                 for &(r, w) in &inst.writes {
@@ -776,6 +930,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                         && matches!(of(kind, inst.read(r)), Wave::First | Wave::Total(_) | Wave::Prefix)
                     {
                         kw = Wave::Mixed;
+                        if let Some(g) = here {
+                            fresh.insert(w, g);
+                        }
                     }
                     put(kind, w, kw);
                 }
@@ -795,16 +952,69 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 }
             }
         }
+        if !check || numbered.is_empty() {
+            return Ok(());
+        }
+        // What a lane picked by its number wrote, and the masks that hold its test, go
+        // nowhere else: the host has two such lanes where the console has one.
+        let masked = |v: Value| {
+            let low = st.highs.get(&v).copied().unwrap_or(v);
+            st.masks.get(&low).is_some_and(|&m| asks_number(numbered, m))
+        };
+        for &b in &order {
+            let block = &p.blocks[b];
+            if block.phis.iter().any(|phi| phi.args.iter().any(|a| by_number.contains_key(a) || masked(*a))) {
+                return Err((block.insts.first().map_or(0, |i| i.machine.offset), NUMBERED_USE));
+            }
+            if matches!(st.exits[b], LaneExit::Branch { when, .. } if asks_number(numbered, when)) {
+                return Err((block.insts.last().map_or(0, |i| i.machine.offset), NUMBERED_USE));
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                let here = st.guards[b][i];
+                let vector = !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. });
+                for &(r, v) in &inst.reads {
+                    // (not the old value of a register an unguarded instruction overwrites:
+                    // no lane keeps it)
+                    let overwritten = here.is_none()
+                        && matches!(r, Reg::V(_))
+                        && inst.writes.iter().any(|w| w.0 == r)
+                        && match &inst.fields {
+                            // (operands and the registers each may span: two for 64-bit
+                            // operations, one for an LDS address, four for LDS data)
+                            Fields::Valu(x) => {
+                                let span = if inst.name().contains("64") { 2 } else { 1 };
+                                Some(x.src.iter().map(|o| (*o, span)).collect::<Vec<_>>())
+                            }
+                            Fields::Ds { addr, data, .. } => {
+                                Some(addr.iter().map(|o| (*o, 1)).chain(data.iter().map(|o| (*o, 4))).collect())
+                            }
+                            _ => None,
+                        }
+                        .is_some_and(|ops| {
+                            !ops.iter().any(|&(o, span)| {
+                                matches!(o, Operand::Vector { reg, .. } if matches!(r, Reg::V(n) if n >= reg && n < reg + span))
+                            })
+                        });
+                    let elsewhere = !overwritten && by_number.get(&v).is_some_and(|&g| here != Some(g));
+                    // (EXEC as a vector instruction reads it is its guard, checked above)
+                    let as_data = masked(v) && !(vector && matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1));
+                    if elsewhere || as_data {
+                        return Err((inst.machine.offset, NUMBERED_USE));
+                    }
+                }
+            }
+        }
         Ok(())
     };
     let mut kind: HashMap<Value, Wave> = HashMap::new();
     let mut firsts: HashSet<Value> = HashSet::new();
+    let mut numbered: HashSet<Value> = HashSet::new();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
-        let before = (kind.clone(), firsts.len());
-        pass(&mut kind, &mut firsts, false)?;
-        if (&before.0, before.1) == (&kind, firsts.len()) {
+        let before = (kind.clone(), firsts.len(), numbered.len());
+        pass(&mut kind, &mut firsts, &mut numbered, false)?;
+        if (&before.0, before.1, before.2) == (&kind, firsts.len(), numbered.len()) {
             settled = true;
             break;
         }
@@ -812,7 +1022,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     if !settled {
         return Err((0, MIXED));
     }
-    pass(&mut kind, &mut firsts, true)
+    pass(&mut kind, &mut firsts, &mut numbered, true)?;
+    Ok(numbered)
 }
 
 /// The mode of a group barrier the translation adds (host waves meeting):
@@ -1506,6 +1717,11 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
+            relane: if exchange.is_some() && LOCAL_WAVES.get() && !LOCAL_ANY.get() {
+                wave_local(p, x.st).unwrap_or_default()
+            } else {
+                HashSet::new()
+            },
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
@@ -8482,6 +8698,14 @@ impl<'a> Lower<'a> {
                     (a, b)
                 } else {
                     (self.src(inst, 0)?, self.src(inst, 1)?)
+                };
+                // A lane picked by its number, each host wave on its own: its lane of that
+                // number in the half it holds (`relane`).
+                let (a, b) = if !self.relane.is_empty() && inst.writes.iter().any(|w| self.relane.contains(&w.1)) {
+                    let k31 = self.s.m.i32(31);
+                    (self.s.m.bin(c, Bin::And, a, k31), self.s.m.bin(c, Bin::And, b, k31))
+                } else {
+                    (a, b)
                 };
                 let signed = ty == "i32" || ty == "i16";
                 let p = match op {
