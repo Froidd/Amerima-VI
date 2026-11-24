@@ -96,6 +96,8 @@ mod interp_tests;
 mod lane_tests;
 mod lower;
 mod own_bits;
+#[cfg(all(test, windows))]
+mod prefix_tests;
 mod rect;
 mod sampler;
 mod shader;

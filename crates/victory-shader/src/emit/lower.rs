@@ -253,8 +253,10 @@ struct Lower<'a> {
     /// ([`with_local_waves_any`]).
     local_any: bool,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
-    /// read of one needs nothing from the other host wave.
+    /// read of one needs nothing from the other host wave. With the loops a read must lie in
+    /// for the value to be one value there ([`uniform_at`]).
     uniform: HashSet<Value>,
+    uniform_loops: Vec<Vec<bool>>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -451,18 +453,42 @@ fn need(block: usize) {
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
 /// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
-/// constants and such values; or loaded from an address made of them. The compiler keeps
+/// constants and such values; or read from LDS at an address made of them. The compiler keeps
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
+///
+/// An LDS read counts because the console wave's lanes run it together, so they read one
+/// state of LDS at one address; the translation keeps the console's order of LDS accesses
+/// between the two host waves of a console wave (a meeting before every access in a block all
+/// lanes run, [`lds_meetings`] around the others), so each host lane reads what its console
+/// lane reads. (The prefix sums of the title's ray-tracing structure builder add up the
+/// per-wave totals from LDS in a loop of this kind and carry the sum in a scalar with
+/// `v_readfirstlane`.)
+///
+/// "Holding" is per dynamic instance: in a loop that lanes leave at different iterations, a
+/// value written inside is no longer one value once the loop is left. A read takes the value
+/// as alike only where [`uniform_at`] says so.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> (HashSet<Value>, Vec<Vec<bool>>) {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let Some(loops) = lane_loops(p, st, all) else {
+        return (HashSet::new(), Vec::new());
+    };
+    let mut def: HashMap<Value, usize> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        def.extend(block.phis.iter().map(|phi| (phi.value, b)));
+        def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
+    }
     let mut same: HashSet<Value> = HashSet::new();
+    // alike, and still one value where block `at` reads it
+    let alike_at = |same: &HashSet<Value>, x: &Value, at: usize| {
+        same.contains(x) && def.get(x).is_none_or(|&d| uniform_at(&loops, d, at))
+    };
     for b in crate::ir::reverse_postorder(&p.blocks) {
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
+            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| alike_at(&same, a, b)) {
                 same.insert(phi.value);
             }
         }
@@ -478,6 +504,12 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                 {
                     v.src.clone()
                 }
+                // an LDS read whose address is alike (not one that adds the lane's number)
+                Fields::Ds { addr: Some(a), gds: false, .. }
+                    if name.starts_with("ds_read") && !name.contains("addtid") =>
+                {
+                    vec![*a]
+                }
                 _ => continue,
             };
             if st.guards[b][i].is_some() {
@@ -488,11 +520,11 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                     // every dword of the operand the instruction reads from that register on
                     let read: Vec<Value> =
                         inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
+                    !read.is_empty() && read.iter().all(|x| alike_at(&same, x, b))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
                 Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || alike_at(&same, &x, b))
                 }
                 _ => true,
             });
@@ -501,7 +533,66 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
             }
         }
     }
-    same
+    (same, loops)
+}
+
+/// The program's loops whose blocks not every lane runs (`all` is [`all_lane_blocks`]), each
+/// as the set of its blocks: per back edge (a jump to a block at or before it in reverse
+/// postorder), its target and the blocks that reach the edge without passing the target. In
+/// such a loop, lanes may leave at different iterations. None with an indirect exit.
+fn lane_loops(p: &Program, st: &Structured, all: &[bool]) -> Option<Vec<Vec<bool>>> {
+    let n = st.exits.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut edges = Vec::new();
+    for (b, e) in st.exits.iter().enumerate() {
+        let succ = match *e {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End => Vec::new(),
+            LaneExit::Indirect => return None,
+        };
+        for t in succ {
+            preds[t].push(b);
+            edges.push((b, t));
+        }
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut place = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        if b < n {
+            place[b] = k;
+        }
+    }
+    let mut loops = Vec::new();
+    for (b, h) in edges {
+        if place[b] == usize::MAX || place[h] > place[b] {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = vec![b];
+        while let Some(x) = stack.pop() {
+            if body[x] {
+                continue;
+            }
+            body[x] = true;
+            stack.extend(preds[x].iter().copied());
+        }
+        if (0..n).any(|x| body[x] && !all.get(x).copied().unwrap_or(false)) {
+            loops.push(body);
+        }
+    }
+    Some(loops)
+}
+
+/// Whether a value of [`lane_uniform`] written in block `def` is still one value where block
+/// `at` reads it: `at` lies in every loop of [`lane_loops`] that holds `def`, so the lanes
+/// that read it are in the iteration that wrote it. (Read after lanes left such a loop at
+/// different iterations, each holds its own iteration's value.)
+fn uniform_at(loops: &[Vec<bool>], def: usize, at: usize) -> bool {
+    loops
+        .iter()
+        .all(|l| !l.get(def).copied().unwrap_or(false) || l.get(at).copied().unwrap_or(false))
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -1466,6 +1557,10 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let (uniform, uniform_loops) = match &exchange {
+            Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
+            _ => (HashSet::new(), Vec::new()),
+        };
         Lower {
             s,
             x,
@@ -1510,10 +1605,8 @@ impl<'a> Lower<'a> {
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
-            uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                _ => HashSet::new(),
-            },
+            uniform,
+            uniform_loops,
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -7620,16 +7713,23 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let (mine, any) = self.first_lane(a, guard);
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => {
-                        inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
-                    }
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
+                        self.uniform.contains(&x)
+                            && self.def_block.get(&x).is_none_or(|&d| uniform_at(&self.uniform_loops, d, self.cur_ir))
+                    }),
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                if halves && alike && !self.all_lanes(self.cur_ir) {
+                    // Where not every lane runs, every lane here holds the console's first
+                    // lane's value: the lane's own, with no wave operation in a branch the two
+                    // host waves need not take alike.
+                    return int(self, a);
+                }
+                let (mine, any) = self.first_lane(a, guard);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
