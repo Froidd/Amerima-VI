@@ -810,18 +810,19 @@ pub fn pending_with(
         let data = unsafe { &*data };
         let state = data.context.cast::<Data>();
         match op {
-            // SAFETY: `state` is alive while registered; mark canceled so a
-            // still-running worker does not complete a later reused block.
+            // Marked canceled, so a still-running worker does not complete a
+            // later call that reuses the block.
             OP_CANCEL => {
+                // SAFETY: `state` is alive while the call is registered.
                 unsafe { &*state }
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .2 = true;
             }
-            // SAFETY: paired with `Arc::into_raw` in `pending_with`; drops the
-            // call's reference while any still-running worker holds its own
-            // `Arc` clone.
+            // Drops the call's reference; a worker still running holds its
+            // own `Arc` clone.
             OP_CLEANUP => {
+                // SAFETY: paired with `Arc::into_raw` in `pending_with`.
                 let state = unsafe { Arc::from_raw(state) };
                 state.lock().unwrap_or_else(|e| e.into_inner()).2 = true;
                 drop(state);
@@ -1470,6 +1471,7 @@ mod tests {
             // SAFETY: context points to our stack `CleanupSync` for the test's lifetime.
             let data = unsafe { &*data };
             if op == OP_CLEANUP {
+                // SAFETY: as above.
                 let sync = unsafe { &*data.context.cast::<CleanupSync>() };
                 let _ = sync.in_cleanup.send(());
                 let _ = sync.resume.lock().unwrap().recv();
