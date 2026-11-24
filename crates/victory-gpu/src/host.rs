@@ -700,6 +700,10 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Dispatch records with their group counts multiplied (`indirect`,
+    /// for shaders with a host group per console wave): shader-written,
+    /// handed out from the start again after each reset.
+    scaled: OnceLock<Option<ID3D12Resource>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -890,6 +894,8 @@ struct Deferred {
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Bytes of the list's scaled dispatch records handed out.
+    scaled_used: u32,
 }
 
 impl Host {
@@ -1005,6 +1011,7 @@ impl Host {
                 prelude: (prelude_allocator, prelude),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
+                scaled: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -1821,6 +1828,25 @@ impl HostList {
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// Room for `bytes` of scaled dispatch records until the list is reset:
+    /// the buffer and the offset in it. `None` when the list's room (64 KiB)
+    /// is used up.
+    pub(crate) fn scaled_records(&self, bytes: u32) -> Option<(ID3D12Resource, u32)> {
+        const ROOM: u32 = 64 << 10;
+        let buffer = self
+            .scaled
+            .get_or_init(|| Some(host()?.shared_buffer(u64::from(ROOM))?.0))
+            .clone()?;
+        let mut deferred = self.deferred();
+        let at = deferred.scaled_used;
+        let end = at.checked_add(bytes.next_multiple_of(4))?;
+        if end > ROOM {
+            return None;
+        }
+        deferred.scaled_used = end;
+        Some((buffer, at))
     }
 
     /// Word `k` of the list's budget as its last run left it (tests).

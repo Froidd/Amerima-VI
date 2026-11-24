@@ -1335,11 +1335,34 @@ impl State {
         if let Some((s, at)) = &counter {
             s.refresh(list, *at, 4);
         }
+        // A dispatch of a shader that runs a host group per console wave
+        // executes copies of the records with their x multiplied.
+        let waves = match crate::pipeline::host_pipeline(self.pipeline as This) {
+            Some(p) if kind == DISPATCH => p.group_waves(),
+            _ => 1,
+        };
         // Bounded first: the clamp binds a compute pipeline of its own.
-        if !crate::indirect::bound(list, &args.buffer, args.gpu(arguments), (kind, stride, max)) {
-            why("not bounded (no clamp, or arguments not 4-byte aligned)");
+        let Some((records, records_at)) = crate::indirect::bound_scaled(
+            list,
+            &args.buffer,
+            args.gpu(arguments),
+            (kind, stride, max),
+            waves,
+        ) else {
+            why("not bounded (no clamp, arguments not 4-byte aligned, or no room for scaled records)");
             return false;
-        }
+        };
+        let signature = if waves > 1 {
+            match host_signature(kind, 12) {
+                Some(s) => s,
+                None => {
+                    why("no host signature");
+                    return false;
+                }
+            }
+        } else {
+            signature
+        };
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let ran = match kind {
@@ -1349,13 +1372,6 @@ impl State {
             }
             MESH => self.prepare_for(list, false, true),
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
-                // shortcut: the records hold the console's group counts; a
-                // shader with several host groups for each needs them
-                // multiplied in a copy of the records (not in title memory).
-                Some(p) if p.compute && p.group_waves() != 1 => {
-                    why("indirect dispatch of a shader with a host group per console wave");
-                    false
-                }
                 Some(p) if p.compute => self.bind(list, p, true),
                 _ => false,
             },
@@ -1377,7 +1393,7 @@ impl State {
             list,
             &signature,
             max,
-            (&args.buffer, args.offset(arguments)),
+            (&records, records_at),
             counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
         );
         if kind == DISPATCH {

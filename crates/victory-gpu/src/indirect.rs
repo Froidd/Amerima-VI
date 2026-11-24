@@ -30,13 +30,17 @@ use windows::core::s;
 use crate::host::{BUFFER_READ, BUFFER_WRITE, HostList, host};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
-cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unused; };
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1), UAV(u2)"
+// scaled: for dispatches of a shader that runs a host group per console
+// wave, the waves per group (low 8 bits; 0 or 1: none) and where in
+// `scaled_args` the records with x multiplied by it go (the other bits).
+cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint scaled; };
 RWByteAddressBuffer args : register(u0);
 // Word 0: the list's work so far (vertex instances, threads): past the
 // budget, records run empty. Word 1: records past the API's limits, which
 // run empty too.
 RWByteAddressBuffer budget : register(u1);
+RWByteAddressBuffer scaled_args : register(u2);
 static const uint BUDGET = 1u << 27;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
@@ -47,6 +51,8 @@ static const uint DIMENSION = 65535;
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= records) return;
     uint at = id.x * stride;
+    uint waves = max(scaled & 0xFF, 1u);
+    uint3 groups = uint3(0, 0, 0);
     uint cost;
     if (kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -64,8 +70,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64;
+        cost = g.x * g.y * g.z * 64 * waves;
         args.Store3(at, g);
+        groups = g;
     } else {
         // Mesh dispatches: the console's are one-dimensional (y and z
         // are taken as at most 1, whatever they hold).
@@ -83,6 +90,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (before >= BUDGET || before + cost > BUDGET) {
         // Draws keep their layout with no vertices; groups become zero.
         args.Store(at, 0);
+        groups.x = 0;
+    }
+    if (kind == 2 && waves > 1) {
+        // The host's groups: one for each console wave, along x. Past the
+        // API's limit they run empty, as the console's own would.
+        groups.x *= waves;
+        if (groups.x > DIMENSION) {
+            budget.InterlockedAdd(4, 1);
+            groups = uint3(0, 0, 0);
+        }
+        scaled_args.Store3((scaled >> 8) + id.x * 12, groups);
     }
 }
 "#;
@@ -290,20 +308,55 @@ fn make() -> windows::core::Result<Clamp> {
 /// `buffer`, and leaves the buffer ready to be read as arguments. Replaces
 /// the list's compute root signature and pipeline (callers bind theirs
 /// after). False if the clamp is not available.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     buffer: &ID3D12Resource,
     gpu: u64,
-    (kind, stride, records): (u32, u32, u32),
+    record: (u32, u32, u32),
 ) -> bool {
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
-        return false;
-    };
+    bound_scaled(list, buffer, gpu, record, 1).is_some()
+}
+
+/// Records the clamp as [`bound`] says, for records of a shader that runs
+/// `waves` host groups along x for each of the console's (1 for any other
+/// kind than dispatches, 2): the records to execute, as a buffer and the
+/// offset in it. They are the title's own (`buffer` at `gpu`) when `waves`
+/// is 1; else the clamp writes each with its x multiplied into the list's
+/// scaled records, 12 bytes apart, and title memory keeps the console's
+/// counts. `None` if the clamp is not available or the list has no room
+/// for the records.
+pub(crate) fn bound_scaled(
+    list: &HostList,
+    buffer: &ID3D12Resource,
+    gpu: u64,
+    (kind, stride, records): (u32, u32, u32),
+    waves: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let (c, budget) = (clamp()?, list.budget()?);
     if !gpu.is_multiple_of(4) || !stride.is_multiple_of(4) {
-        return false;
+        return None;
     }
+    let scaled = if waves > 1 {
+        if kind != 2 || waves > 0xFF {
+            return None;
+        }
+        Some(list.scaled_records(records.checked_mul(12)?)?)
+    } else {
+        None
+    };
     let l = &list.list;
-    let constants = [kind, stride, records, 0];
+    let word = scaled.as_ref().map_or(0, |(_, at)| waves | at << 8);
+    let constants = [kind, stride, records, word];
+    if let Some((out, _)) = &scaled {
+        list.buffer_state(out, BUFFER_WRITE);
+    }
+    let out = match &scaled {
+        // SAFETY: a live buffer.
+        Some((out, _)) => unsafe { out.GetGPUVirtualAddress() },
+        // Not written then; a root view must be set all the same.
+        None => budget,
+    };
     list.buffer_state(buffer, BUFFER_WRITE);
     // SAFETY: an open list; our root signature, pipeline and a live buffer
     // the caller's list holds.
@@ -315,10 +368,15 @@ pub(crate) fn bound(
         l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(1, gpu);
         l.SetComputeRootUnorderedAccessView(2, budget);
+        l.SetComputeRootUnorderedAccessView(3, out);
         l.Dispatch(records.div_ceil(64), 1, 1);
         l.ResourceBarrier(&[uav_barrier()]);
     }
-    true
+    Some(match scaled {
+        Some((out, at)) => (out, u64::from(at)),
+        // SAFETY: a live buffer.
+        None => (buffer.clone(), gpu - unsafe { buffer.GetGPUVirtualAddress() }),
+    })
 }
 
 /// Runs `max` records of `signature` from `args` (a host copy of title
@@ -395,6 +453,60 @@ mod tests {
         // SAFETY: as above; the list's run finished.
         let out = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), words.len()) }.to_vec();
         Some((out, list.budget_word(1)?))
+    }
+
+    /// Dispatch records of a shader that runs four host groups for each of
+    /// the console's: the records to execute have x multiplied (empty past
+    /// the API's limit, which is counted), and the title's own keep the
+    /// console's counts. A second set of records in the same list goes
+    /// after the first.
+    #[test]
+    fn dispatch_records_are_scaled_in_a_copy() {
+        let Some(host) = super::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        if super::clamp().is_none() {
+            return;
+        }
+        let garbage = [0xDEAD_BEEF, 1, 1];
+        let words = [[5, 1, 1], [30_000, 2, 1], [16_383, 3, 2], garbage].concat();
+        let (buffer, data): (ID3D12Resource, *mut u8) =
+            host.shared_buffer((words.len() * 4) as u64).unwrap();
+        // SAFETY: the new buffer's own mapped bytes, as many as `words`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), data.cast::<u32>(), words.len()) };
+        let list = host.new_list().unwrap();
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let (out, at) = super::bound_scaled(&list, &buffer, gpu, (2, 12, 4), 4).unwrap();
+        let (again, after) = super::bound_scaled(&list, &buffer, gpu, (2, 12, 1), 2).unwrap();
+        assert_eq!((at, after), (0, 48));
+        assert_eq!(out, again);
+        // Other kinds have no scaled form.
+        assert!(super::bound_scaled(&list, &buffer, gpu, (0, 12, 1), 4).is_none());
+        list.close();
+        host.execute(&[&list]);
+        let mut scaled = std::ptr::null_mut();
+        // SAFETY: a mappable buffer of 64 KiB; the list's run finished.
+        let got = unsafe {
+            out.Map(0, None, Some(&mut scaled)).unwrap();
+            std::slice::from_raw_parts(scaled.cast::<u32>(), 15).to_vec()
+        };
+        let want = [
+            [20, 1, 1],
+            [0, 0, 0],
+            [65_532, 3, 2],
+            [0, 0, 0],
+            // The second set: the first record again, two waves.
+            [10, 1, 1],
+        ]
+        .concat();
+        assert_eq!(got, want);
+        // SAFETY: as above.
+        let title = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), words.len()) };
+        assert_eq!(title, [[5, 1, 1], [30_000, 2, 1], [16_383, 3, 2], [0, 0, 0]].concat());
+        // Counted: the 120,000 host groups and the garbage record.
+        assert_eq!(list.budget_word(1), Some(2));
     }
 
     #[test]
