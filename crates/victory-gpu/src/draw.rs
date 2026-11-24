@@ -696,6 +696,15 @@ impl State {
                 _ => 0,
             };
         }
+        if kind == victory_shader::emit::USER_VIEW_RECORDS {
+            // The record count of the buffer view at that dword of the table.
+            return match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                    .and_then(|view| crate::descriptor::host::buffer_records(&view))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -957,6 +966,26 @@ impl State {
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_KINDS {
+                        // Ours: the kinds of the view heap's texture views by
+                        // slot, for a shader that reads a texture's size from
+                        // its descriptor where nothing tells it its kind.
+                        match self.heap_kinds(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap, and the list holds both.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!("a shader reads view kinds from a view heap that is not set")
                             }
                         }
                         continue;
@@ -1254,6 +1283,29 @@ impl State {
             }
         }
         true
+    }
+
+    /// For a shader that reads a texture's size from a descriptor it picks
+    /// from the view heap, where nothing tells it the view's kind: the GPU
+    /// address of the heap's table of texture view kinds by slot
+    /// (`victory_shader::emit::SLOT_KINDS`), held by `list`. The sizes
+    /// themselves come from the slot's host view, so nothing else is made
+    /// ready for it.
+    fn heap_kinds(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let (gpu, buffer) = heap.host()?.kinds()?;
+        // One key per list, as textures have: no title resource is there.
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE) {
+            // The list may outlive the title's heap object, which owns the table.
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -1725,6 +1777,11 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(stage) = p.stages.first()
+            && stage.shader.translated().is_some_and(|t| t.host.approximate)
+        {
+            crate::pipeline::note_approximate(&stage.shader);
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report

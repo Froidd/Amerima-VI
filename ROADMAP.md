@@ -24,7 +24,7 @@ runs of this tree on 2026-11-24:
 | World entry | the loading art and the opening render with the title's own picture: sky, clouds, the far skyline |
 | Light in shadow | missing: what the sun does not hit is black (most of the ground in the opening shots) |
 | Speed in the world | 1-4 fps (230-1,000 ms per frame); 1,000-3,400 draws per frame, about 50 dropped |
-| Shaders | 13 programs refused in a world run; offline, 70 of the 19,106 containers the world asked for |
+| Shaders | offline (`VICTORY_HOST_WAVE=32`), 11 of the 19,108 containers the world asked for do not translate (72 before the P-1 and P-2 work); a world run on the merged tree has not been counted yet |
 | Stability | no device removal in two runs of 7 to 8 minutes; longer runs not made |
 
 ### What this tree is
@@ -122,6 +122,7 @@ logs print for its program.
 | Frame time split | the `fps,` lines: preparing (copies, textures), GPU, copying back; draws and drops per frame |
 | Refused programs | `shader does not translate` lines (reason and program hash) |
 | Dropped work | `dropped N/frame without a host pipeline` lines, by program |
+| Approximate wave64 programs | `dispatch of a wave64 program translated approximately` lines, once per program; the last one's `programs=` is how many the run dispatched. Offline: the `wave64` lines of `translate --list` (form per program, the approximate ones by what keeps them from an exact form) |
 | Per-pipeline GPU time | `VICTORY_GPU_TIMING=1`: ms per frame, command count and the longest command per pipeline |
 | Device removal | `VICTORY_D3D12_DRED=1` names the commands that ran; costly, keep it off otherwise |
 | Pictures | `VICTORY_CAPTURE=<dir>`: frames whose number is a power of two; `VICTORY_CAPTURE_FRAMES=<n,...>` named frames; `VICTORY_CAPTURE_WORLD=1` frames counted from the first frame of 500 draws or more, `VICTORY_CAPTURE_WORLD_ALSO=<n,...>` more of those; `frame-<n>-ops.txt` lists the frame's passes |
@@ -174,8 +175,9 @@ putting your name on it.
 
 | ID | Task | Done when | Status |
 |---|---|---|---|
-| P-1 | **Light in shadow.** The title's ray-traced bounce light and its ray-traced lamp and sun shadows do not run, so what the sun does not hit is black. `docs/fork-ray-tracing.md` says what the title does and what is built (`VICTORY_BVH_BUILDER`, off by default: 59 of 64 trace programs translate, nothing is lit by them yet) | shadowed ground and interiors are lit in a capture | todo |
-| P-2 | Programs still refused: 70 offline, of them 40 `a descriptor read only as data`, 8 `the first half of an interpolation`, 5 `a lane mask holding lanes elsewhere read as data`, 5 `v_cvt_f32_f64`; 13 in a world run. Find which are dispatched in the world and what they write | each reason fixed or shown not to matter for the picture | todo |
+| P-1 | **Light in shadow.** The title's ray-traced bounce light and its ray-traced lamp and sun shadows do not run, so what the sun does not hit is black. `docs/fork-ray-tracing.md` says what the title does and what is built (`VICTORY_BVH_BUILDER`, off by default: 59 of 64 trace programs translate, nothing is lit by them yet). Since 2026-11-25 all 53 builder programs have host pipelines and the builder runs (quarantined run `bvh-q1`: no device removal), but title memory by address runs out of copies within seconds (1,023, `memory.rs`) and the world drops to 0.2-0.4 fps; that is the next step | shadowed ground and interiors are lit in a capture | todo |
+| P-2 | Programs still refused. Offline census (`VICTORY_HOST_WAVE=32`, 19,108 containers): 72 refused before, 14 after (2026-11-24). Done: `a descriptor read only as data` (35 heap textures read for their sizes: the host's table of view kinds by slot, `SLOT_KINDS`), `v_permlanex16_b32`/`v_permlane16_b32`, `v_cvt_f32_f64` and wave sums of doubles (bit for bit), `the first half of an interpolation` (8), a table buffer's record count (`USER_VIEW_RECORDS`, ceb5eb68cd99cb07); the 10 lane-mask programs translate since the merge of 90228a7. Left: 5 compute programs that read a heap buffer view's address and walk memory by it (`a descriptor's address or format read as data`: needs view addresses by heap slot), 5 `a wave sum of doubles where not every lane runs` and 4 other "where not every lane runs" (wave64 in host waves of 32, with the wave64 work). None of it run in the title yet | each reason fixed or shown not to matter for the picture | doing |
+| P-4 | **Wave64 compute programs in an approximate form.** On a host of 32-lane waves a console wave64 program whose cross-lane code cannot be given a group barrier runs with each host wave taking its own wave-wide results. Offline (`VICTORY_HOST_WAVE=32 victory translate --list`): 199 programs get another form, 30 of them approximate (39 before 2026-11-25); 16 of those are bound in a 7-minute world run (22 before). Made exact: slots of several dwords in the allocation idiom, a register written again under the idiom's own condition, a wave's result combined into group memory by one lane. Left, by shape: a light loop over the OR of the lanes' light masks in which every lane takes every light (7 bound), a wave-wide "any lane" or "all lanes equal" test that picks a path (4), a value read from the wave's first lane inside a lane branch (3), a compaction that reads lane 63 (1), a lane mask walked bit by bit as a number (1). Each needs the two halves to meet inside a lane branch or a lane loop | every bound program exact, or shown to give each thread the console's result | doing: 9 made exact, 30 left and counted |
 | P-3 | The first gameplay room is sometimes not drawn after the cutscene (README, known problems) | reproduced and explained | todo |
 
 ### Speed
