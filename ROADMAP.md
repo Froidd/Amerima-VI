@@ -66,9 +66,9 @@ nor lit, nor fast:
   this stack: #1133, the heap guard, the barriers for LDS shared within
   one console wave. Left out as written for the copy-back loop this tree
   replaced: `nvidia-wave32`'s timing counters.
-- Branches: `integration` = upstream `ffe310e` + those six PRs, merged
-  plainly (kept for reference); `nvidia-wave32` = copy and copy-back timing
-  counters (diagnostics) on upstream. Everything else is in `main`.
+- Branches: only `main`. The `integration` and `nvidia-wave32` branches
+  are gone; what was left out above is upstream's (#1133) or in the
+  VIctory repository this tree's work was first written in.
 
 ## 2. How to run and measure
 
