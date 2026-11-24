@@ -1,7 +1,9 @@
 #!/bin/sh
 # Runs the title once under a victory.exe for a fixed time, then stops it and
 # keeps the log. One title at a time per machine: concurrent runs (several
-# agents or people sharing a PC) wait for a lock.
+# agents or people sharing a PC) wait for a lock. When the time is up it
+# ends EVERY process of that executable's name on the machine, so a
+# `translate` or `precompile` running beside the title is ended too.
 #
 # usage: scripts/run-game.sh <victory.exe> <run name> <seconds>
 #

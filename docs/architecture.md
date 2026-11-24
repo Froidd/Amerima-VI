@@ -97,3 +97,23 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+## Decision numbers in comments
+
+Comments name two of upstream VIctory's design decisions by number. The
+decision records themselves are not in this repository (upstream never
+published them); what the code means by them:
+
+- **decision 0003**, shaders: console shader code is recompiled to DXIL
+  one machine instruction at a time, when the title creates a pipeline,
+  and the translation is kept on disk, keyed by the container's content
+  and by the build that translated it (`victory-shader`,
+  `victory-gpu::shader_cache`).
+- **decision 0007**, the GPU: the title's D3D12.X calls are recorded and
+  run on one host D3D12 device and queue; host descriptor heaps keep the
+  title heaps' order; title memory the GPU reads is copied into host
+  buffers and what shaders write is copied back; host pipelines are made
+  by worker threads and kept in a pipeline library (`victory-gpu`).
+
+The module documentation (`//!` at the top of each file) is the record of
+how each part works today.

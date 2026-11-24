@@ -1,6 +1,32 @@
-# victory-gta6
+# Amerima-VI
 
-# Amerima DC: https://discord.gg/8turetW9qd
+Discord: https://discord.gg/8turetW9qd
+
+Runs the Xbox Series build of Grand Theft Auto VI natively on Windows, from
+files the user supplies. **Not playable yet**: on our test PC (RTX 5080) the
+world renders with the title's own picture at 1 to 4 frames a second, and
+everything the sun does not hit is black.
+
+This repository is [victory-gta6](https://github.com/fxceless/victory-gta6)
+by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory),
+with a few tools of ours on top (shader precompilation, a run script, some
+diagnostics). Where to go from here:
+
+| File | For |
+|---|---|
+| [ROADMAP.md](ROADMAP.md) | the state of this tree, how to build, run and measure, the open tasks |
+| [AGENTS.md](AGENTS.md) | what an agent session should read and check before working here |
+| [docs/architecture.md](docs/architecture.md) | the crates and how data flows through them |
+| [docs/asset-policy.md](docs/asset-policy.md) | what may never be committed |
+| [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | the title's ray tracing and what is built for it |
+
+The two sections below are victory-gta6's and upstream VIctory's own
+READMEs, kept as they wrote them: their status tables and test machines are
+theirs, not this repository's.
+
+---
+
+# victory-gta6
 
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), the
 compatibility layer that runs the Xbox Series build of Grand Theft Auto VI
