@@ -554,8 +554,14 @@ pub(crate) fn thread_edges(
 /// only when no lane of the wave is left; scalar code has no effects. The
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
+/// `dead` names the blocks whose `s_cbranch_execz` no lane that reaches them takes (EXEC is
+/// never empty there: the per-lane form says so, [`crate::structure::Structured::exits`]),
+/// such as a skip around stores to the lanes of a saved EXEC that holds every lane: they are
+/// left out too, since without the early-outs the lanes walking the body with EXEC clear would
+/// take them and arrive at the join with scalars the body did not set (a sampler the skipped
+/// code builds). The console never takes them either, as at least one lane is there.
 /// `None` if the program has no such branch.
-pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
+pub(crate) fn without_early_outs(p: &Program, dead: &std::collections::HashSet<usize>) -> Option<Program> {
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
             && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
@@ -572,6 +578,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
             any = true;
         }
     }
+    any |= without_dead(&mut blocks, dead);
     if !any {
         return None;
     }
@@ -593,7 +600,8 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// and then its scalar code does not run: a branch is kept if the code
 /// after it could see that (a scalar register or SCC that the region
 /// changes and the join merges with the value from before; EXEC aside,
-/// which is empty either way). `None` if nothing changes.
+/// which is empty either way). `None` if nothing changes. `dead`: as for
+/// [`without_early_outs`].
 ///
 /// `deep` looks closer at what the code after the branch can see. A scalar the region moves
 /// away and back (the compiler parks scalars in VGPR lanes around a branch and takes them
@@ -602,7 +610,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// the join may have other ways in (an inner branch that ends together with an outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
-pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+pub(crate) fn without_skips(p: &Program, deep: bool, dead: &std::collections::HashSet<usize>) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -727,6 +735,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             any = true;
         }
     }
+    any |= without_dead(&mut blocks, dead);
     if !any {
         return None;
     }
@@ -736,6 +745,23 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
     Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// The `s_cbranch_execz` closing the blocks of `dead` left out (the block goes on to its
+/// fall-through), where it is still there; whether one was.
+fn without_dead(blocks: &mut [Block], dead: &std::collections::HashSet<usize>) -> bool {
+    let mut any = false;
+    for &b in dead {
+        let Some(block) = blocks.get_mut(b) else { continue };
+        if let Exit::Branch { not_taken, .. } = block.exit
+            && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+        {
+            block.insts.pop();
+            block.exit = Exit::Jump(not_taken);
+            any = true;
+        }
+    }
+    any
 }
 
 /// Placeholder before renaming.
@@ -1555,22 +1581,22 @@ mod tests {
         // s6 is changed in the body and read after the join: the branch stays
         let kept = skip(&[SET, USE], &[READ]);
         assert_eq!(skips(&kept), 1);
-        assert!(without_skips(&kept, false).is_none());
-        assert!(without_skips(&kept, true).is_none());
+        assert!(without_skips(&kept, false, &Default::default()).is_none());
+        assert!(without_skips(&kept, true, &Default::default()).is_none());
         // ... put back by a copy of what it held (as a scalar parked in a VGPR lane comes
         // back): every lane may walk the body
         let back = skip(&[SET, USE, BACK], &[READ]);
-        assert!(without_skips(&back, false).is_none());
-        assert_eq!(skips(&without_skips(&back, true).expect("left out")), 0);
+        assert!(without_skips(&back, false, &Default::default()).is_none());
+        assert_eq!(skips(&without_skips(&back, true, &Default::default()).expect("left out")), 0);
         // ... or not read after the join at all
         let unread = skip(&[SET, USE], &[]);
-        assert_eq!(skips(&without_skips(&unread, false).expect("left out")), 0);
-        assert_eq!(skips(&without_skips(&unread, true).expect("left out")), 0);
+        assert_eq!(skips(&without_skips(&unread, false, &Default::default()).expect("left out")), 0);
+        assert_eq!(skips(&without_skips(&unread, true, &Default::default()).expect("left out")), 0);
         // ... or read only by a restore of EXEC that nothing uses before the next one
         // (s_mov_b64 exec, s[6:7]; s_mov_b64 exec, s[12:13]; v_mov_b32 v2, s0)
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
-        assert!(without_skips(&idle, false).is_none());
-        assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+        assert!(without_skips(&idle, false, &Default::default()).is_none());
+        assert_eq!(skips(&without_skips(&idle, true, &Default::default()).expect("left out")), 0);
     }
 
     #[test]

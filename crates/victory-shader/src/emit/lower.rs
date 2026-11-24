@@ -338,7 +338,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
-fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -349,10 +349,166 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+/// Per IR block: whether the host waves of a compute program's thread group can meet there
+/// (a group barrier): every thread of the group gets there, as often as every other –
+/// [`all_lane_blocks`] for a group of one console wave, [`group_blocks`] for a group of
+/// several; neither past a loop the iteration limit can take some threads out of
+/// ([`cut_short`]).
+fn meeting_blocks(p: &Program, st: &Structured, cs: crate::native::ComputeIo, wave64: bool) -> Option<Vec<bool>> {
+    let console_wave = if wave64 { 64 } else { 32 };
+    if cs.threads.iter().product::<u32>() > console_wave {
+        group_blocks(p, st, cs.initialized_sgprs())
+    } else {
+        let mut all = all_lane_blocks(st)?;
+        cut_short(p, st, &mut all);
+        Some(all)
+    }
+}
+
+/// Per IR block: every thread of a thread group of several console waves runs it, as often as
+/// every other thread – the blocks where the host group can meet (a group barrier) when each
+/// console wave is two host waves. [`all_lane_blocks`] is that for one console wave; with
+/// several, a branch on a scalar splits the group too where the scalar may differ between its
+/// console waves. A scalar is the same in every console wave of the group when it comes from
+/// the user data and group ids the hardware gives every wave, constants, scalar loads of
+/// addresses made of such scalars, and arithmetic on them; or from a first-lane or lane read
+/// of a vector value made only of such scalars in every thread. Anything from the lanes (masks,
+/// EXEC, vector results), the SGPRs the hardware leaves uninitialised (above `initialized`),
+/// the clock or the hardware registers is per wave, and so is a join of different values
+/// behind such a branch. Nor what the iteration limit may keep a thread from ([`cut_short`]).
+/// None with an indirect exit.
+/// shortcut: memory a scalar load reads is taken not to change during the dispatch (the
+/// console's scalar cache is not kept coherent with vector writes, so a title cannot count on
+/// that either).
+pub(super) fn group_blocks(p: &Program, st: &Structured, initialized: u8) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let regions = branch_regions(st)?;
+    let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let mut varying: HashSet<Value> = HashSet::new();
+    for &(r, v) in &p.inputs {
+        if !matches!(r, Reg::S(c) if c < initialized && !exec(r)) {
+            varying.insert(v);
+        }
+    }
+    // branches whose way may differ between the threads of the group
+    let mut split: HashSet<usize> = HashSet::new();
+    loop {
+        let before = (varying.len(), split.len());
+        for (b, block) in p.blocks.iter().enumerate().take(n) {
+            for phi in &block.phis {
+                if varying.contains(&phi.value) {
+                    continue;
+                }
+                let differ = phi.args.iter().any(|a| *a != phi.args[0]);
+                let behind = differ
+                    && regions.iter().any(|(d, region)| {
+                        split.contains(d) && (region[b] || block.preds.iter().any(|&q| q == *d || region[q]))
+                    });
+                if behind || phi.args.iter().any(|a| varying.contains(a)) {
+                    varying.insert(phi.value);
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst.writes.iter().all(|w| varying.contains(&w.1)) {
+                    continue;
+                }
+                let name = inst.name();
+                let reads = inst.reads.iter().any(|&(r, v)| !exec(r) && varying.contains(&v));
+                let vary = match &inst.fields {
+                    Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => {
+                        reads
+                            || inst.reads.iter().any(|r| exec(r.0))
+                            || name.starts_with("s_getreg")
+                            || name.starts_with("s_memtime")
+                            || name.starts_with("s_memrealtime")
+                    }
+                    // (a vector value the same in every thread, and lane reads of one)
+                    Fields::Valu(v) => {
+                        let plain = v.dpp.is_none()
+                            && !name.starts_with("v_mbcnt")
+                            && !name.starts_with("v_cmp")
+                            && !(name.contains("lane") && !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32"))
+                            && st.guards.get(b).and_then(|g| g.get(i)).is_some_and(Option::is_none);
+                        !plain || reads
+                    }
+                    _ => true,
+                };
+                if vary {
+                    varying.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        for (d, _) in &regions {
+            if let LaneExit::Branch { when, .. } = st.exits[*d]
+                && (st.wide.contains(d)
+                    || st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(v) if !varying.contains(v))))
+            {
+                split.insert(*d);
+            }
+        }
+        if (varying.len(), split.len()) == before {
+            break;
+        }
+    }
+    let mut all = vec![true; n];
+    for (d, region) in &regions {
+        if split.contains(d) {
+            for b in (0..n).filter(|&b| region[b]) {
+                all[b] = false;
+            }
+        }
+    }
+    cut_short(p, st, &mut all);
+    Some(all)
+}
+
+/// `all` (blocks every thread runs) without what a thread may not get to because the
+/// iteration limit took it out of the program ([`Lower::abort_block`]): a loop closed by a
+/// plain jump that not every thread runs leaves the threads still in it at the limit there,
+/// and they never reach the blocks the loop leads to.
+fn cut_short(p: &Program, st: &Structured, all: &mut [bool]) {
+    let n = all.len();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut place = vec![usize::MAX; p.blocks.len()];
+    for (k, &b) in order.iter().enumerate() {
+        place[b] = k;
+    }
+    let mut stack: Vec<usize> = (0..n)
+        .filter(|&b| !all[b] && matches!(st.exits[b], LaneExit::Jump(t) if place[t] <= place[b]))
+        .collect();
+    let mut seen = vec![false; n];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        all[b] = false;
+        match st.exits[b] {
+            LaneExit::Jump(t) => stack.push(t),
+            LaneExit::Branch { taken, not_taken, .. } => stack.extend([taken, not_taken]),
+            _ => {}
+        }
+    }
+}
+
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
-/// not post-dominate it, which only some lanes run. Not the branches the wave takes together
-/// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
+/// not strictly post-dominate it, which only some lanes run. Not the branches the wave takes
+/// together ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+    let mut regions = branch_regions(st)?;
+    regions.retain(|&(d, _)| match st.exits[d] {
+        // a wave-wide or uniform branch: all lanes go the same way
+        LaneExit::Branch { when, .. } => {
+            !(st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+        }
+        _ => false,
+    });
+    Some(regions)
+}
+
+/// Every branch (by its block), per lane or not, with its region: the blocks reachable from it
+/// that do not strictly post-dominate it, which a thread runs or not by the way it went there.
+/// None with an indirect exit.
+fn branch_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -392,15 +548,16 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     }
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
-        let LaneExit::Branch { when, .. } = *e else { continue };
-        if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
-        }
-        // blocks reachable from the lane branch that do not post-dominate it
+        let LaneExit::Branch { .. } = *e else { continue };
+        // Blocks reachable from the branch that do not strictly post-dominate it. The
+        // branch's own block is one when a path from the branch comes back to it: a loop it
+        // leaves per lane runs it again only in the lanes that stayed. (Leaving it out made the
+        // block of a loop's per-lane exit a block every lane runs; a barrier there waited for
+        // lanes that had left the loop and stood at the next barrier after it.)
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
@@ -1303,7 +1460,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
+                    if let Some(all) = meeting_blocks(p, x.st, cs, x.native.wave64) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().all(|inst| {
                                 !lds(inst) || all.get(b).copied().unwrap_or(false)
@@ -1362,13 +1519,21 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
-                        match all_lane_blocks(x.st) {
+                        match meeting_blocks(p, x.st, cs, x.native.wave64) {
                             None => why.push("an indirect exit"),
                             Some(all) if lds_meetings(p, x.st, &all).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
                         }
+                    }
+                    // (a group of several console waves: blocks one console wave runs whole but
+                    // the group not, behind a branch on a scalar of the wave's own)
+                    if group > 64
+                        && let (Some(group_all), Some(all)) = (meeting_blocks(p, x.st, cs, true), all_lane_blocks(x.st))
+                        && group_all != all
+                    {
+                        why.push("a branch the console waves of the group may take apart");
                     }
                     why.sort_unstable();
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));

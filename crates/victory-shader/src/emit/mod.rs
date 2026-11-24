@@ -102,6 +102,8 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod wave_group_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -355,15 +357,34 @@ pub fn emit(
         // without any branch that only skips code no lane is left for.
         let form = |p: Option<ir::Program>| {
             p.and_then(|p| {
-                let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
-                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-                Some((p, st, io, res))
+                let made = structure::structure(&p).and_then(|st| {
+                    let io = io::raise(&p, native)?;
+                    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+                    Ok((st, io, res))
+                });
+                match made {
+                    Ok((st, io, res)) => Some((p, st, io, res)),
+                    Err(e) => {
+                        if why {
+                            eprintln!("WAVE64-RETRY a form does not structure: {e}");
+                        }
+                        None
+                    }
+                }
             })
         };
+        // (the skips no lane takes: without the early-outs, the lanes walking the body with
+        // EXEC clear would)
+        let dead: std::collections::HashSet<usize> = st
+            .exits
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, structure::LaneExit::Branch { when, .. } if *when == structure::Bool::FALSE))
+            .map(|(b, _)| b)
+            .collect();
         let forms = [
-            ("without early-outs", form(ir::without_early_outs(p))),
-            ("without skips", form(ir::without_skips(p, false))),
+            ("without early-outs", form(ir::without_early_outs(p, &dead))),
+            ("without skips", form(ir::without_skips(p, false, &dead))),
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
@@ -379,6 +400,13 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
+        // What stood then (found 2026-11-24 in `2cc4c197ee29e291`, one of the two 64-thread
+        // programs this form gives 32-lane waves): the block that closes a loop each lane
+        // leaves on its own counted as one every lane runs (`lower::branch_regions` left the
+        // branch's own block out of its region), so the barriers before its LDS accesses stood
+        // inside that loop while the lanes that had left it waited at the next barrier after
+        // it. Such a block is now behind its branch, and the form takes that loop's exit
+        // wave-wide too. Left off until a title run says the form holds no other such case.
         let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
@@ -390,7 +418,7 @@ pub fn emit(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+                let deep = if deep_on { form(ir::without_skips(p, true, &dead)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
