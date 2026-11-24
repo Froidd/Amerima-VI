@@ -490,10 +490,12 @@ fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
 
 /// A group of two console waves; each wave reads s0 or its own lane 0's v0 + s0 as a scalar
 /// (`v_readfirstlane`, a different number in each wave) and branches on it around an LDS
-/// access: the first branch is one way for the whole group, the second is not.
+/// access: the first branch is one way for the whole group, the second is not – unless one of
+/// the title's barriers stands behind it too, which the title only does where every wave of
+/// the group goes the same way.
 #[test]
 fn a_branch_on_a_scalar_from_the_lanes_parts_the_console_waves_of_a_group() {
-    for (first_lane, parts) in [(false, false), (true, true)] {
+    for (first_lane, title_barrier, parts) in [(false, false, false), (true, false, true), (true, true, false)] {
         let mut a = Asm::default();
         a.op(&[vop2(V_LSHLREV_B32, 1, int(2), 0)]);
         if first_lane {
@@ -503,8 +505,11 @@ fn a_branch_on_a_scalar_from_the_lanes_parts_the_console_waves_of_a_group() {
         }
         a.op(&[0xBF06_8014]) // s_cmp_eq_u32 s20, 0
             .branch(0xBF85_0000, "past") // s_cbranch_scc1
-            .op(&ds(DS_WRITE_B32, 0, 1, 0))
-            .label("past")
+            .op(&ds(DS_WRITE_B32, 0, 1, 0));
+        if title_barrier {
+            a.op(&[S_WAITCNT_LGKM0, S_BARRIER]);
+        }
+        a.label("past")
             .op(&[S_WAITCNT_LGKM0])
             .op(&ds(DS_READ_B32, 7, 1, 0))
             .op(&[S_WAITCNT_LGKM0])
@@ -517,7 +522,7 @@ fn a_branch_on_a_scalar_from_the_lanes_parts_the_console_waves_of_a_group() {
         let all = lower::all_lane_blocks(&st).expect("all-lane blocks");
         assert!(all[write], "for one console wave the branch is uniform either way");
         let group = lower::group_blocks(&p, &st, 5).expect("group blocks");
-        assert_eq!(!group[write], parts, "first lane {first_lane}");
+        assert_eq!(!group[write], parts, "first lane {first_lane}, the title's barrier {title_barrier}");
     }
 }
 

@@ -326,6 +326,9 @@ pub fn emit(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        if why && let crate::native::StageIo::Cs(cs) = &native.io {
+            eprintln!("WAVE64-RETRY a thread group of {:?}: {:?}", cs.threads, original.as_ref().err());
+        }
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {

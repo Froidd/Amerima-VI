@@ -352,16 +352,16 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// Per IR block: whether the host waves of a compute program's thread group can meet there
 /// (a group barrier): every thread of the group gets there, as often as every other –
 /// [`all_lane_blocks`] for a group of one console wave, [`group_blocks`] for a group of
-/// several; neither past a loop the iteration limit can take some threads out of
-/// ([`cut_short`]).
+/// several.
+/// shortcut: a thread the iteration limit takes out of a loop closed by a plain jump leaves the
+/// program there (`abort_block`), before barriers the others may still meet at. The console
+/// cuts no loop short; the limit is for loops that run away on data the host has not got.
 fn meeting_blocks(p: &Program, st: &Structured, cs: crate::native::ComputeIo, wave64: bool) -> Option<Vec<bool>> {
     let console_wave = if wave64 { 64 } else { 32 };
     if cs.threads.iter().product::<u32>() > console_wave {
         group_blocks(p, st, cs.initialized_sgprs())
     } else {
-        let mut all = all_lane_blocks(st)?;
-        cut_short(p, st, &mut all);
-        Some(all)
+        all_lane_blocks(st)
     }
 }
 
@@ -375,8 +375,8 @@ fn meeting_blocks(p: &Program, st: &Structured, cs: crate::native::ComputeIo, wa
 /// of a vector value made only of such scalars in every thread. Anything from the lanes (masks,
 /// EXEC, vector results), the SGPRs the hardware leaves uninitialised (above `initialized`),
 /// the clock or the hardware registers is per wave, and so is a join of different values
-/// behind such a branch. Nor what the iteration limit may keep a thread from ([`cut_short`]).
-/// None with an indirect exit.
+/// behind such a branch – unless one of the title's own barriers stands behind it. None with an
+/// indirect exit.
 /// shortcut: memory a scalar load reads is taken not to change during the dispatch (the
 /// console's scalar cache is not kept coherent with vector writes, so a title cannot count on
 /// that either).
@@ -392,6 +392,7 @@ pub(super) fn group_blocks(p: &Program, st: &Structured, initialized: u8) -> Opt
     }
     // branches whose way may differ between the threads of the group
     let mut split: HashSet<usize> = HashSet::new();
+    let barrier = |b: usize| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
     loop {
         let before = (varying.len(), split.len());
         for (b, block) in p.blocks.iter().enumerate().take(n) {
@@ -438,11 +439,15 @@ pub(super) fn group_blocks(p: &Program, st: &Structured, initialized: u8) -> Opt
                 }
             }
         }
-        for (d, _) in &regions {
-            if let LaneExit::Branch { when, .. } = st.exits[*d]
-                && (st.wide.contains(d)
-                    || st.bools.support(when).iter().any(|a| !matches!(a, Atom::Uniform(v) if !varying.contains(v))))
-            {
+        for (d, region) in &regions {
+            let LaneExit::Branch { when, .. } = st.exits[*d] else { continue };
+            let atoms = st.bools.support(when);
+            let per_lane = st.wide.contains(d) || atoms.iter().any(|a| !matches!(a, Atom::Uniform(_)));
+            let per_wave = atoms.iter().any(|a| matches!(a, Atom::Uniform(v) if varying.contains(v)));
+            // A branch on a wave's own scalar around one of the title's barriers: the title
+            // takes it alike in every wave of the group, or that barrier would part the waves
+            // on the console too (the title's loop over a count it read for itself).
+            if per_lane || per_wave && !(0..n).any(|b| region[b] && barrier(b)) {
                 split.insert(*d);
             }
         }
@@ -458,36 +463,7 @@ pub(super) fn group_blocks(p: &Program, st: &Structured, initialized: u8) -> Opt
             }
         }
     }
-    cut_short(p, st, &mut all);
     Some(all)
-}
-
-/// `all` (blocks every thread runs) without what a thread may not get to because the
-/// iteration limit took it out of the program ([`Lower::abort_block`]): a loop closed by a
-/// plain jump that not every thread runs leaves the threads still in it at the limit there,
-/// and they never reach the blocks the loop leads to.
-fn cut_short(p: &Program, st: &Structured, all: &mut [bool]) {
-    let n = all.len();
-    let order = crate::ir::reverse_postorder(&p.blocks);
-    let mut place = vec![usize::MAX; p.blocks.len()];
-    for (k, &b) in order.iter().enumerate() {
-        place[b] = k;
-    }
-    let mut stack: Vec<usize> = (0..n)
-        .filter(|&b| !all[b] && matches!(st.exits[b], LaneExit::Jump(t) if place[t] <= place[b]))
-        .collect();
-    let mut seen = vec![false; n];
-    while let Some(b) = stack.pop() {
-        if std::mem::replace(&mut seen[b], true) {
-            continue;
-        }
-        all[b] = false;
-        match st.exits[b] {
-            LaneExit::Jump(t) => stack.push(t),
-            LaneExit::Branch { taken, not_taken, .. } => stack.extend([taken, not_taken]),
-            _ => {}
-        }
-    }
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
