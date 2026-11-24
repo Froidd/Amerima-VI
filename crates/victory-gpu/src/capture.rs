@@ -330,10 +330,9 @@ pub(crate) fn note_target(resource: crate::object::This) {
     }
     if present_1440p_on()
         && let Some(copy) = crate::resource::host_copy(resource)
+        && is_1440p(&copy)
     {
-        if is_1440p(&copy) {
-            *LAST_1440P.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
-        }
+        *LAST_1440P.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
     }
     if !dump_on() || !listed(crate::queue::presented() + 1) {
         return;

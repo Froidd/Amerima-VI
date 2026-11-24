@@ -65,16 +65,15 @@ const fn vgpr(n: u8) -> u16 {
     256 + n as u16
 }
 
-/// Builds and lowers a 1-thread synthetic RDNA2 compute shader that receives
-/// 4 dwords of root constants in `s0..s3`, runs `body` (leaving its result in
-/// `v0`), and stores `v0` to dword 0 of the raw UAV at heap index 0.
-
 /// One test at a time: with these tests on the hardware adapter and WARP
 /// from several test threads at once, now and then none of their
 /// dispatches ever completes and the test binary hangs. Other GPU tests
 /// (`bvh_tests`) take it too.
 pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Builds and lowers a 1-thread synthetic RDNA2 compute shader that receives
+/// 4 dwords of root constants in `s0..s3`, runs `body` (leaving its result in
+/// `v0`), and stores `v0` to dword 0 of the raw UAV at heap index 0.
 fn build_valu_cs(body: &[u32]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
