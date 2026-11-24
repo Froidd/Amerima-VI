@@ -26,6 +26,9 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// The kind of view each slot last held ([`NullKind`]): when the title
+    /// releases its resource the slot becomes a null view of that kind.
+    kinds: Mutex<Vec<NullKind>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -165,6 +168,7 @@ impl HostHeap {
             spare: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            kinds: Mutex::new(vec![NullKind::Unknown; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; extra as usize])),
         };
@@ -458,14 +462,33 @@ impl HostHeap {
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+            // title released): nothing to read. A released slot reads as
+            // the kind of view it held: shaders still index it (the console
+            // reads stale memory there), and a null of another kind (a 2D
+            // texture where a buffer was) is a mismatch the GPU does not
+            // survive in general (the world's skinned shadow meshes on an
+            // RTX 5080, 2026-11-24).
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
-                self.make_null(index);
+                let kind = self.kinds.lock().unwrap_or_else(|e| e.into_inner())[index as usize];
+                if self.sampler {
+                    self.make_null(index);
+                } else {
+                    kind.make(self.cpu(index));
+                    self.keep(index, None);
+                }
             }
             return None;
         };
         if made[index as usize] != key {
+            if let Some(k) = self
+                .kinds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(index as usize)
+            {
+                *k = NullKind::of(&view);
+            }
             let later = !for_draw && view.is_buffer();
             made[index as usize] = if later { 0 } else { key };
             let kept = if later {
@@ -1048,6 +1071,96 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
+/// The kind of null view a slot gets where it held `view`, as [`null_for`]
+/// makes it: one byte's worth per slot, kept after the view is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NullKind {
+    /// Not known (never made, or a kind with no null of its own): a null
+    /// 2D texture view, as every slot starts.
+    Unknown,
+    /// A shader view of a buffer.
+    Buffer,
+    /// A constant buffer.
+    Constant,
+    /// An unordered view of a buffer.
+    UnorderedBuffer,
+    /// An unordered view of a texture of this view dimension (the title's
+    /// `D3D12_UAV_DIMENSION`, none: 2D).
+    UnorderedTexture(Option<u8>),
+    /// A shader view of a texture of this view dimension (the title's
+    /// `D3D12_SRV_DIMENSION`, 2 to 10).
+    Texture(u8),
+}
+
+impl NullKind {
+    pub(crate) fn of(view: &View) -> Self {
+        let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+        let dim = |d: u32| u8::try_from(d).ok();
+        match view {
+            View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+                NullKind::UnorderedBuffer
+            }
+            View::Unordered(_, _, desc) => NullKind::UnorderedTexture(desc.and_then(|d| dim(d[1]))),
+            View::Placed(true, resource, _) if resource[0] == 1 => NullKind::UnorderedBuffer,
+            View::Placed(true, _, desc) => NullKind::UnorderedTexture(dim(desc[1])),
+            View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+                NullKind::Buffer
+            }
+            View::Placed(false, resource, _) if resource[0] == 1 => NullKind::Buffer,
+            View::Shader(_, Some(desc)) => NullKind::texture(desc[1]),
+            View::Placed(false, _, desc) => NullKind::texture(desc[1]),
+            View::Constant(..) => NullKind::Constant,
+            _ => NullKind::Unknown,
+        }
+    }
+
+    /// A shader view of title dimension `d`: a texture one, else unknown.
+    fn texture(d: u32) -> Self {
+        match u8::try_from(d) {
+            Ok(d @ 2..=10) => NullKind::Texture(d),
+            _ => NullKind::Unknown,
+        }
+    }
+
+    /// Makes the null view of this kind at `at`.
+    fn make(self, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let Some(host) = host() else { return };
+        match self {
+            NullKind::Unknown => null_view(at),
+            NullKind::Buffer => null_buffer_view(at),
+            NullKind::Texture(d) => {
+                let mut words = [0u32; 10];
+                words[1] = u32::from(d);
+                null_like(&words, at);
+            }
+            NullKind::Constant => {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                // SAFETY: a slot of our heap; a zero location makes a null view.
+                unsafe { host.device.CreateConstantBufferView(Some(&desc), at) }
+            }
+            NullKind::UnorderedBuffer | NullKind::UnorderedTexture(_) => {
+                let desc = match self {
+                    NullKind::UnorderedTexture(d) => null_uav_desc(d.map(u32::from)),
+                    _ => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_UINT,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        ..Default::default()
+                    },
+                };
+                // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&desc),
+                        at,
+                    )
+                };
+            }
+        }
+    }
+}
+
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -1216,6 +1329,44 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A released slot's null is of the kind of view it held, as
+    /// `null_for` would make it: buffers stay buffers, textures keep their
+    /// dimension, unordered views stay unordered.
+    #[test]
+    fn released_slots_keep_the_kind_of_view_they_held() {
+        // Title view dimensions: 1 buffer, 4 2D texture, 8 3D, 9 cube.
+        let desc = |d: u32| {
+            let mut w = [0u32; 10];
+            w[1] = d;
+            Some(w)
+        };
+        let placed = |uav: bool, resource_dim: u32, view_dim: u32| {
+            let mut r = [0u32; 14];
+            r[0] = resource_dim;
+            let mut v = [0u32; 16];
+            v[1] = view_dim;
+            View::Placed(uav, r, v)
+        };
+        let cases = [
+            (View::Shader(0, None), NullKind::Unknown),
+            (View::Shader(0, desc(1)), NullKind::Buffer),
+            (View::Shader(0, desc(4)), NullKind::Texture(4)),
+            (View::Shader(0, desc(9)), NullKind::Texture(9)),
+            (View::Constant(0x1000, 256), NullKind::Constant),
+            (View::Unordered(0, 0, desc(1)), NullKind::UnorderedBuffer),
+            (View::Unordered(0, 0, desc(8)), NullKind::UnorderedTexture(Some(8))),
+            (View::Unordered(0, 0, None), NullKind::UnorderedTexture(None)),
+            (placed(false, 1, 0), NullKind::Buffer),
+            (placed(false, 3, 4), NullKind::Texture(4)),
+            (placed(true, 1, 0), NullKind::UnorderedBuffer),
+            (placed(true, 4, 8), NullKind::UnorderedTexture(Some(8))),
+            (View::Sampler([0; 13]), NullKind::Unknown),
+        ];
+        for (view, want) in cases {
+            assert_eq!(NullKind::of(&view), want, "{view:?}");
+        }
+    }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.
