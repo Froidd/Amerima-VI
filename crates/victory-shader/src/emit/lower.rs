@@ -275,6 +275,9 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
+    /// Wave sums of doubles made ([`Self::double_sum`]): by the two dwords' sources, the mask
+    /// and the IR block, the sum's two dwords.
+    double_sums: HashMap<(Value, Value, Value, usize), (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -1533,6 +1536,7 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: HashMap::new(),
+            double_sums: HashMap::new(),
             balloting: HashSet::new(),
             def_block: p
                 .blocks
@@ -1813,6 +1817,23 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        if let Op::AddD {
+            high,
+            pair,
+            pair_ident,
+        } = op
+        {
+            if prefix.is_some() {
+                return Err("a wave prefix of doubles");
+            }
+            let (lo, hi) = if high {
+                ((pair, pair_ident), (src, ident))
+            } else {
+                ((src, ident), (pair, pair_ident))
+            };
+            let (l, h) = self.double_sum(lo, hi, mask)?;
+            return Ok(if high { h } else { l });
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -2024,6 +2045,104 @@ impl<'a> Lower<'a> {
         let total = self.s.m.bin(c, Bin::And, total, low);
         let first = self.s.m.bin(c, Bin::And, lo, high);
         Ok(self.s.m.bin(c, Bin::Or, first, total))
+    }
+
+    /// `WaveActiveSum` of doubles (`lo` and `hi`: the sources of each lane's two dwords,
+    /// and the identity each takes outside `mask`), bit for bit as the console adds them:
+    /// the order counts, and the compiler's is the balanced tree over the lanes in their
+    /// order ([`super::wave::buddies`]), each step a `v_add_f64`, which DXIL's double
+    /// addition is (round to nearest even). Each lane adds its partner's partial sum, read
+    /// from the lane whose number differs in one bit, step by step; two host waves of 32
+    /// then exchange their halves' sums for the last addition. The two dwords of the sum,
+    /// made once per IR block for both of the section's values that hold them.
+    /// Refused where [`Self::half_sum`] is, for the same reasons.
+    fn double_sum(
+        &mut self,
+        lo: (Value, u32),
+        hi: (Value, u32),
+        mask: Value,
+    ) -> Result<(V, V), Why> {
+        let key = (lo.0, hi.0, mask, self.cur_ir);
+        if let Some(&sum) = self.double_sums.get(&key) {
+            return Ok(sum);
+        }
+        const WHERE: Why = "a wave sum of doubles where not every lane runs";
+        let threads = self.s.threads.ok_or("a wave sum of doubles outside compute")?;
+        let wave = self.wave();
+        if !threads.iter().product::<u32>().is_multiple_of(wave) {
+            return Err("a wave sum of doubles in a wave that is not full");
+        }
+        if self.local {
+            return Err("a wave sum of doubles in a half-wave");
+        }
+        // two host waves of 32 that exchange, or one host wave of the console's lanes
+        let halves = match (&self.exchange, self.s.wave_size) {
+            (Some((_, false, _)), _) => true,
+            (None, Some(w)) if w == wave => false,
+            _ => return Err("a wave sum of doubles on these waves"),
+        };
+        let every = if halves {
+            self.all_lanes(self.cur_ir)
+        } else {
+            all_lane_blocks(self.x.st)
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+        };
+        if !every {
+            if halves {
+                need(self.cur_ir);
+            }
+            return Err(WHERE);
+        }
+        let c = self.cur;
+        let &m = self
+            .x
+            .st
+            .masks
+            .get(&mask)
+            .ok_or("a wave reduction's untracked mask")?;
+        let on = self.boolean(m, c)?;
+        let term = |l: &mut Self, (v, ident): (Value, u32)| -> Result<V, Why> {
+            let x = l.i32_of(v)?;
+            let id = l.s.m.i32(ident);
+            Ok(l.s.m.select(c, on, x, id))
+        };
+        let (tl, th) = (term(self, lo)?, term(self, hi)?);
+        self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
+        let f64t = self.s.m.double();
+        let i32t = self.s.t.i32;
+        let split = self.s.m.named_struct("dx.types.splitdouble", vec![i32t; 2]);
+        let make = |l: &mut Self, at: usize, lo: V, hi: V| {
+            l.s.op(at, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi])
+        };
+        let dwords = |l: &mut Self, at: usize, d: V| {
+            let r = l.s.op(at, "splitDouble.f64", Attr::ReadNone, split, 102, &[d]);
+            (l.s.m.extract(at, r, 0), l.s.m.extract(at, r, 1))
+        };
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mut sum = make(self, c, tl, th);
+        let (mut sl, mut sh) = (tl, th);
+        let steps = if halves { 5 } else { wave.trailing_zeros() };
+        for step in 0..steps {
+            let bit = self.s.m.i32(1 << step);
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let (rl, rh) = (self.read_lane(sl, partner), self.read_lane(sh, partner));
+            let theirs = make(self, c, rl, rh);
+            sum = self.s.m.bin(c, Bin::Add, sum, theirs);
+            (sl, sh) = dwords(self, c, sum);
+        }
+        let total = if halves {
+            let (ll, ul) = self.exchange_halves(c, sl);
+            let c = self.cur;
+            let (lh, uh) = self.exchange_halves(c, sh);
+            let c = self.cur;
+            let (lower, upper) = (make(self, c, ll, lh), make(self, c, ul, uh));
+            let t = self.s.m.bin(c, Bin::Add, lower, upper);
+            dwords(self, c, t)
+        } else {
+            (sl, sh)
+        };
+        self.double_sums.insert(key, total);
+        Ok(total)
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {

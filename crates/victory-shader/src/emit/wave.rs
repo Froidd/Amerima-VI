@@ -34,6 +34,14 @@ pub(crate) enum Op {
     Or,
     And,
     Xor,
+    /// One dword of a sum of doubles (`v_add_f64` on register pairs): the low dword
+    /// (`high` false) or the high one, with the other dword's source and identity. Not
+    /// associative either, so only the balanced tree is followed, as for [`Op::AddH`].
+    AddD {
+        high: bool,
+        pair: Value,
+        pair_ident: u32,
+    },
 }
 
 impl Op {
@@ -61,7 +69,7 @@ impl Op {
     fn identity(self, k: u32) -> bool {
         match self {
             Op::AddU | Op::AddH | Op::Or | Op::Xor | Op::MaxU => k == 0,
-            Op::AddF => k == 0 || k == 0x8000_0000,
+            Op::AddF | Op::AddD { .. } => k == 0 || k == 0x8000_0000,
             Op::MinU | Op::And => k == u32::MAX,
             Op::MinI => k == 0x7FFF_FFFF,
             Op::MaxI => k == 0x8000_0000,
@@ -72,7 +80,73 @@ impl Op {
 
     /// Counting a lane twice changes the result.
     fn counts(self) -> bool {
-        matches!(self, Op::AddU | Op::AddF | Op::AddH | Op::Xor)
+        matches!(self, Op::AddU | Op::AddF | Op::AddH | Op::Xor | Op::AddD { .. })
+    }
+}
+
+/// The two dwords of a lane's double in a section.
+type Pair = (Sym, Sym);
+
+/// `a + b` of two lanes' doubles (`v_add_f64`): the balanced tree's next step over one
+/// masked source pair (see [`buddies`]), or the other operand where one is -0, the only
+/// double that leaves every other unchanged (+0 + -0 is +0).
+fn combine_doubles(a: Pair, b: Pair) -> Pair {
+    let minus_zero = (Sym::K(0), Sym::K(0x8000_0000));
+    if a == minus_zero {
+        return b;
+    }
+    if b == minus_zero {
+        return a;
+    }
+    // (lo source, hi source, mask, lo identity, hi identity, lanes)
+    let parts = |(lo, hi): Pair| match (lo, hi) {
+        (
+            Sym::Red {
+                op: ol,
+                src: sl,
+                mask: ml,
+                ident: il,
+                lanes: ll,
+            },
+            Sym::Red {
+                op: oh,
+                src: sh,
+                mask: mh,
+                ident: ih,
+                lanes: lh,
+            },
+        ) if ml == mh
+            && ll == lh
+            && ol.is_none_or(|o| o == Op::AddD { high: false, pair: sh, pair_ident: ih })
+            && oh.is_none_or(|o| o == Op::AddD { high: true, pair: sl, pair_ident: il }) =>
+        {
+            Some((sl, sh, ml, il, ih, ll))
+        }
+        _ => None,
+    };
+    match (parts(a), parts(b)) {
+        (Some((sl, sh, m, il, ih, la)), Some((tl, th, n, jl, jh, lb)))
+            if (sl, sh, m, il, ih) == (tl, th, n, jl, jh) && la & lb == 0 && buddies(la, lb) =>
+        {
+            let lanes = la | lb;
+            (
+                Sym::Red {
+                    op: Some(Op::AddD { high: false, pair: sh, pair_ident: ih }),
+                    src: sl,
+                    mask: m,
+                    ident: il,
+                    lanes,
+                },
+                Sym::Red {
+                    op: Some(Op::AddD { high: true, pair: sl, pair_ident: il }),
+                    src: sh,
+                    mask: m,
+                    ident: ih,
+                    lanes,
+                },
+            )
+        }
+        _ => (Sym::Unknown, Sym::Unknown),
     }
 }
 
@@ -299,6 +373,22 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             continue;
         }
         if let Fields::Sop { src, .. } = &inst.fields {
+            // A copy keeps what it copies (the compiler moves a sum of doubles it read
+            // from a lane into the pair it converts).
+            if name == "s_mov_b32"
+                && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
+            {
+                let x = match src.first() {
+                    Some(&Operand::Scalar { code, .. }) if code != NULL => inst
+                        .read(Reg::S(code))
+                        .map(|r| uni.get(&r).copied().unwrap_or(Sym::Uni(r))),
+                    Some(&Operand::Const(c)) => crate::resource::inline(c).map(Sym::K),
+                    Some(&Operand::Literal(x)) => Some(Sym::K(x)),
+                    _ => None,
+                };
+                uni.insert(w, x.unwrap_or(Sym::Unknown));
+                continue;
+            }
             if name.starts_with("s_and_b")
                 && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
                 && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
@@ -356,6 +446,49 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     .and_then(|l| x.get(l as usize).copied())
                     .unwrap_or(Sym::Unknown);
                 uni.insert(w, s);
+            }
+            continue;
+        }
+        if name == "v_add_f64" {
+            // Each lane's double as its two dwords; the sum of two pairs.
+            let pair = |op: &Operand| -> Option<Vec<Pair>> {
+                let (lo, hi) = match *op {
+                    Operand::Vector { reg, .. } => (
+                        Operand::Vector { reg, dwords: 1 },
+                        Operand::Vector { reg: reg + 1, dwords: 1 },
+                    ),
+                    Operand::Scalar { code, .. } if code != NULL => (
+                        Operand::Scalar { code, dwords: 1 },
+                        Operand::Scalar { code: code + 1, dwords: 1 },
+                    ),
+                    _ => return None,
+                };
+                let (l, h) = (lanes(&lo, &vec, &uni), lanes(&hi, &vec, &uni));
+                Some(l.into_iter().zip(h).collect())
+            };
+            let sum = match (v.dst, v.src.first().and_then(pair), v.src.get(1).and_then(pair)) {
+                (Some(Operand::Vector { reg, .. }), Some(a), Some(b))
+                    if !modifiers && v.dpp.is_none() && exec == all =>
+                {
+                    let (lo, hi): (Vec<Sym>, Vec<Sym>) =
+                        a.into_iter().zip(b).map(|(x, y)| combine_doubles(x, y)).unzip();
+                    Some([(reg, lo), (reg + 1, hi)])
+                }
+                _ => None,
+            };
+            match sum {
+                Some(halves) => {
+                    for (reg, lanes) in halves {
+                        if let Some(w) = inst.write(Reg::V(reg)) {
+                            vec.insert(w, lanes);
+                        }
+                    }
+                }
+                None => {
+                    for &(_, w) in &inst.writes {
+                        vec.insert(w, vec![Sym::Unknown; wave as usize]);
+                    }
+                }
             }
             continue;
         }
