@@ -78,12 +78,13 @@ scripts/run-game.sh "$PWD/target/diag/victory.exe" my-run 420
 The script runs the title for the given seconds, stops it and keeps the
 log as `<runs dir>/<name>.txt` (`VICTORY_RUNS_DIR`, default
 `$TEMP/victory-runs`; outside the repository). It takes a machine-wide
-lock (one title at a time) and **ends every `victory.exe` on the machine
-when it finishes**, a `translate` or `precompile` of another session among
-them: do not start one while a run is going.
+lock (one title at a time; a lock whose script is gone is taken over) and
+stops only the title it started.
 
-- With an existing profile in the data folder, the world starts with no
-  input about two minutes after launch on a warm shader cache.
+- The start screen waits for a button: the script presses Enter at 12, 20,
+  30 and 45 s (`VICTORY_KEYS`, diagnostics builds; set it to override).
+  With an existing profile in the data folder the world then starts about
+  two minutes after launch on a warm shader cache.
 - A fresh data folder goes through the first-boot screens, which need
   input (`VICTORY_KEYS`).
 - **Pitfall:** a save written in the world makes the next boot pick

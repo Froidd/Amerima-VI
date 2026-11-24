@@ -76,9 +76,18 @@ cargo xtask policy
 Only through `scripts/run-game.sh <exe> <name> <seconds>` (`ROADMAP.md`,
 section 2). Things that have cost time:
 
-- The script **ends every `victory.exe` on the machine** when it finishes.
-  A `translate` or `precompile` started beside a run dies silently with
-  empty output.
+- The title's start screen **waits for a button**. The script presses Enter
+  for it (`VICTORY_KEYS`, diagnostics builds); a title started any other way
+  stands at that screen at 30 frames a second until someone presses a key,
+  which looks like a hang.
+- The script stops only the title it started, and takes over a lock whose
+  script is gone. Copies of it from before 2026-11-25 (in older worktrees)
+  ended every `victory.exe` on the machine and left the lock behind when
+  killed: merge `main` before running the title from an old worktree.
+- Do not edit `scripts/run-game.sh` while a run uses it: the shell reads the
+  file as it goes, and the run breaks.
+- A run's scene depends on how fast the menus and the cutscene went: frame
+  numbers do not match between runs. Compare by scene, not by number.
 - Every new `victory.exe` has a cold shader cache: the first run translates
   while the title waits. Run `victory precompile` first, or do not read
   speed off a first run.
