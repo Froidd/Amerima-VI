@@ -1,5 +1,7 @@
 # victory-gta6
 
+# Amerima DC: https://discord.gg/8turetW9qd
+
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), the
 compatibility layer that runs the Xbox Series build of Grand Theft Auto VI
 natively on Windows from files the user supplies. This fork follows upstream
@@ -79,8 +81,6 @@ status section describes upstream, not this fork.
 ---
 
 # VIctory
-
-# Amerima DC: https://discord.gg/8turetW9qd
 
 Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
 the user supplies.
