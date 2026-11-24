@@ -1714,6 +1714,11 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(stage) = p.stages.first()
+            && stage.shader.translated().is_some_and(|t| t.host.approximate)
+        {
+            crate::pipeline::note_approximate(&stage.shader);
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report

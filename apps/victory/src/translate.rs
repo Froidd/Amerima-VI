@@ -71,6 +71,13 @@ struct Tally {
     ms_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
+    /// Console wave64 compute programs given another form for a host of
+    /// 32-lane waves (`emit::take_wave_form`), by form.
+    wave_forms: BTreeMap<String, usize>,
+    /// Of those, the ones in an approximate form (each host wave taking its
+    /// own wave-wide results), by what keeps them from the exact one, with
+    /// the first such program.
+    approximate: BTreeMap<&'static str, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
@@ -134,6 +141,12 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
+        for (form, n) in other.wave_forms {
+            *self.wave_forms.entry(form).or_default() += n;
+        }
+        for (reason, (n, example)) in other.approximate {
+            self.approximate.entry(reason).or_insert((0, example)).0 += n;
+        }
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
@@ -291,6 +304,21 @@ pub fn run(
                 _ => "not emitted".to_owned(),
             };
             println!("pair {v} + {p}: {made}");
+        }
+    }
+    if !t.wave_forms.is_empty() {
+        println!(
+            "wave64       {} compute programs in another form for 32-lane waves, {} of them approximate (each host wave takes its own wave-wide results)",
+            t.wave_forms.values().sum::<usize>(),
+            t.approximate.values().map(|a| a.0).sum::<usize>()
+        );
+        for (form, n) in &t.wave_forms {
+            println!("  {n:>7}  form: {form}");
+        }
+        let mut approximate: Vec<_> = t.approximate.iter().collect();
+        approximate.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        for (reason, (n, example)) in approximate {
+            println!("  {n:>7}  approximate: {reason}  (e.g. {example})");
         }
     }
     let mut lines = t.lines;
@@ -457,7 +485,26 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    let emitted = emit::emit(container, &p, &program, &s, &i, &r);
+                    // The form a wave64 program got on a host of 32-lane waves, and whether
+                    // that form computes what the console does.
+                    if let (Some(form), Ok(_)) = (emit::take_wave_form(), &emitted) {
+                        let threads = match p.io {
+                            victory_shader::native::StageIo::Cs(cs) => cs.threads,
+                            _ => [0; 3],
+                        };
+                        let [x, y, z] = threads;
+                        *t.wave_forms.entry(form.form.clone()).or_default() += 1;
+                        let mut line = format!("{}  wave64 form: {}; threads {x}x{y}x{z}", label(), form.form);
+                        if let Some((offset, what)) = form.approximate {
+                            line.push_str(&format!("; approximate: at {offset:#x}: {what}"));
+                            t.approximate.entry(what).or_insert_with(|| (0, label())).0 += 1;
+                        }
+                        if t.list {
+                            t.lines.push(line);
+                        }
+                    }
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
