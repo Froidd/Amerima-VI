@@ -1028,6 +1028,9 @@ pub(crate) struct HostTexture {
     /// its unordered access views name; lists keep the two coherent
     /// (`HostList::transition`).
     pub(crate) twin: Option<std::sync::Arc<HostTexture>>,
+    /// For a depth target with stencil, the buffer between its depth plane
+    /// and its twin ([`crate::planar_twin`]).
+    pub(crate) staging: Option<crate::planar_twin::Staging>,
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -1072,6 +1075,9 @@ pub(crate) fn host_unordered<'a>(
     };
     // SAFETY: a live resource.
     let typeless = unsafe { twin.texture.GetDesc() }.Format.0 as u32;
+    if typeless == crate::planar_twin::TWIN_FORMAT {
+        return Some((&twin.texture, Some(typeless)));
+    }
     let format = TWIN_FORMATS
         .iter()
         .find(|&&(f, _)| f == typeless)
@@ -1303,20 +1309,26 @@ fn hand_out_resource(
             let state = crate::host::legal_state(&texture, crate::host::texture_state(state));
             // Depth and unordered access (see `host_texture`).
             const BOTH: u32 = 2 | 4;
-            let twin = (desc.flags & BOTH == BOTH)
-                .then(|| host_twin(&texture))
-                .flatten()
-                .map(|texture| {
-                    std::sync::Arc::new(HostTexture {
-                        texture,
-                        state: 0.into(),
-                        twin: None,
-                    })
-                });
+            let (twin, staging) = if desc.flags & BOTH != BOTH {
+                (None, None)
+            } else if let Some((twin, staging)) = crate::planar_twin::make(&texture) {
+                (Some(twin), Some(staging))
+            } else {
+                (host_twin(&texture), None)
+            };
+            let twin = twin.map(|texture| {
+                std::sync::Arc::new(HostTexture {
+                    texture,
+                    state: 0.into(),
+                    twin: None,
+                    staging: None,
+                })
+            });
             std::sync::Arc::new(HostTexture {
                 texture,
                 state: state.into(),
                 twin,
+                staging,
             })
         }),
     });

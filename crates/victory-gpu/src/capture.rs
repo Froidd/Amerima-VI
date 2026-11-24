@@ -27,6 +27,28 @@ pub(crate) fn listed(n: u64) -> bool {
             .collect()
     })
     .contains(&n)
+        || asked(n)
+}
+
+/// Frames asked for while the title runs: the first frame begun after a
+/// file named `now` appears in the capture folder (the file is removed),
+/// to catch a frame whose number is not known in advance.
+fn asked(n: u64) -> bool {
+    // (The newest frame checked, the frames picked.)
+    static PICKED: std::sync::Mutex<(u64, Vec<u64>)> = std::sync::Mutex::new((0, Vec::new()));
+    let Some(folder) = folder() else {
+        return false;
+    };
+    let mut picked = PICKED.lock().unwrap_or_else(|e| e.into_inner());
+    if n > picked.0 {
+        picked.0 = n;
+        let flag = folder.join("now");
+        if flag.is_file() && std::fs::remove_file(&flag).is_ok() {
+            tracing::info!(frame = n, "capture asked for");
+            picked.1.push(n);
+        }
+    }
+    picked.1.contains(&n)
 }
 
 /// Whether frame `n` is saved.

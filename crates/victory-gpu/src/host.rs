@@ -180,10 +180,20 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
+        // Diagnostics: a hardware adapter by part of its name
+        // (`VICTORY_D3D12_ADAPTER`, case-insensitive), for machines with
+        // several GPUs: whether a failure follows the GPU or the title.
+        let named = std::env::var("VICTORY_D3D12_ADAPTER")
+            .ok()
+            .filter(|w| cfg!(feature = "diagnostics") && !w.trim().is_empty());
         if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some() {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
+        } else if let Some(wanted) = named {
+            let (adapter, name) = named_adapter(&wanted)?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            tracing::info!(adapter = %name, "host device on the adapter VICTORY_D3D12_ADAPTER names");
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
@@ -242,6 +252,35 @@ fn create() -> windows::core::Result<Host> {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
+/// The first hardware adapter whose description contains `wanted`
+/// (case-insensitive), and that description.
+fn named_adapter(wanted: &str) -> windows::core::Result<(IDXGIAdapter1, String)> {
+    let wanted = wanted.trim().to_lowercase();
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let mut seen = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let desc = adapter.GetDesc1()?;
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                && name.to_lowercase().contains(&wanted)
+            {
+                return Ok((adapter, name));
+            }
+            seen.push(name);
+        }
+        tracing::warn!(wanted, ?seen, "VICTORY_D3D12_ADAPTER: no hardware adapter matches");
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    }
+}
+
 fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
@@ -648,6 +687,10 @@ pub(crate) struct HostList {
     /// Depth targets the list gave unordered access to since it last made
     /// them current: their twins hold their contents until copied back.
     twins: Mutex<Vec<HostCopy>>,
+    /// A depth conversion replaced the compute root signature and the
+    /// pipeline since the draw state last bound its own
+    /// ([`HostList::take_clobbered`]).
+    clobbered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// The pipelines the list binds, for reports of slow submissions.
@@ -755,6 +798,16 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some()
     })
+}
+
+/// Whether every noted command runs alone (`VICTORY_GPU_SERIAL`, with
+/// `VICTORY_D3D12_DRED`): a global UAV barrier before each, so a removed
+/// device's breadcrumbs name the one command that was running rather than
+/// the run of commands between two barriers. Slow: nothing overlaps.
+#[cfg(feature = "diagnostics")]
+fn serial() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dred_on() && std::env::var_os("VICTORY_GPU_SERIAL").is_some())
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -946,6 +999,7 @@ impl Host {
                 states: Mutex::default(),
                 buffers: Mutex::default(),
                 twins: Mutex::default(),
+                clobbered: Default::default(),
                 prelude: (prelude_allocator, prelude),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -1491,9 +1545,39 @@ impl HostList {
         unordered
     }
 
+    /// Whether a depth conversion replaced the compute root signature and
+    /// pipeline since the last call: the draw state binds its own again.
+    pub(crate) fn take_clobbered(&self) -> bool {
+        self.clobbered.swap(false, Ordering::Relaxed)
+    }
+
     /// Records a copy of all of `src` into `dst` (a depth target and its
     /// twin), with the transitions it needs.
     fn copy_texture(&self, dst: &HostCopy, src: &HostCopy) {
+        // A depth target with stencil and its twin: through the staging
+        // buffer (see `planar_twin`).
+        let planar = match (&dst.staging, &src.staging) {
+            (Some(s), None) => Some((dst, src, s, false)),
+            (None, Some(s)) => Some((src, dst, s, true)),
+            _ => None,
+        };
+        if let Some((depth, twin, staging, to_twin)) = planar {
+            const COPY_DEST: u32 = 0x400;
+            const COPY_SOURCE: u32 = 0x800;
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                [self.move_to(dst, COPY_DEST), self.move_to(src, COPY_SOURCE)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            if !barriers.is_empty() {
+                // SAFETY: an open list and live textures.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+            }
+            if crate::planar_twin::copy(self, &depth.texture, &twin.texture, staging, to_twin) {
+                self.clobbered.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> =
@@ -1574,6 +1658,10 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if dred_on() {
+            if serial() {
+                // SAFETY: an open list; a UAV barrier on no resource.
+                unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+            }
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
@@ -1701,26 +1789,44 @@ impl HostList {
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
+    /// submission of the list from the first use after a reset on. Its
+    /// second word counts the records the argument clamp found past the
+    /// API's limits; that count from the list's previous run (finished:
+    /// the list was reset since) goes to [`crate::indirect::take_rejected`]
+    /// when the budget is zeroed.
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(256)?;
+                // SAFETY: the new buffer's own mapped words.
+                unsafe { (d as *mut u32).add(1).write_volatile(0) };
                 Some((b, d as usize))
             })
             .as_ref()?;
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped word, written before it runs.
-            deferred
-                .copies
-                .push(Step::Host(Box::new(move || unsafe { (at as *mut u32).write_volatile(0) })));
+            let at = *data as *mut u32 as usize;
+            // SAFETY: the list's own mapped words, written before it runs
+            // and after its previous run finished.
+            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                let words = at as *mut u32;
+                crate::indirect::note_rejected(words.add(1).read_volatile());
+                words.write_volatile(0);
+                words.add(1).write_volatile(0);
+            })));
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// Word `k` of the list's budget as its last run left it (tests).
+    #[cfg(test)]
+    pub(crate) fn budget_word(&self, k: usize) -> Option<u32> {
+        let (_, data) = self.budget.get()?.as_ref()?;
+        // SAFETY: the list's own mapped words; its run finished.
+        Some(unsafe { (*data as *const u32).add(k).read_volatile() })
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -2389,6 +2495,14 @@ impl Meter {
                  {indirect:.0} indirect",
                 making = crate::pipeline::making()
             );
+            let rejected = crate::indirect::take_rejected();
+            if rejected > 0 {
+                tracing::warn!(
+                    rejected,
+                    "indirect records past the API's limits ran empty (garbage arguments: \
+                     the pass that writes them dropped or wrong)"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(frames);

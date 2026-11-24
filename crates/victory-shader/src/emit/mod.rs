@@ -94,6 +94,8 @@ mod image_tests;
 pub mod host;
 #[cfg(all(test, windows))]
 mod lane_read_loop_tests;
+#[cfg(all(test, windows))]
+mod loop_tests;
 mod lower;
 mod sampler;
 mod shader;

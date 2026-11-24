@@ -159,6 +159,20 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     Some(gpu)
 }
 
+/// The line of the last draw-state failure (diagnostics), for the
+/// listed-frame log.
+#[cfg(feature = "diagnostics")]
+static FAILED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns false from a draw-state step, noting where (diagnostics).
+macro_rules! fail {
+    () => {{
+        #[cfg(feature = "diagnostics")]
+        FAILED_AT.store(u64::from(line!()), Ordering::Relaxed);
+        return false;
+    }};
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -377,17 +391,17 @@ impl State {
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            fail!();
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            fail!();
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            fail!();
         }
         if !self.bind(list, p, false) {
-            return false;
+            fail!();
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -422,7 +436,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                return false;
+                fail!();
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
@@ -442,6 +456,14 @@ impl State {
         if self.depth != 0 {
             crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
         }
+        // Making the depth current may convert it (see `bind`).
+        if list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            if !self.bind_once(list, p, false) {
+                fail!();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::capture::note_drawn(&self.targets);
         true
@@ -455,6 +477,25 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // A depth conversion since the last bind (a copy, say) replaced the
+        // pipeline and compute root signature.
+        if list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+        }
+        let bound = self.bind_once(list, p, compute);
+        // A depth conversion while binding (a depth target with stencil
+        // made current, or its twin) replaced the pipeline: again, with
+        // everything current now.
+        if bound && list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            return self.bind_once(list, p, compute);
+        }
+        bound
+    }
+
+    fn bind_once(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
@@ -503,6 +544,18 @@ impl State {
             let t = stage.translated();
             self.table_failed = false;
             let made = self.tables(list, &t.used, compute);
+            // A depth conversion while readying the tables replaced the
+            // pipeline and the compute root signature: ours again before
+            // any root argument is set.
+            if list.take_clobbered() {
+                // SAFETY: an open list; our live root signature and pipeline.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    }
+                    l.SetPipelineState(&p.pso);
+                }
+            }
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
                 let n = DROPPED_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -512,7 +565,7 @@ impl State {
                         "a draw or dispatch dropped: no dynamic slots for its tables"
                     );
                 }
-                return false;
+                fail!();
             }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = vec![0u32; dwords as usize];
@@ -586,13 +639,13 @@ impl State {
                         once!(slot, "a shader reads a root view the title did not set");
                         // An unset table is undefined: a null view instead.
                         if tabled && !self.root_srv_table(list, None, param, compute) {
-                            return false;
+                            fail!();
                         }
                         continue;
                     };
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute) {
-                            return false;
+                            fail!();
                         }
                         continue;
                     }
@@ -634,7 +687,7 @@ impl State {
             .find_map(|h| h.host().filter(|x| !x.is_sampler()).map(|x| (h, x)))
         else {
             once!("a root SRV without a bound view heap: the draw is dropped");
-            return false;
+            fail!();
         };
         let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
@@ -642,7 +695,7 @@ impl State {
             Some(&index) => index,
             None => {
                 let Some(index) = host.dynamic(1) else {
-                    return false;
+                    fail!();
                 };
                 self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots.insert(key, index);
@@ -688,6 +741,18 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         #[cfg(feature = "diagnostics")]
+        let before = DISPATCHED.load(Ordering::Relaxed);
+        self.dispatch_inner(list, x, y, z);
+        #[cfg(feature = "diagnostics")]
+        self.log_listed(
+            || format!("dispatch {x}x{y}x{z}"),
+            true,
+            DISPATCHED.load(Ordering::Relaxed) != before,
+        );
+    }
+
+    fn dispatch_inner(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
@@ -716,6 +781,45 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// In a frame listed for capture (diagnostics): each draw and dispatch
+    /// in order, at info level, with what it runs, reads and renders to, or
+    /// why it was dropped and at which draw-state step; to trace a target
+    /// back to the pass that writes it.
+    #[cfg(feature = "diagnostics")]
+    fn log_listed(&self, kind: impl FnOnce() -> String, compute: bool, ran: bool) {
+        if !crate::capture::listed(crate::queue::presented() + 1) {
+            return;
+        }
+        let targets: Vec<String> = if compute {
+            Vec::new()
+        } else {
+            self.targets
+                .iter()
+                .filter_map(|&t| crate::resource::host_resource(t as This).map(|r| (t, r)))
+                .map(|(t, r)| {
+                    // SAFETY: a live resource.
+                    let d = unsafe { r.GetDesc() };
+                    format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
+                })
+                .collect()
+        };
+        if ran {
+            tracing::info!(
+                "listed op: {} targets {targets:?}",
+                self.op_text(kind(), compute)
+            );
+        } else {
+            let at = FAILED_AT.swap(0, Ordering::Relaxed);
+            let name = crate::pipeline::host_pipeline(self.pipeline as This)
+                .map_or_else(String::new, |p| format!(" {}", p.name));
+            tracing::info!(
+                "listed op DROPPED: {}{name} ({}; draw.rs:{at}) targets {targets:?}",
+                kind(),
+                crate::pipeline::drop_reason(self.pipeline as This)
+            );
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -772,6 +876,8 @@ impl State {
                 }
                 Err(_) => false,
             };
+        #[cfg(feature = "diagnostics")]
+        self.log_listed(|| format!("mesh {x}"), false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1014,7 +1120,8 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let rects = self.topology == RECTANGLES;
+        // Rectangles through the geometry shader draw as they are.
+        let rects = self.topology == RECTANGLES && !self.rect_gs();
         let ran = self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -1032,11 +1139,19 @@ impl State {
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        self.log_listed(|| format!("draw {vertices}x{instances}"), false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Whether the pipeline draws rectangle lists through the geometry
+    /// shader (see [`crate::rect_gs`]).
+    fn rect_gs(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rect_gs)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -1105,10 +1220,11 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        if self.topology == RECTANGLES {
+        let rects = self.topology == RECTANGLES && !self.rect_gs();
+        if rects {
             once!("indexed rectangles not drawn");
         }
-        let ran = self.topology != RECTANGLES && self.prepare(list, true);
+        let ran = !rects && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -1119,6 +1235,8 @@ impl State {
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        self.log_listed(|| format!("indexed {indices}x{instances}"), false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1135,6 +1253,23 @@ impl State {
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        #[cfg(feature = "diagnostics")]
+        self.log_listed(
+            || format!("indirect kind {kind} max {max} at {arguments:#x}"),
+            kind == 2,
+            ran,
+        );
+        ran
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
@@ -1189,7 +1324,10 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let ran = match kind {
-            DRAW | INDEXED => self.topology != RECTANGLES && self.prepare(list, kind == INDEXED),
+            DRAW | INDEXED => {
+                (self.topology != RECTANGLES || self.rect_gs())
+                    && self.prepare(list, kind == INDEXED)
+            }
             MESH => self.prepare_for(list, false, true),
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
                 Some(p) if p.compute => self.bind(list, p, true),

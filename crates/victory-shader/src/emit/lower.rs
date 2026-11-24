@@ -8106,8 +8106,10 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
-        // A mesh lane writes its own vertex or primitive, where it exports.
+        // A mesh lane writes its own vertex or primitive, where it exports
+        // and the program's maximum has room for it.
         let at = if mesh {
+            let guard = self.mesh_in_range(guard, primitive);
             self.begin_guarded(guard)
         } else {
             None
@@ -8168,20 +8170,58 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Mesh: `guard` narrowed to the lanes whose vertex (with `primitive`,
+    /// primitive) is within the program's declared maximum. A lane writes
+    /// its own vertex and primitive, and past the maximum only on garbage
+    /// input (counts computed from what a pass we dropped left); on the
+    /// host such a write is undefined, and it hung an RTX 5080.
+    fn mesh_in_range(&mut self, guard: Option<V>, primitive: bool) -> Option<V> {
+        let (Some(mesh), Some([threads, ..])) = (self.s.mesh.as_ref(), self.s.threads) else {
+            return guard;
+        };
+        let max = if primitive {
+            mesh.max_primitives
+        } else {
+            mesh.max_vertices
+        };
+        if threads <= max {
+            return guard;
+        }
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let k = self.s.m.i32(max);
+        let within = self.s.m.cmp(c, pred::IULT, flat, k);
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, within),
+            None => within,
+        })
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
-    /// indices 0: no area).
+    /// indices 0: no area), and so does an index past the program's vertex
+    /// maximum (10-bit indices reach 1,023, the maximum is at most 256),
+    /// which garbage input gives and which is undefined on the host.
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        let max_vertices = self.s.mesh.as_ref().map_or(256, |m| m.max_vertices);
+        let guard = self.mesh_in_range(guard, true);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mut indices = Vec::new();
         for k in 0..3 {
             let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x3FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
+            let limit = self.s.m.i32(max_vertices);
+            let past = self.s.m.cmp(c, pred::IUGE, i, limit);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+            indices.push(i);
+        }
+        let mut args = vec![self.mesh_thread()];
+        for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
         let void = self.s.t.void;
@@ -8256,6 +8296,53 @@ impl<'a> Lower<'a> {
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
                     }
+                };
+                // A back edge is taken only below the iteration limit.
+                let back =
+                    |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // A loop the console closes with a wave-wide VCC test
+                // (`s_cbranch_vccz`/`vccnz`) leaves in every lane at once:
+                // when any active lane's bit is set (vccz), or once none is
+                // (vccnz). Structurisation gives each lane its own bit, which
+                // is the same only where the bit is the same in every lane;
+                // a lane whose bit never comes (a helper lane, or one with
+                // data a dropped pass left) would loop on alone to the
+                // iteration limit, nested loops multiplying it (pixel
+                // shaders running for seconds on an RTX 5080). The test
+                // stays the wave's: over the host's active lanes.
+                let vcc_test = self.x.p.blocks[b]
+                    .insts
+                    .last()
+                    .map(|i| i.name())
+                    .filter(|n| matches!(*n, "s_cbranch_vccz" | "s_cbranch_vccnz"));
+                let (cond, taken, not_taken) = match vcc_test {
+                    Some(name) if back(self, taken) || back(self, not_taken) => {
+                        let lane = self
+                            .boolean(when, self.cur)
+                            .map_err(|w| unsupported(offset, w))?;
+                        let i1 = self.s.t.i1;
+                        let c = self.cur;
+                        let wave = if name == "s_cbranch_vccz" {
+                            // Taken while no lane has VCC: the lane's own
+                            // "not taken" is its VCC bit.
+                            // (Negated by selects, not `xor`: see below.)
+                            let (t, f) = (self.s.m.bool(true), self.s.m.bool(false));
+                            let bit = self.s.m.select(c, lane, f, t);
+                            let any = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[bit]);
+                            self.s.m.select(c, any, f, t)
+                        } else {
+                            self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[lane])
+                        };
+                        self.s.flags |= flags::WAVE_OPS;
+                        let (orig_taken, orig_not) = match self.x.st.exits[b] {
+                            LaneExit::Branch {
+                                taken, not_taken, ..
+                            } => (taken, not_taken),
+                            _ => unreachable!("a branch"),
+                        };
+                        (wave, orig_taken, orig_not)
+                    }
+                    _ => (cond, taken, not_taken),
                 };
                 self.branch_term(b, cond, taken, not_taken)
             }
