@@ -1701,26 +1701,44 @@ impl HostList {
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
-    /// submission of the list from the first use after a reset on.
+    /// submission of the list from the first use after a reset on. Its
+    /// second word counts the records the argument clamp found past the
+    /// API's limits; that count from the list's previous run (finished:
+    /// the list was reset since) goes to [`crate::indirect::take_rejected`]
+    /// when the budget is zeroed.
     pub(crate) fn budget(&self) -> Option<u64> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(256)?;
+                // SAFETY: the new buffer's own mapped words.
+                unsafe { (d as *mut u32).add(1).write_volatile(0) };
                 Some((b, d as usize))
             })
             .as_ref()?;
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
-            // SAFETY: the list's own mapped word, written before it runs.
-            deferred
-                .copies
-                .push(Step::Host(Box::new(move || unsafe { (at as *mut u32).write_volatile(0) })));
+            let at = *data as *mut u32 as usize;
+            // SAFETY: the list's own mapped words, written before it runs
+            // and after its previous run finished.
+            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+                let words = at as *mut u32;
+                crate::indirect::note_rejected(words.add(1).read_volatile());
+                words.write_volatile(0);
+                words.add(1).write_volatile(0);
+            })));
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// Word `k` of the list's budget as its last run left it (tests).
+    #[cfg(test)]
+    pub(crate) fn budget_word(&self, k: usize) -> Option<u32> {
+        let (_, data) = self.budget.get()?.as_ref()?;
+        // SAFETY: the list's own mapped words; its run finished.
+        Some(unsafe { (*data as *const u32).add(k).read_volatile() })
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -2381,6 +2399,14 @@ impl Meter {
                  {indirect:.0} indirect",
                 making = crate::pipeline::making()
             );
+            let rejected = crate::indirect::take_rejected();
+            if rejected > 0 {
+                tracing::warn!(
+                    rejected,
+                    "indirect records past the API's limits ran empty (garbage arguments: \
+                     the pass that writes them dropped or wrong)"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(frames);

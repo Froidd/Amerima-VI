@@ -6,15 +6,21 @@
 //! just before its execution, by a compute shader of ours (HLSL compiled by
 //! the system's compiler; a 5.1 shader with its root signature inside).
 //!
+//! A dispatch or mesh dispatch with more than 65,535 groups in a dimension
+//! runs empty rather than clamped: that is past the API's limit on the
+//! console too, so the record is garbage, and clamped it was a full-size
+//! dispatch of garbage (a mesh dispatch of 65,535 groups of garbage
+//! triangles hung an RTX 5080 for good). These records are counted
+//! ([`take_rejected`]) and logged.
+//!
 //! Each list also has a budget (2^27 vertex instances or threads, groups
 //! counted as 64 threads, mesh groups as 128): records past it run empty,
 //! so a list of thousands of garbage records cannot run for seconds
 //! either.
 //!
-//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
-//! the title needs more.
+//! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 2^20 groups
+//! per dispatch, one-dimensional mesh dispatches, the budget) cut
+//! legitimate work beyond them; raise them if the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -27,12 +33,15 @@ const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unused; };
 RWByteAddressBuffer args : register(u0);
-// The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
+// Word 0: the list's work so far (vertex instances, threads): past the
+// budget, records run empty. Word 1: records past the API's limits, which
+// run empty too.
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
+// Groups in one dimension, the API's limit.
+static const uint DIMENSION = 65535;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -46,7 +55,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         cost = count * instances;
         args.Store2(at, uint2(count, instances));
     } else if (kind == 2) {
-        uint3 g = min(args.Load3(at), uint3(65535, 65535, 65535));
+        uint3 g = args.Load3(at);
+        if (any(g > DIMENSION)) {
+            budget.InterlockedAdd(4, 1);
+            g = uint3(0, 0, 0);
+        }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
@@ -54,9 +67,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         cost = g.x * g.y * g.z * 64;
         args.Store3(at, g);
     } else {
-        // Mesh dispatches: the console's are one-dimensional.
+        // Mesh dispatches: the console's are one-dimensional (y and z
+        // are taken as at most 1, whatever they hold).
         uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (g.x > DIMENSION) {
+            budget.InterlockedAdd(4, 1);
+            g.x = 0;
+        }
+        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128;
         args.Store3(at, g);
     }
@@ -160,6 +178,20 @@ fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
                 .to_vec(),
         )
     }
+}
+
+/// Records past the API's limits run empty, since the last
+/// [`take_rejected`].
+static REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Adds a finished list's count of records past the API's limits.
+pub(crate) fn note_rejected(n: u32) {
+    REJECTED.fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records past the API's limits that ran empty since the last call.
+pub(crate) fn take_rejected() -> u64 {
+    REJECTED.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 struct Clamp {
@@ -326,6 +358,8 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {
@@ -333,5 +367,76 @@ mod tests {
             return; // no host GPU here
         }
         assert!(super::clamp().is_some());
+    }
+
+    /// `words` as records of `kind` 12 bytes apart after the clamp ran
+    /// over them on the host GPU, and the records it found past the API's
+    /// limits; none without a host GPU.
+    fn clamped(kind: u32, words: &[u32]) -> Option<(Vec<u32>, u32)> {
+        let host = super::host()?;
+        super::clamp()?;
+        let (buffer, data): (ID3D12Resource, *mut u8) =
+            host.shared_buffer((words.len() * 4) as u64)?;
+        // SAFETY: the new buffer's own mapped bytes, as many as `words`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), data.cast::<u32>(), words.len()) };
+        let list = host.new_list().ok()?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let records = words.len() as u32 / 3;
+        assert!(super::bound(&list, &buffer, gpu, (kind, 12, records)));
+        super::done(&list, &buffer);
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: as above; the list's run finished.
+        let out = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), words.len()) }.to_vec();
+        Some((out, list.budget_word(1)?))
+    }
+
+    #[test]
+    fn mesh_dispatches_past_the_limit_run_empty_rather_than_clamped() {
+        let garbage = [0xDEAD_BEEF, 0x1234_5678, 0x9ABC_DEF0];
+        let words = [
+            [5, 1, 1],
+            [65_535, 1, 1],
+            [65_536, 1, 1],
+            garbage,
+            // y and z are at most 1 whatever they hold, as before.
+            [100, 3, 0],
+        ]
+        .concat();
+        let Some((out, rejected)) = clamped(10, &words) else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let want = [
+            [5, 1, 1],
+            [65_535, 1, 1],
+            [0, 1, 1],
+            [0, 1, 1],
+            [100, 1, 0],
+        ]
+        .concat();
+        assert_eq!(out, want);
+        assert_eq!(rejected, 2);
+    }
+
+    #[test]
+    fn dispatches_past_the_limit_run_empty_rather_than_clamped() {
+        let words = [
+            [2, 3, 4],
+            [70_000, 1, 1],
+            [1, 1, 70_000],
+            // Within the dimension limit but past 2^20 groups: empty, as
+            // before, and not counted.
+            [65_535, 65_535, 1],
+        ]
+        .concat();
+        let Some((out, rejected)) = clamped(2, &words) else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let want = [[2, 3, 4], [0, 0, 0], [0, 0, 0], [0, 0, 0]].concat();
+        assert_eq!(out, want);
+        assert_eq!(rejected, 2);
     }
 }
