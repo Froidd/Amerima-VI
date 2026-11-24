@@ -75,15 +75,9 @@ enum Command {
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader
-        /// (translated for this host's wave sizes unless --host-lanes says).
+        /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
-        /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
-        /// NVIDIA, 32-64 for AMD RDNA): shaders that need another wave size
-        /// are listed as failures. Default: any wave size.
-        #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
-        host_lanes: Option<(u32, u32)>,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -110,15 +104,6 @@ enum Command {
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
-    },
-    /// Translate the shaders earlier runs asked for into the shader cache,
-    /// so the next run finds them there instead of translating while the
-    /// title waits. Use the same build and translation settings as the runs
-    /// (`VICTORY_SHADER_LOOP_LIMIT`): they are part of the cache key.
-    Precompile {
-        /// Worker threads (default: every logical core but two).
-        #[arg(long)]
-        jobs: Option<usize>,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -167,8 +152,17 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-            host_lanes,
-        } => translate::run(paths, validate, pipelines, list, jobs, host_lanes),
+        } => {
+            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_view_heap_limit(n);
+            }
+            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_host_max_wave(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -177,45 +171,8 @@ fn main() -> Result<()> {
             console,
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
-        Command::Precompile { jobs } => precompile(jobs),
         Command::Config => show_config(),
     }
-}
-
-/// `MIN-MAX` lanes per wave, or one size `N`.
-fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
-    let (a, b) = s.split_once('-').unwrap_or((s, s));
-    let n = |x: &str| {
-        x.trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| n.is_power_of_two() && (4..=128).contains(n))
-            .ok_or_else(|| format!("{x:?} is not a wave size (4 to 128, a power of two)"))
-    };
-    let (a, b) = (n(a)?, n(b)?);
-    if a > b {
-        return Err(format!("{a} is more than {b}"));
-    }
-    Ok((a, b))
-}
-
-fn precompile(jobs: Option<usize>) -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let jobs = jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).max(1))
-    });
-    let started = std::time::Instant::now();
-    let Some((cached, translated, refused)) =
-        victory_hle::modules::d3d12x::precompile_shaders(jobs)
-    else {
-        anyhow::bail!("no shader cache or no host D3D12 device");
-    };
-    println!(
-        "shaders: {cached} already in the cache, {translated} translated now,          {refused} known refusals ({jobs} threads, {:.0} s)",
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 fn show_config() -> Result<()> {

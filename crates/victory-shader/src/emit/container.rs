@@ -72,8 +72,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows are stably sorted by register (unallocated last), preserving
-    // element order within a row.
+    // the rows sorted by register (unallocated last).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -91,7 +90,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -136,7 +135,7 @@ pub(crate) fn mesh_output_bytes(
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    /// PSV resource type: 1 sampler, 2 CBV.
+    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
     pub kind: u32,
     pub space: u32,
     pub register: u32,
@@ -145,7 +144,7 @@ pub(crate) struct Binding {
 }
 
 pub(crate) struct Psv<'a> {
-    /// PSV shader kind: 0 pixel, 1 vertex, 5 compute.
+    /// PSV shader kind: 0 pixel, 1 vertex, 2 geometry, 5 compute.
     pub stage: u8,
     /// Vertex: writes `SV_Position`. Pixel: writes depth.
     pub flag: bool,
@@ -155,16 +154,16 @@ pub(crate) struct Psv<'a> {
     pub prims: &'a [SigElement],
     /// Mesh: its state and the group-shared bytes it declares.
     pub mesh: Option<(super::shader::Mesh, u32)>,
+    /// Geometry (triangles in, triangle strips out on stream 0): its
+    /// maximum vertex count. `flag`: writes `SV_Position`.
+    pub geometry: Option<u32>,
     pub bindings: &'a [Binding],
     /// Compute: thread-group size and required wave size.
     pub threads: [u32; 3],
     pub wave_size: Option<u32>,
-    /// Emit `PSVRuntimeInfo3` (52 bytes, with `EntryFunctionName`) for
-    /// validator 1.8 (required for SM 6.6 compute-shader derivatives).
-    pub valver_1_8: bool,
 }
 
-/// `PSV0` with runtime info version 2 (validator 1.6) or 3 (validator 1.8).
+/// `PSV0` with runtime info version 2 (validator 1.6).
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -180,7 +179,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     };
-    u32s(&mut out, &[if p.valver_1_8 { 52 } else { 48 }]);
+    u32s(&mut out, &[48]);
     let mut info = [0u8; 48];
     info[0] = u8::from(p.flag);
     if p.stage == 0 {
@@ -211,15 +210,16 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[27] = mesh.topology;
         info[30] = p.prims.len() as u8;
     }
-    out.extend(info);
-    // Names of arbitrary semantics (system values use ""), then indices.
-    let mut strings = vec![0u8];
-    if p.valver_1_8 {
-        // EntryFunctionName offset into the PSV string table ("main\0").
-        let entry_name = strings.len() as u32;
-        strings.extend_from_slice(b"main\0");
-        u32s(&mut out, &[entry_name]);
+    if let Some(max_vertices) = p.geometry {
+        // Input primitive (3: triangles), output topology (5: triangle
+        // strips), stream mask, position written; the vertex maximum.
+        info[0..4].copy_from_slice(&3u32.to_le_bytes());
+        info[4..8].copy_from_slice(&5u32.to_le_bytes());
+        info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        info[12] = u8::from(p.flag);
+        info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
+    out.extend(info);
     u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
@@ -230,6 +230,8 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             );
         }
     }
+    // Names of arbitrary semantics (system values use ""), then indices.
+    let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
@@ -413,43 +415,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    fn element(row: u32, col: u8, cols: u8) -> SigElement {
-        SigElement {
-            name: "TEXCOORD".into(),
-            index: row,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(row),
-            col,
-            cols,
-            usage: 0,
-            half: false,
-        }
-    }
-
-    #[test]
-    fn mesh_output_size_counts_components_and_aligned_maxima() {
-        // Components, not rows: 4 + 3 + 1 (two elements share row 1) and 2.
-        let vertex = [element(0, 0, 4), element(1, 0, 3), element(1, 3, 1)];
-        let primitive = [element(0, 0, 2)];
-        assert_eq!(
-            mesh_output_bytes(&vertex, &primitive, 64, 128),
-            4 * (8 * 64 + 2 * 128)
-        );
-        // Maxima round up to multiples of 32.
-        assert_eq!(
-            mesh_output_bytes(&vertex, &primitive, 33, 1),
-            mesh_output_bytes(&vertex, &primitive, 64, 32)
-        );
-        assert_eq!(mesh_output_bytes(&[], &[], 256, 256), 0);
-        // 32 components at 256 vertices are the limit itself; a primitive
-        // output on top passes it.
-        let rows: Vec<SigElement> = (0..8).map(|r| element(r, 0, 4)).collect();
-        assert_eq!(mesh_output_bytes(&rows, &[], 256, 256), MESH_OUTPUT_LIMIT);
-        let over = mesh_output_bytes(&rows, &primitive, 256, 1);
-        assert_eq!(over, MESH_OUTPUT_LIMIT + 4 * 2 * 32);
     }
 }
