@@ -858,6 +858,22 @@ impl HostHeap {
         slots.len()
     }
 
+    /// Diagnostics (`VICTORY_TEXTURES_AGAIN`): every slot that holds a view
+    /// of a placed texture is due again from `frame`, as if the runtime had
+    /// mapped its memory now. Returns how many.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots_again(&self, frame: u64) -> usize {
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.by_slot.keys().copied().collect()
+        };
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
