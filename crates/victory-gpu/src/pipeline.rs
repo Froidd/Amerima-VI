@@ -120,6 +120,27 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Counts a dispatched compute program whose translation is approximate
+/// (`HostShader::approximate`: a console wave64 program on 32-lane host
+/// waves, each host wave taking its own wave-wide results), and logs it the
+/// first time with the count so far: the last such line of a run says how
+/// many of the programs it dispatched do not compute what the console does.
+#[cfg(windows)]
+pub(crate) fn note_approximate(shader: &Shader) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&shader.hash) {
+        return;
+    }
+    seen.push(shader.hash.clone());
+    tracing::warn!(
+        hash = %shader.hash,
+        frame = crate::frame::current(),
+        programs = seen.len(),
+        "dispatch of a wave64 program translated approximately: each 32-lane host wave takes its own wave-wide results (once per program; `programs` counts them so far)"
+    );
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {

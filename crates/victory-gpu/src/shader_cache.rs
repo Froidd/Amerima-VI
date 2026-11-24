@@ -343,6 +343,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, u32::from(s.approximate));
     out
 }
 
@@ -411,6 +412,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let approximate = match r.word()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -421,6 +427,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        approximate,
     })
 }
 
@@ -455,6 +462,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            approximate: true,
         }
     }
 
