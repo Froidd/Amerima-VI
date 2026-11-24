@@ -1737,6 +1737,29 @@ impl Resource {
     }
 }
 
+/// The view dimension of a view of texture `this` made without a description, as D3D12
+/// makes it: the texture's dimension, an array when it has more than one slice,
+/// multisampled when it has more than one sample; `None` for a buffer. (Shader and
+/// unordered access views number dimensions alike up to 2D multisampled arrays, and 3D is
+/// 8 in both.)
+#[cfg(windows)]
+pub(crate) fn default_view_dimension(this: This) -> Option<u32> {
+    let d = resource(this).desc;
+    let array = d.depth_or_array_size > 1;
+    let ms = d.sample_count > 1;
+    Some(match d.dimension {
+        2 => if array { 3 } else { 2 },
+        3 => match (ms, array) {
+            (false, false) => 4,
+            (false, true) => 5,
+            (true, false) => 6,
+            (true, true) => 7,
+        },
+        TEXTURE_3D => 8,
+        _ => return None,
+    })
+}
+
 fn resource<'a>(this: This) -> &'a Resource {
     // SAFETY: called from resource methods only.
     unsafe { &*this.cast::<Resource>() }

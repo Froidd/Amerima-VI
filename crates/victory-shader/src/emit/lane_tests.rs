@@ -66,7 +66,8 @@ fn native(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
 fn lowered(native: &NativeProgram) -> Result<HostShader, &'static str> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::lower(&lower::Parts {
@@ -106,7 +107,9 @@ fn lowered(native: &NativeProgram) -> Result<HostShader, &'static str> {
 /// Runs `shader` once per set of root constants on the hardware adapter and gives each
 /// set's first `threads` dwords of the UAV; `None` without a hardware adapter that takes it.
 fn run(shader: &HostShader, cases: &[[u32; 4]], threads: u32) -> Option<Vec<Vec<u32>>> {
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -150,14 +153,24 @@ fn run(shader: &HostShader, cases: &[[u32; 4]], threads: u32) -> Option<Vec<Vec<
 /// `opsel` (bit 0 fetch-inactive, bit 1 bound_ctrl).
 fn permlane(x16: bool, opsel: u32) -> [u32; 2] {
     let op = if x16 { 0x378 } else { 0x377 };
-    [0xD400_0000 | (op & 0x3FF) << 16 | opsel << 11 | 2, 0x101 | 0 << 9 | 1 << 18]
+    [
+        0xD400_0000 | (op & 0x3FF) << 16 | opsel << 11 | 2,
+        0x101 | 1 << 18, // src0 v1, src1 s0, src2 s1
+    ]
 }
 
 /// The program around [`permlane`]: v1 = 0x100 + thread, v2 = 0xdead0000 | thread (the old
 /// value); the threads below s2 run the permute (`branch`: past an `s_cbranch_execz`, so that
 /// the others leave; else they stay with EXEC clear; `all`: every thread runs it, s2 is not
 /// read); every thread stores v2 to its dword.
-fn permlane_program(x16: bool, opsel: u32, wave64: bool, threads: u32, branch: bool, all: bool) -> NativeProgram {
+fn permlane_program(
+    x16: bool,
+    opsel: u32,
+    wave64: bool,
+    threads: u32,
+    branch: bool,
+    all: bool,
+) -> NativeProgram {
     let mut words = vec![
         0x4A02_00FF,
         0x0000_0100, // v_add_nc_u32 v1, 0x100, v0
@@ -250,7 +263,11 @@ fn lane_permutes_read_the_lane_the_select_names_in_the_row_the_isa_gives() {
                 // every lane, none, part of a row, part of the second half
                 let mut cases = Vec::new();
                 for s in sels {
-                    for below in if all { vec![64] } else { vec![64, 0, 5, 21, 40] } {
+                    for below in if all {
+                        vec![64]
+                    } else {
+                        vec![64, 0, 5, 21, 40]
+                    } {
                         cases.push([s[0], s[1], below, 0]);
                     }
                 }

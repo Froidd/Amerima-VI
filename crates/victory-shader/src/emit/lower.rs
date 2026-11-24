@@ -5579,6 +5579,13 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A view picked from the heap that nothing here uses as a descriptor: the host's
+            // table of view kinds by slot tells what it is.
+            if let Some([d1, d2, d3, d4]) = self.slot_image_sizes(site)? {
+                let words = [(1, d1), (2, d2), (3, d3), (4, d4)];
+                self.write_descriptor_words(inst, code, count, 0, &words);
+                return Ok(());
+            }
             return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };
@@ -5632,81 +5639,58 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar memory read as data"),
         };
         let h = self.handle(site, &src, false, props)?;
+        if let Some(kind) = image {
+            let [d1, d2, d3, d4] = self.image_size_words(h, kind, uav);
+            let words = [(1, d1), (2, d2), (3, d3), (4, d4)];
+            self.write_descriptor_words(inst, code, count, first, &words);
+            return Ok(());
+        }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.undef(i32t)
-        };
+        let mip = self.s.m.undef(i32t);
         let d = self
             .s
             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
-        let words: Vec<(u32, V)> = match image {
-            Some(kind) => {
-                let one = self.s.m.i32(1);
-                let w = field(self, 0);
-                let (height, depth) = match kind {
-                    1 => (one, one),
-                    2 => (field(self, 1), one),
-                    6 => (one, field(self, 1)),
-                    _ => (field(self, 1), field(self, 2)),
-                };
-                let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
-                let (w, height, depth, levels) = (
-                    less(self, w),
-                    less(self, height),
-                    less(self, depth),
-                    less(self, levels),
-                );
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (k30, k2, k14, k16, mask) = (
-                    k(self, 30),
-                    k(self, 2),
-                    k(self, 14),
-                    k(self, 16),
-                    k(self, 0x3FFF),
-                );
-                let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
-                let hi = self.s.m.bin(c, Bin::LShr, w, k2);
-                let hi = self.s.m.bin(c, Bin::And, hi, mask);
-                let ht = self.s.m.bin(c, Bin::Shl, height, k14);
-                let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
-                let base = k(self, 0xFAC | ty << 28);
-                let last = self.s.m.bin(c, Bin::Shl, levels, k16);
-                let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
-            }
-            None => {
-                // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
-                let stride = used.map_or(0, |u| u.stride);
-                let n = if props.0 & 0xFF == 11 && stride > 1 {
-                    let k = self.s.m.i32(stride);
-                    self.s.m.bin(c, Bin::UDiv, n, k)
-                } else {
-                    n
-                };
-                let mut words = vec![(2, n)];
-                // Its address too, where the code computes with it and the
-                // host can tell it.
-                let computed = (0..2u8).any(|k| {
-                    inst.write(Reg::S(code + first + k))
-                        .is_some_and(|v| self.computed_with(v, 6))
-                });
-                if first == 0
-                    && computed
-                    && let Some((lo, hi)) = self.view_address(site)
-                {
-                    words.extend([(0, lo), (1, hi)]);
-                }
-                words
-            }
+        // A buffer: a raw view counts bytes; the descriptor's record count is in elements.
+        let n = self.s.m.extract(c, d, 0);
+        let stride = used.map_or(0, |u| u.stride);
+        let n = if props.0 & 0xFF == 11 && stride > 1 {
+            let k = self.s.m.i32(stride);
+            self.s.m.bin(c, Bin::UDiv, n, k)
+        } else {
+            n
         };
+        let mut words = vec![(2, n)];
+        // Its address too, where the code computes with it and the
+        // host can tell it.
+        let computed = (0..2u8).any(|k| {
+            inst.write(Reg::S(code + first + k))
+                .is_some_and(|v| self.computed_with(v, 6))
+        });
+        if first == 0
+            && computed
+            && let Some((lo, hi)) = self.view_address(site)
+        {
+            words.extend([(0, lo), (1, hi)]);
+        }
+        self.write_descriptor_words(inst, code, count, first, &words);
+        Ok(())
+    }
+
+    /// The dwords of a descriptor load that rebuild `words` (dword within the descriptor,
+    /// value), the descriptor starting at dword `first` of the load's `count`: the others
+    /// hold an address or a format the host has no value for, and stop a program that
+    /// reads them.
+    fn write_descriptor_words(
+        &mut self,
+        inst: &Inst,
+        code: u8,
+        count: u32,
+        first: u8,
+        words: &[(u32, V)],
+    ) {
+        const OTHER: Why = "a descriptor's address or format read as data";
         for k in 0..count {
             let rel = k.wrapping_sub(u32::from(first));
             match words.iter().find(|w| w.0 == rel) {
@@ -5719,7 +5703,59 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Dwords 1 to 4 of the GFX10 image descriptor of the texture view `h` (DXIL resource
+    /// kind `kind`: 1D, 2D, 3D, 1D or 2D array; `uav`: an unordered access view), its size
+    /// fields rebuilt from the host view's dimensions in the current block: dword 1 bits
+    /// 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits 14-29 height - 1, dword 3 identity
+    /// swizzle, last level at 16, type at 28, dword 4 depth or layers - 1.
+    // shortcut: the base level reads 0 (the host view starts at its own level 0, so sizes
+    // the code shifts by it come out right), and the bits of these dwords that hold an
+    // address or a format read 0.
+    fn image_size_words(&mut self, h: V, kind: u32, uav: bool) -> [V; 4] {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = if uav { self.s.m.undef(i32t) } else { self.s.m.i32(0) };
+        let d = self
+            .s
+            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let one = self.s.m.i32(1);
+        let w = field(self, 0);
+        let (height, depth) = match kind {
+            1 => (one, one),
+            2 => (field(self, 1), one),
+            6 => (one, field(self, 1)),
+            _ => (field(self, 1), field(self, 2)),
+        };
+        let levels = if uav { one } else { field(self, 3) };
+        let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+        let (w, height, depth, levels) = (
+            less(self, w),
+            less(self, height),
+            less(self, depth),
+            less(self, levels),
+        );
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k30, k2, k14, k16, mask) = (
+            k(self, 30),
+            k(self, 2),
+            k(self, 14),
+            k(self, 16),
+            k(self, 0x3FFF),
+        );
+        let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
+        let hi = self.s.m.bin(c, Bin::LShr, w, k2);
+        let hi = self.s.m.bin(c, Bin::And, hi, mask);
+        let ht = self.s.m.bin(c, Bin::Shl, height, k14);
+        let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
+        let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+        let base = k(self, 0xFAC | ty << 28);
+        let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+        let d3 = self.s.m.bin(c, Bin::Or, base, last);
+        [d1, d2, d3, depth]
     }
 
     /// `s_load_dword*` from the program's constant table.
@@ -6198,6 +6234,74 @@ impl<'a> Lower<'a> {
         let v = self.as_int(f);
         self.strides.insert(key, v);
         Ok(Some(v))
+    }
+
+    /// Dwords 1 to 4 of the descriptor that the scalar load at `site` reads from the start
+    /// of a view heap slot (a table's or the heap's, at an index the program computes),
+    /// where nothing in the program uses it as a descriptor: the console compiler reads a
+    /// texture's width, height and base level from the descriptor's bits for
+    /// `GetDimensions` of a texture it picks by an index from its constants, in a load of
+    /// its own (the title's material pixel shaders: 35 programs). No use tells the
+    /// view's kind, which a handle needs, so the host's table of view kinds by slot
+    /// (`SLOT_KINDS`) is read and the sizes are taken through a handle of that kind, in a
+    /// branch per kind ([`Self::image_size_words`]), exactly as for a descriptor whose use
+    /// tells its kind. `None` for any other load.
+    // shortcut: a slot holding no texture view, a buffer, a cube or a multisampled view
+    // gives zeros (the program reads it as a texture of the kind its code was compiled
+    // for, which the title binds there).
+    fn slot_image_sizes(&mut self, site: Site) -> Result<Option<[V; 4]>, Why> {
+        let Some(a) = self.scalar.get(&site).copied() else {
+            return Ok(None);
+        };
+        let heap = self
+            .x
+            .native
+            .layout
+            .get(a.param)
+            .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table));
+        let li: &Inst = &self.x.p.blocks[site.0].insts[site.1];
+        let whole = matches!(li.name(), "s_load_dwordx4" | "s_load_dwordx8");
+        if !heap || !whole || !a.offset.is_multiple_of(32) {
+            return Ok(None);
+        }
+        let c = self.cur;
+        let slot = self.heap_index(site, 0, false)?;
+        // Inside the table whatever the index: a root view has no bounds of its own.
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let at = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(at, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, at, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_KINDS);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        let kind = self.as_int(f);
+        let zero = self.s.m.i32(0);
+        let mut words = [zero; 4];
+        for uav in [false, true] {
+            for k in [1, 2, 4, 6, 7] {
+                let code = if uav { k | super::shader::SLOT_KIND_UAV } else { k };
+                let code = self.s.m.i32(code);
+                let is = self.s.m.cmp(self.cur, pred::EQ, kind, code);
+                let at = self.begin_guarded(Some(is));
+                let props = (if uav { k | 0x1000 } else { k }, 0x409);
+                let h = self.s.heap_handle(self.cur, slot, false, false, props);
+                let inside = self.image_size_words(h, k, uav);
+                let pairs: Vec<(V, V)> = inside.into_iter().zip(words).collect();
+                let merged = self.end_guarded(at, &pairs);
+                words = [merged[0], merged[1], merged[2], merged[3]];
+            }
+        }
+        Ok(Some(words))
     }
 
     /// The heap index of a descriptor that may differ between lanes,
