@@ -64,7 +64,27 @@ pub(crate) fn counts() -> (u64, u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
+        // `VICTORY_SHADER_CACHE_TAG=<text>` (diagnostics builds): the text
+        // stands in for the executable's bytes, so a session that rebuilds
+        // without touching the translator (work on `victory-gpu` alone)
+        // keeps its translations: precompiling the 19,106 containers of a
+        // world run took 20 minutes beside three other sessions, after
+        // every build. Whoever sets it vouches that `victory-shader` is as
+        // it was when the tag was first used; a new tag starts cold.
+        let tag = if cfg!(feature = "diagnostics") {
+            std::env::var_os("VICTORY_SHADER_CACHE_TAG")
+        } else {
+            None
+        };
+        let exe = match tag {
+            Some(tag) => {
+                tracing::warn!(?tag, "VICTORY_SHADER_CACHE_TAG: the shader cache is keyed by the tag, not by this executable");
+                let mut bytes = b"tag:".to_vec();
+                bytes.extend_from_slice(tag.as_encoded_bytes());
+                Ok(bytes)
+            }
+            None => std::env::current_exe().and_then(std::fs::read),
+        };
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
