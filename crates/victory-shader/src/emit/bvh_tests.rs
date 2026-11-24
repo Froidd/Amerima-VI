@@ -477,6 +477,7 @@ mod gpu {
             root_srvs: lowered.root_srvs,
             address_map: lowered.address_map,
             descriptor_words: lowered.descriptor_words,
+            group_waves: lowered.group_waves,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

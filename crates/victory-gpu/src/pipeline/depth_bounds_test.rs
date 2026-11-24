@@ -66,6 +66,7 @@ fn host_shader(stage: &'static str, hw_stage: victory_shader::HwStage, bytes: &[
             root_srvs: Vec::new(),
             address_map: false,
             descriptor_words: false,
+            group_waves: 1,
         },
         used: Vec::new(),
     }));

@@ -778,6 +778,19 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // A shader that runs each console wave as a host group: that many
+        // host groups along x for each of the console's.
+        let Some(host_x) = x.checked_mul(p.group_waves()).filter(|&n| n <= 65535) else {
+            // shortcut: past the API's groups per dimension; spread them over
+            // y (the shader then needs the row's length) if the title does it.
+            once!(
+                groups = x,
+                waves = p.group_waves(),
+                "a dispatch of more host groups than the API takes dropped"
+            );
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -785,7 +798,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.Dispatch(host_x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1336,6 +1349,13 @@ impl State {
             }
             MESH => self.prepare_for(list, false, true),
             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
+                // shortcut: the records hold the console's group counts; a
+                // shader with several host groups for each needs them
+                // multiplied in a copy of the records (not in title memory).
+                Some(p) if p.compute && p.group_waves() != 1 => {
+                    why("indirect dispatch of a shader with a host group per console wave");
+                    false
+                }
                 Some(p) if p.compute => self.bind(list, p, true),
                 _ => false,
             },

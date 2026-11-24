@@ -91,7 +91,8 @@ fn run(host: &Host, native: &crate::NativeProgram, groups: u32) -> Result<Vec<u3
             roots: vec![(0, Root::Constants(data))],
             views: &views,
             samplers: &[],
-            groups: [groups, 1, 1],
+            // As the host does: a host group for each console wave.
+            groups: [groups * cs.group_waves, 1, 1],
         },
     )?;
     Ok(out.into_iter().next().unwrap_or_default())
@@ -139,10 +140,23 @@ fn in_half_lane_reads_match_the_console_on_every_adapter() {
 /// 3-D groups: the console forms waves from the flat thread id (x
 /// fastest). Lane f (f = x + X * (y + Y * z)) stores f ^ 31 at dword f.
 fn program_3d(threads: [u32; 3]) -> crate::NativeProgram {
+    program_3d_of(
+        threads,
+        &[
+            0xD8D4_401F,
+            0x0100_0004, // ds_swizzle_b32 v1, v4 offset:swizzle(BITMASK_PERM, and 0x1f, xor 0x10)
+            0x7E04_02FA,
+            0xFF01_4001, // v_mov_b32_dpp v2, v1 row_mirror
+        ],
+    )
+}
+
+/// [`program_3d`] storing what `body` leaves in v2 (v4 = f in).
+fn program_3d_of(threads: [u32; 3], body: &[u32]) -> crate::NativeProgram {
     let [x, y, _] = threads;
     let (sx, sxy) = (x.trailing_zeros(), (x * y).trailing_zeros());
     assert!(x.is_power_of_two() && y.is_power_of_two());
-    let words = [
+    let mut words = vec![
         0xBE82_0300, // s_mov_b32 s2, s0
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF408_0101,
@@ -152,15 +166,14 @@ fn program_3d(threads: [u32; 3]) -> crate::NativeProgram {
         0x340C_0400 | (128 + sxy), // v_lshlrev_b32 v6, log2 XY, v2
         0x4A08_0B00,               // v_add_nc_u32 v4, v0, v5
         0x4A08_0D04,               // v_add_nc_u32 v4, v4, v6
-        0xD8D4_401F,
-        0x0100_0004, // ds_swizzle_b32 v1, v4 offset:swizzle(BITMASK_PERM, and 0x1f, xor 0x10)
-        0x7E04_02FA,
-        0xFF01_4001, // v_mov_b32_dpp v2, v1 row_mirror
+    ];
+    words.extend_from_slice(body);
+    words.extend_from_slice(&[
         0x3406_0882, // v_lshlrev_b32 v3, 2, v4
         0xE070_1000,
         0x8001_0203, // buffer_store_dword v2, v3, s[4:7], 0 offen
         S_ENDPGM,
-    ];
+    ]);
     let mut p = compute(&words, true);
     p.layout = program(&[], 64).layout;
     // One user SGPR; thread ids x, y and z in v0..v2.
@@ -292,8 +305,10 @@ fn exchanges_inside_a_branch_one_half_skips() {
     });
 }
 
-/// Groups of several console waves need the halves to meet without a
-/// group barrier: not yet.
+/// The console flow is for one console wave per host group. A group of
+/// several console waves that share nothing runs each wave as a host group
+/// of its own; one whose waves share LDS would need the halves to meet
+/// without a group barrier: not yet.
 #[test]
 fn console_flow_is_for_one_console_wave_per_group() {
     let body = [
@@ -305,8 +320,82 @@ fn console_flow_is_for_one_console_wave_per_group() {
         lanes_min: 32,
         lanes_max: 32,
     };
-    assert!(emit_for(&program(&body, 64), nvidia).is_ok());
-    assert!(emit_for(&program(&body, 128), nvidia).is_err());
+    assert_eq!(emit_for(&program(&body, 64), nvidia).unwrap().group_waves, 1);
+    assert_eq!(emit_for(&program(&body, 128), nvidia).unwrap().group_waves, 2);
+    assert_eq!(emit_for(&program(&body, 1024), nvidia).unwrap().group_waves, 16);
+    // 96 threads: the second wave would be half a host group.
+    assert!(emit_for(&program(&body, 96), nvidia).is_err());
+    assert!(emit_for(&program_lds(&body, 128), nvidia).is_err());
+    // A host with 64-lane waves runs the console's groups as they are.
+    let amd = super::Target {
+        lanes_min: 32,
+        lanes_max: 64,
+    };
+    assert_eq!(emit_for(&program(&body, 128), amd).unwrap().group_waves, 1);
+}
+
+/// Groups of several console waves without LDS: each console wave is a
+/// host group of 64 threads (two host waves in the console flow), and the
+/// host dispatches a group for each. Thread ids and the group id stay the
+/// console's: thread t of group g stores at dword g * threads + t.
+#[test]
+fn groups_of_several_console_waves_run_a_wave_per_host_group() {
+    for threads in [128, 256, 1024] {
+        // Each console wave reads its own lane 40.
+        let body = [
+            0xD760_0009,
+            0x0001_5100, // v_readlane_b32 s9, v0, 40
+            0x7E04_0209, // v_mov_b32 v2, s9
+        ];
+        console_flow_case("v_readlane 40", &body, threads, |t| (t & !63) + 40);
+        // A mask counted whole, by each console wave for itself: threads
+        // below 72 are the first wave and 8 lanes of the second.
+        let body = [
+            0x7D88_00FF,
+            72,          // v_cmp_gt_u32 vcc, 72, v0
+            0xBE89_106A, // s_bcnt1_i32_b64 s9, vcc
+            0x7E04_0209, // v_mov_b32 v2, s9
+        ];
+        console_flow_case("s_bcnt1 of threads below 72", &body, threads, |t| {
+            match t / 64 {
+                0 => 64,
+                1 => 8,
+                _ => 0,
+            }
+        });
+    }
+}
+
+/// The same in 2-D and 3-D groups: the console's waves are runs of 64 flat
+/// thread ids, and the thread id components come from the flat id. Thread
+/// f stores lane 40 of its wave at dword f.
+#[test]
+fn waves_of_larger_groups_keep_their_thread_ids() {
+    let Ok(names) = adapters() else {
+        eprintln!("no DXGI; skipped");
+        return;
+    };
+    for name in names {
+        let Ok(host) = Host::on(&name) else {
+            continue;
+        };
+        let split = !host.target().runs(64);
+        for threads in [[16, 16, 1], [8, 16, 1], [32, 32, 1], [8, 8, 4], [4, 8, 8]] {
+            let p = program_3d_of(
+                threads,
+                &[
+                    0xD760_0009,
+                    0x0001_5104, // v_readlane_b32 s9, v4, 40
+                    0x7E04_0209, // v_mov_b32 v2, s9
+                ],
+            );
+            let n: u32 = threads.iter().product();
+            let out = run(&host, &p, 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let want: Vec<u32> = (0..n).map(|f| (f & !63) + 40).collect();
+            assert_eq!(out, want, "{name}: {threads:?} (split {split})");
+            eprintln!("{name}: {threads:?} exact (split {split})");
+        }
+    }
 }
 
 /// A loop lane t runs t times, with a lane read of the other half in

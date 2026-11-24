@@ -637,6 +637,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         address_map: false,
         descriptor_words: false,
+        group_waves: 1,
     }
 }
 

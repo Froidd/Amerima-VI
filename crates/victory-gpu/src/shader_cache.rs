@@ -335,6 +335,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, u32::from(s.address_map));
     word(&mut out, u32::from(s.descriptor_words));
+    word(&mut out, s.group_waves);
     out
 }
 
@@ -398,6 +399,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     };
     let address_map = flag(r.word()?)?;
     let descriptor_words = flag(r.word()?)?;
+    let group_waves = r.word()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -408,6 +410,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         address_map,
         descriptor_words,
+        group_waves,
     })
 }
 
@@ -436,6 +439,7 @@ mod tests {
             root_srvs: vec![0, 3],
             address_map: true,
             descriptor_words: true,
+            group_waves: 4,
         }
     }
 

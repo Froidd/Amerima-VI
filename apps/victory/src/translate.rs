@@ -602,9 +602,10 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
             }
         };
         // Heaps hold dynamic resources, which no used entry lists; code
-        // tables are no root parameter.
+        // tables and addresses known only at run time are no root parameter.
         if let Some(a) = a
             && a.param != resource::CODE
+            && a.param != resource::GLOBAL
             && !matches!(
                 p.layout[a.param].root,
                 RootType::ResourceHeap | RootType::SamplerHeap

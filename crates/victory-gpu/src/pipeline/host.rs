@@ -324,6 +324,18 @@ pub(crate) struct HostPipeline {
     pub(crate) rect_gs: bool,
 }
 
+impl HostPipeline {
+    /// Host groups along x for each of the console's: a compute shader that
+    /// runs each console wave of a group as a host group of its own
+    /// (`HostShader::group_waves`); 1 otherwise.
+    pub(crate) fn group_waves(&self) -> u32 {
+        match self.stages.first() {
+            Some(stage) if self.compute => stage.translated().host.group_waves.max(1),
+            _ => 1,
+        }
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());

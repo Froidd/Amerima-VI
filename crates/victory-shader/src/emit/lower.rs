@@ -55,6 +55,9 @@ pub(crate) struct Lowered {
     pub address_map: bool,
     /// Reads descriptor words.
     pub descriptor_words: bool,
+    /// Console waves per console thread group, each run as a host group of
+    /// its own (see [`super::HostShader::group_waves`]); 1 otherwise.
+    pub group_waves: u32,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     #[cfg(test)]
@@ -278,6 +281,15 @@ struct Lower<'a> {
     /// The console thread's flat id in the group (relabelled; see
     /// [`Self::thread_id`]).
     console_flat: Option<V>,
+    /// The console's thread-group size (the host's is one console wave
+    /// when [`Self::waves`] is not 1).
+    group: [u32; 3],
+    /// Console waves per console thread group, when each runs as a host
+    /// group of its own: a wave64 group of several waves that share nothing
+    /// (no LDS, no `s_barrier`) on a host without 64-lane waves. The host
+    /// dispatches this many groups along x for each of the console's; host
+    /// group x is wave `x % waves` of console group `x / waves`. 1 otherwise.
+    waves: u32,
     /// Group-shared slots the two halves exchange a dword through.
     xchg: Option<V>,
     /// Mesh: the thread index in the group (made in the entry block).
@@ -603,8 +615,11 @@ impl<'a> Lower<'a> {
         let mut split = false;
         let mut wants_console_flow = false;
         let mut no_console_flow = None;
+        let mut group = [1; 3];
+        let mut waves = 1;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
+            group = cs.threads;
             s.lds_dwords = cs.lds_bytes() / 4;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -707,8 +722,25 @@ impl<'a> Lower<'a> {
             // reason it stops with.
             let needs_wave64 =
                 (console_lanes || one_wave && s.lds_dwords > 0) && !split && x.native.wave64;
-            if needs_wave64 && !x.target.runs(64) {
-                no_console_flow = if cs.threads.iter().product::<u32>() > 64 {
+            // (In the console flow whatever this attempt found: an earlier
+            // one asked for it, and the group's form must be the same.)
+            if (needs_wave64 || x.console_cf && x.native.wave64) && !x.target.runs(64) {
+                // A group of several console waves that share nothing but
+                // what every group shares: each wave is a host group of its
+                // own, one console wave in two host waves, which is the
+                // console flow as it is. (With LDS or `s_barrier` the waves
+                // of a group meet, so they would have to stay one group.)
+                let total = cs.threads.iter().product::<u32>();
+                if total > 64
+                    && total.is_multiple_of(64)
+                    && s.lds_dwords == 0
+                    && !insts().any(|i| i.name() == "s_barrier")
+                    && x.target.runs(32)
+                {
+                    waves = total / 64;
+                    s.threads = Some([64, 1, 1]);
+                }
+                no_console_flow = if waves == 1 && total > 64 {
                     Some(
                         "console wave64 lanes in a group of more than 64 threads on a host without 64-lane waves",
                     )
@@ -854,6 +886,8 @@ impl<'a> Lower<'a> {
             wants_console_flow,
             no_console_flow,
             console_flat: None,
+            group,
+            waves,
             xchg: None,
             flat: None,
             no_barrier,
@@ -1388,6 +1422,7 @@ impl<'a> Lower<'a> {
         let address_map = self.s.address_map.is_some();
         let descriptor_words = self.s.descriptor_words.is_some();
         Ok(Lowered {
+            group_waves: self.waves,
             #[cfg(test)]
             annotations: std::mem::take(&mut self.s.annotations),
             cmp_samplers,
@@ -1471,6 +1506,14 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
+            Input::GroupId(0) if self.waves > 1 => {
+                // The host's groups along x are the console group's waves.
+                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                    unreachable!()
+                };
+                let k = self.s.m.i32(self.waves);
+                return Val::I32(self.s.m.bin(self.s.entry, Bin::UDiv, g, k));
+            }
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
@@ -2572,9 +2615,9 @@ impl<'a> Lower<'a> {
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
-        let [x, y, _] = self.s.threads.expect("compute");
+        let [x, y, _] = self.group;
         let e = self.s.entry;
-        let f = self.console_flat();
+        let f = self.console_thread();
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
         Val::I32(match c {
             0 => self.s.m.bin(e, Bin::URem, f, xk),
@@ -8722,6 +8765,24 @@ impl<'a> Lower<'a> {
         f
     }
 
+    /// The console thread's flat id in the console's group: the one in its
+    /// wave ([`Self::console_flat`]), after the waves before it when each
+    /// wave is a host group ([`Self::waves`]).
+    fn console_thread(&mut self) -> V {
+        let f = self.console_flat();
+        if self.waves == 1 {
+            return f;
+        }
+        let e = self.s.entry;
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let (k, k64) = (self.s.m.i32(self.waves), self.s.m.i32(64));
+        let wave = self.s.m.bin(e, Bin::URem, g, k);
+        let before = self.s.m.bin(e, Bin::Mul, wave, k64);
+        self.s.m.bin(e, Bin::Add, before, f)
+    }
+
     /// This lane's console lane (0..63, 0..31 in waves of 32) and its
     /// half of a wave64 (0, 1).
     fn console_lane(&mut self) -> (V, V) {
@@ -9707,17 +9768,11 @@ mod select_tests {
             };
             for target in [wave32_only, super::super::Target::ANY] {
                 let result = emit(&c, &native, &p, &st, &io, &res, target);
-                if uses_select && threads > 64 && !target.runs(64) {
-                    assert!(matches!(
-                        result,
-                        Err(crate::ShaderError::Unsupported {
-                            what: "console wave64 lanes in a group of more than 64 threads on a host without 64-lane waves",
-                            ..
-                        })
-                    ));
-                    continue;
-                }
                 let shader = result.unwrap();
+                // Two console waves on a host without 64-lane waves: a host
+                // group for each.
+                let waves = if uses_select && threads > 64 && !target.runs(64) { 2 } else { 1 };
+                assert_eq!(shader.group_waves, waves, "{threads} threads");
                 let emitted = Container::parse(&shader.dxil).unwrap();
                 let features = emitted.part(FourCC::SFI0).unwrap();
                 let wave_ops = u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4000 != 0;
