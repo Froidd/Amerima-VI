@@ -540,10 +540,20 @@ fn create() -> windows::core::Result<Host> {
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
+        // Diagnostics: a hardware adapter by part of its name
+        // (`VICTORY_D3D12_ADAPTER`, case-insensitive), for machines with
+        // several GPUs: whether a failure follows the GPU or the title.
+        let named = std::env::var("VICTORY_D3D12_ADAPTER")
+            .ok()
+            .filter(|w| cfg!(feature = "diagnostics") && !w.trim().is_empty());
         if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some() {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
+        } else if let Some(wanted) = named {
+            let (adapter, name) = named_adapter(&wanted)?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            tracing::info!(adapter = %name, "host device on the adapter VICTORY_D3D12_ADAPTER names");
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
@@ -625,6 +635,35 @@ fn create() -> windows::core::Result<Host> {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
+/// The first hardware adapter whose description contains `wanted`
+/// (case-insensitive), and that description.
+fn named_adapter(wanted: &str) -> windows::core::Result<(IDXGIAdapter1, String)> {
+    let wanted = wanted.trim().to_lowercase();
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let mut seen = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let desc = adapter.GetDesc1()?;
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                && name.to_lowercase().contains(&wanted)
+            {
+                return Ok((adapter, name));
+            }
+            seen.push(name);
+        }
+        tracing::warn!(wanted, ?seen, "VICTORY_D3D12_ADAPTER: no hardware adapter matches");
+        Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    }
+}
+
 fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
