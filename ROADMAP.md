@@ -10,7 +10,8 @@ Last full update: 2026-11-24.
 ## 1. Where we are
 
 Since 2026-11-24 this tree is **fxceless's victory-gta6**
-(github.com/fxceless/victory-gta6, GPL-3.0-or-later: upstream VIctory at
+(github.com/fxceless/victory-fork, first published as victory-gta6;
+GPL-3.0-or-later: upstream VIctory at
 `ffe310e` plus its own work) with this repository's tools on top.
 `README.md` has that fork's status table and the list of what it changed.
 
@@ -41,7 +42,7 @@ runs of this tree on 2026-11-24:
   work on it. Nothing there is needed to build or run this tree; look there
   only for history.
 - Remotes worth having: `origin` (this repository) and `fxceless`
-  (`https://github.com/fxceless/victory-gta6.git`), whose `main` we follow.
+  (`https://github.com/fxceless/victory-fork.git`), whose `main` we follow.
 
 ## 2. How to build, run and measure
 
@@ -70,7 +71,7 @@ repository; `victory config` shows what is resolved. `VICTORY_GAME_DIR`,
 ### Run
 
 ```sh
-VICTORY_GAME_DIR='C:\path\to\GTAVI' \
+VICTORY_GAME_DIR='C:\path\to\the-title' \
 scripts/run-game.sh "$PWD/target/diag/victory.exe" my-run 420
 ```
 

@@ -2,13 +2,13 @@
 
 Discord: https://discord.gg/8turetW9qd
 
-Runs the Xbox Series build of Grand Theft Auto VI natively on Windows, from
-files the user supplies. **Not playable yet**: on our test PC (RTX 5080) the
+Runs an Xbox Series title natively on Windows, from files the user
+supplies. **Not playable yet**: on our test PC (RTX 5080) the
 world renders with the title's own picture at 1 to 4 frames a second, and
 everything the sun does not hit is black.
 
-This repository is [victory-gta6](https://github.com/fxceless/victory-gta6)
-by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory),
+This repository is fxceless's [VIctory fork](https://github.com/fxceless/victory-fork)
+(first published as victory-gta6), itself a fork of [VIctory](https://github.com/Marvisak/VIctory),
 with a few tools of ours on top (shader precompilation, a run script, some
 diagnostics). Where to go from here:
 
@@ -20,23 +20,23 @@ diagnostics). Where to go from here:
 | [docs/asset-policy.md](docs/asset-policy.md) | what may never be committed |
 | [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | the title's ray tracing and what is built for it |
 
-The two sections below are victory-gta6's and upstream VIctory's own
+The two sections below are that fork's and upstream VIctory's own
 READMEs, kept as they wrote them: their status tables and test machines are
 theirs, not this repository's.
 
 ---
 
-# victory-gta6
+# VIctory fork (work in progress)
 
-A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), the
-compatibility layer that runs the Xbox Series build of Grand Theft Auto VI
-natively on Windows from files the user supplies. This fork follows upstream
+A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies. This fork follows upstream
 `main` and adds fixes aimed at one goal: getting the game's world to render
 correctly and playably on one particular PC.
 
 **This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by Rockstar Games or
-Take-Two Interactive.
+copy of the game. It is not affiliated with or endorsed by the game's
+developer or publisher.
 
 ## Credits
 
@@ -108,7 +108,7 @@ status section describes upstream, not this fork.
 
 # VIctory
 
-Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
+Runs the title (Xbox Series X|S) natively on Windows, from files
 the user supplies.
 
 The title's x86-64 code runs unchanged inside our process; VIctory supplies
