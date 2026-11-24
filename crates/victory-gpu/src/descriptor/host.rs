@@ -54,6 +54,11 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps: the kind of the texture view at each title slot
+    /// (`victory_shader::emit::SLOT_KINDS`), for shaders that read a texture's
+    /// size from its descriptor where nothing tells them its kind: an upload
+    /// buffer of `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
+    kinds: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -482,6 +487,28 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// The `SLOT_KINDS` dword of a slot holding `view` (`victory_shader::emit::slot_kind`):
+/// the kind of texture view it is, by the title's view description, or by the
+/// resource's own dimension for a view without one; 0 for buffers and anything else. A
+/// slot the host cannot make holds a null view of that dimension ([`null_for`]).
+fn view_kind(view: &View) -> u32 {
+    use victory_shader::emit::slot_kind;
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(_, Some(d)) => slot_kind(d[1], false),
+        View::Unordered(_, _, Some(d)) => slot_kind(d[1], true),
+        View::Placed(unordered, resource, d) if resource[0] != BUFFER => {
+            slot_kind(d[1], *unordered)
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => {
+            let unordered = matches!(view, View::Unordered(..));
+            crate::resource::default_view_dimension(*r as crate::object::This)
+                .map_or(0, |d| slot_kind(d, unordered))
+        }
+        _ => 0,
+    }
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -606,19 +633,23 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let strides = (!sampler)
-            .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
-            })
-            .flatten();
+        let table = |what: &'static str| {
+            (!sampler)
+                .then(|| {
+                    let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                    let (buffer, data) = host.upload_buffer(bytes)?;
+                    // SAFETY: the buffer's whole mapping; a live buffer.
+                    let gpu = unsafe {
+                        std::ptr::write_bytes(data, 0, bytes as usize);
+                        buffer.GetGPUVirtualAddress()
+                    };
+                    crate::host::name(&buffer, || what.to_owned());
+                    Some((buffer, gpu, data as usize))
+                })
+                .flatten()
+        };
+        let strides = table("element strides by view heap slot");
+        let kinds = table("texture view kinds by view heap slot");
         let h = HostHeap {
             heap,
             cpu,
@@ -632,6 +663,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(DYNAMIC),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            kinds,
             buffers: Mutex::default(),
             changed: Mutex::default(),
             textures: Mutex::default(),
@@ -790,6 +822,12 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// The GPU address of the table of texture view kinds by title slot (view heaps), and
+    /// its buffer for a list to hold.
+    pub(crate) fn kinds(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.kinds.as_ref().map(|s| (s.1, &s.0))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1049,6 +1087,13 @@ impl HostHeap {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+        }
+        if let Some((_, _, data)) = &self.kinds
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let kind = view.map_or(0, view_kind);
+            // SAFETY: as the stride above.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(kind) };
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -1488,6 +1533,32 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
+/// The record count of the console's descriptor of buffer view `view` (its dword 2,
+/// `victory_shader::emit::USER_VIEW_RECORDS`): elements of a structured or typed view,
+/// bytes of a raw one (whose descriptor has no stride); `None` for anything else.
+pub(crate) fn buffer_records(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    // SAFETY: buffer views' union members.
+    let (count, stride, raw) = unsafe {
+        if unordered {
+            let b = uav_desc(words).Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+        } else {
+            let b = srv_desc(words).Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+        }
+    };
+    Some(if raw && stride == 0 { count.saturating_mul(4) } else { count })
+}
+
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
     // SAFETY: a buffer view's union member.
@@ -2219,6 +2290,35 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A buffer view's record count is the console descriptor's: elements of a structured
+    /// or typed view, bytes of a raw one; the kind of a texture view is its dimension's.
+    #[test]
+    fn buffer_records_and_view_kinds_follow_the_view_description() {
+        // D3D12_SHADER_RESOURCE_VIEW_DESC as words: format, dimension, mapping, pad, first
+        // element (2), elements, stride, flags, pad
+        let buffer = |format: u32, count: u32, stride: u32, raw: bool| {
+            [format, 1, 0x1688, 0, 7, 0, count, stride, u32::from(raw), 0]
+        };
+        let records = |d| buffer_records(&View::Shader(0, Some(d)));
+        assert_eq!(records(buffer(0, 100, 16, false)), Some(100));
+        assert_eq!(records(buffer(1, 100, 0, true)), Some(400));
+        assert_eq!(records(buffer(41, 100, 0, false)), Some(100));
+        // unordered access views: the same words up to the flags (a counter offset first)
+        let uav = [0, 1, 7, 0, 100, 16, 0, 0, 0, 0];
+        assert_eq!(buffer_records(&View::Unordered(0, 0, Some(uav))), Some(100));
+        let raw_uav = [1, 1, 7, 0, 100, 0, 0, 0, 1, 0];
+        assert_eq!(buffer_records(&View::Unordered(0, 0, Some(raw_uav))), Some(400));
+        // a 2D texture view: no record count, kind 2
+        let texture = [2, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+        assert_eq!(buffer_records(&View::Shader(0, Some(texture))), None);
+        assert_eq!(view_kind(&View::Shader(0, Some(texture))), 2);
+        assert_eq!(view_kind(&View::Shader(0, Some(buffer(0, 1, 16, false)))), 0);
+        assert_eq!(
+            view_kind(&View::Unordered(0, 0, Some([2, 5, 0, 0, 0, 0, 0, 0, 0, 0]))),
+            7 | victory_shader::emit::SLOT_KIND_UAV
+        );
+    }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.

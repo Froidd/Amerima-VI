@@ -24,7 +24,7 @@ runs of this tree on 2026-11-24:
 | World entry | the loading art and the opening render with the title's own picture: sky, clouds, the far skyline |
 | Light in shadow | missing: what the sun does not hit is black (most of the ground in the opening shots) |
 | Speed in the world | 1-4 fps (230-1,000 ms per frame); 1,000-3,400 draws per frame, about 50 dropped |
-| Shaders | 13 programs refused in a world run; offline, 70 of the 19,106 containers the world asked for |
+| Shaders | 13 programs refused in a world run (before the P-2 work below); offline, 14 of the 19,108 containers the world asked for (72 before P-2) |
 | Stability | no device removal in two runs of 7 to 8 minutes; longer runs not made |
 
 ### What this tree is
@@ -175,7 +175,7 @@ putting your name on it.
 | ID | Task | Done when | Status |
 |---|---|---|---|
 | P-1 | **Light in shadow.** The title's ray-traced bounce light and its ray-traced lamp and sun shadows do not run, so what the sun does not hit is black. `docs/fork-ray-tracing.md` says what the title does and what is built (`VICTORY_BVH_BUILDER`, off by default: 59 of 64 trace programs translate, nothing is lit by them yet) | shadowed ground and interiors are lit in a capture | todo |
-| P-2 | Programs still refused: 70 offline, of them 40 `a descriptor read only as data`, 8 `the first half of an interpolation`, 5 `a lane mask holding lanes elsewhere read as data`, 5 `v_cvt_f32_f64`; 13 in a world run. Find which are dispatched in the world and what they write | each reason fixed or shown not to matter for the picture | todo |
+| P-2 | Programs still refused. Offline census (`VICTORY_HOST_WAVE=32`, 19,108 containers): 72 refused before, 14 after (2026-11-24). Done: `a descriptor read only as data` (35 heap textures read for their sizes: the host's table of view kinds by slot, `SLOT_KINDS`), `v_permlanex16_b32`/`v_permlane16_b32`, `v_cvt_f32_f64` and wave sums of doubles (bit for bit), `the first half of an interpolation` (8), a table buffer's record count (`USER_VIEW_RECORDS`, ceb5eb68cd99cb07); the 10 lane-mask programs translate since the merge of 90228a7. Left: 5 compute programs that read a heap buffer view's address and walk memory by it (`a descriptor's address or format read as data`: needs view addresses by heap slot), 5 `a wave sum of doubles where not every lane runs` and 4 other "where not every lane runs" (wave64 in host waves of 32, with the wave64 work). None of it run in the title yet | each reason fixed or shown not to matter for the picture | doing |
 | P-3 | The first gameplay room is sometimes not drawn after the cutscene (README, known problems) | reproduced and explained | todo |
 
 ### Speed

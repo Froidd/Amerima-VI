@@ -275,6 +275,9 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
+    /// Wave sums of doubles made ([`Self::double_sum`]): by the two dwords' sources, the mask
+    /// and the IR block, the sum's two dwords.
+    double_sums: HashMap<(Value, Value, Value, usize), (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -1262,6 +1265,7 @@ impl<'a> Lower<'a> {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -1532,6 +1536,7 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: HashMap::new(),
+            double_sums: HashMap::new(),
             balloting: HashSet::new(),
             def_block: p
                 .blocks
@@ -1812,6 +1817,23 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        if let Op::AddD {
+            high,
+            pair,
+            pair_ident,
+        } = op
+        {
+            if prefix.is_some() {
+                return Err("a wave prefix of doubles");
+            }
+            let (lo, hi) = if high {
+                ((pair, pair_ident), (src, ident))
+            } else {
+                ((src, ident), (pair, pair_ident))
+            };
+            let (l, h) = self.double_sum(lo, hi, mask)?;
+            return Ok(if high { h } else { l });
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -2023,6 +2045,104 @@ impl<'a> Lower<'a> {
         let total = self.s.m.bin(c, Bin::And, total, low);
         let first = self.s.m.bin(c, Bin::And, lo, high);
         Ok(self.s.m.bin(c, Bin::Or, first, total))
+    }
+
+    /// `WaveActiveSum` of doubles (`lo` and `hi`: the sources of each lane's two dwords,
+    /// and the identity each takes outside `mask`), bit for bit as the console adds them:
+    /// the order counts, and the compiler's is the balanced tree over the lanes in their
+    /// order ([`super::wave::buddies`]), each step a `v_add_f64`, which DXIL's double
+    /// addition is (round to nearest even). Each lane adds its partner's partial sum, read
+    /// from the lane whose number differs in one bit, step by step; two host waves of 32
+    /// then exchange their halves' sums for the last addition. The two dwords of the sum,
+    /// made once per IR block for both of the section's values that hold them.
+    /// Refused where [`Self::half_sum`] is, for the same reasons.
+    fn double_sum(
+        &mut self,
+        lo: (Value, u32),
+        hi: (Value, u32),
+        mask: Value,
+    ) -> Result<(V, V), Why> {
+        let key = (lo.0, hi.0, mask, self.cur_ir);
+        if let Some(&sum) = self.double_sums.get(&key) {
+            return Ok(sum);
+        }
+        const WHERE: Why = "a wave sum of doubles where not every lane runs";
+        let threads = self.s.threads.ok_or("a wave sum of doubles outside compute")?;
+        let wave = self.wave();
+        if !threads.iter().product::<u32>().is_multiple_of(wave) {
+            return Err("a wave sum of doubles in a wave that is not full");
+        }
+        if self.local {
+            return Err("a wave sum of doubles in a half-wave");
+        }
+        // two host waves of 32 that exchange, or one host wave of the console's lanes
+        let halves = match (&self.exchange, self.s.wave_size) {
+            (Some((_, false, _)), _) => true,
+            (None, Some(w)) if w == wave => false,
+            _ => return Err("a wave sum of doubles on these waves"),
+        };
+        let every = if halves {
+            self.all_lanes(self.cur_ir)
+        } else {
+            all_lane_blocks(self.x.st)
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+        };
+        if !every {
+            if halves {
+                need(self.cur_ir);
+            }
+            return Err(WHERE);
+        }
+        let c = self.cur;
+        let &m = self
+            .x
+            .st
+            .masks
+            .get(&mask)
+            .ok_or("a wave reduction's untracked mask")?;
+        let on = self.boolean(m, c)?;
+        let term = |l: &mut Self, (v, ident): (Value, u32)| -> Result<V, Why> {
+            let x = l.i32_of(v)?;
+            let id = l.s.m.i32(ident);
+            Ok(l.s.m.select(c, on, x, id))
+        };
+        let (tl, th) = (term(self, lo)?, term(self, hi)?);
+        self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
+        let f64t = self.s.m.double();
+        let i32t = self.s.t.i32;
+        let split = self.s.m.named_struct("dx.types.splitdouble", vec![i32t; 2]);
+        let make = |l: &mut Self, at: usize, lo: V, hi: V| {
+            l.s.op(at, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi])
+        };
+        let dwords = |l: &mut Self, at: usize, d: V| {
+            let r = l.s.op(at, "splitDouble.f64", Attr::ReadNone, split, 102, &[d]);
+            (l.s.m.extract(at, r, 0), l.s.m.extract(at, r, 1))
+        };
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mut sum = make(self, c, tl, th);
+        let (mut sl, mut sh) = (tl, th);
+        let steps = if halves { 5 } else { wave.trailing_zeros() };
+        for step in 0..steps {
+            let bit = self.s.m.i32(1 << step);
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let (rl, rh) = (self.read_lane(sl, partner), self.read_lane(sh, partner));
+            let theirs = make(self, c, rl, rh);
+            sum = self.s.m.bin(c, Bin::Add, sum, theirs);
+            (sl, sh) = dwords(self, c, sum);
+        }
+        let total = if halves {
+            let (ll, ul) = self.exchange_halves(c, sl);
+            let c = self.cur;
+            let (lh, uh) = self.exchange_halves(c, sh);
+            let c = self.cur;
+            let (lower, upper) = (make(self, c, ll, lh), make(self, c, ul, uh));
+            let t = self.s.m.bin(c, Bin::Add, lower, upper);
+            dwords(self, c, t)
+        } else {
+            (sl, sh)
+        };
+        self.double_sums.insert(key, total);
+        Ok(total)
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -2579,6 +2699,23 @@ impl<'a> Lower<'a> {
     /// up; code that takes the address masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
         use super::shader::USER_VIEW_ADDRESS;
+        let (slot, dword) = self.table_buffer_view(site)?;
+        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), slot, dword);
+        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), slot, dword);
+        Some((lo, hi))
+    }
+
+    /// The record count of the buffer view the scalar load at `site` reads the
+    /// descriptor of, as [`Self::view_address`] finds it (`USER_VIEW_RECORDS`).
+    fn view_records(&mut self, site: Site) -> Option<V> {
+        let (slot, dword) = self.table_buffer_view(site)?;
+        Some(self.host_word(RootType::Other(super::shader::USER_VIEW_RECORDS), slot, dword))
+    }
+
+    /// The root parameter slot and table dword of the buffer view (a used-resource
+    /// entry of four dwords) whose descriptor the scalar load at `site` reads from a
+    /// constant place of a descriptor table.
+    fn table_buffer_view(&self, site: Site) -> Option<(u8, u32)> {
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
@@ -2599,9 +2736,7 @@ impl<'a> Lower<'a> {
         if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
             return None;
         }
-        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
-        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
+        Some((rp.slot, dword))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -5472,12 +5607,16 @@ impl<'a> Lower<'a> {
     /// dword 1 bits 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits
     /// 14-29 height - 1, dword 3 identity swizzle, last level at 16, type at
     /// 28, dword 4 depth or layers - 1; buffer dword 2 the record count).
+    /// The kind of view a handle needs comes from what uses the descriptor;
+    /// for a load nothing uses, from the host's table of view kinds by heap
+    /// slot ([`Self::slot_image_sizes`]), or for a buffer view at a constant
+    /// place of a table, its address and record count from the host
+    /// ([`Self::view_address`], [`Self::view_records`]).
     // shortcut: the base level reads 0 (the host view starts at its own
     // level 0, so sizes the code shifts by it come out right) and the other
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -5558,24 +5697,30 @@ impl<'a> Lower<'a> {
                 return Err("a sampler's descriptor read as data");
             }
             // A buffer view the code only takes the address of, to walk
-            // the memory behind it (a ray-tracing structure): the address
-            // from the host, the other dwords have no value.
+            // the memory behind it (a ray-tracing structure), or the record
+            // count of, to skip an empty buffer: both from the host, the
+            // other dwords have no value.
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
             {
-                for k in 0..count {
-                    let reg = Reg::S(code + k as u8);
-                    match k {
-                        0 => self.write(inst, reg, lo, None),
-                        1 => self.write(inst, reg, hi, None),
-                        _ => {
-                            if let Some(v) = inst.write(reg) {
-                                self.vals.insert(v, Val::Missing(OTHER));
-                                self.stale.insert(v);
-                            }
-                        }
-                    }
+                // (the count only where something reads it: a host word each program
+                // would otherwise carry)
+                let read = inst.write(Reg::S(code + 2)).is_some_and(|v| {
+                    let mut insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+                    insts.any(|u| u.reads.iter().any(|r| r.1 == v))
+                });
+                let mut words = vec![(0, lo), (1, hi)];
+                if read && let Some(records) = self.view_records(site) {
+                    words.push((2, records));
                 }
+                self.write_descriptor_words(inst, code, count, 0, &words);
+                return Ok(());
+            }
+            // A view picked from the heap that nothing here uses as a descriptor: the host's
+            // table of view kinds by slot tells what it is.
+            if let Some([d1, d2, d3, d4]) = self.slot_image_sizes(site)? {
+                let words = [(1, d1), (2, d2), (3, d3), (4, d4)];
+                self.write_descriptor_words(inst, code, count, 0, &words);
                 return Ok(());
             }
             return Err("a descriptor read only as data");
@@ -5631,81 +5776,58 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar memory read as data"),
         };
         let h = self.handle(site, &src, false, props)?;
+        if let Some(kind) = image {
+            let [d1, d2, d3, d4] = self.image_size_words(h, kind, uav);
+            let words = [(1, d1), (2, d2), (3, d3), (4, d4)];
+            self.write_descriptor_words(inst, code, count, first, &words);
+            return Ok(());
+        }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.undef(i32t)
-        };
+        let mip = self.s.m.undef(i32t);
         let d = self
             .s
             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
-        let words: Vec<(u32, V)> = match image {
-            Some(kind) => {
-                let one = self.s.m.i32(1);
-                let w = field(self, 0);
-                let (height, depth) = match kind {
-                    1 => (one, one),
-                    2 => (field(self, 1), one),
-                    6 => (one, field(self, 1)),
-                    _ => (field(self, 1), field(self, 2)),
-                };
-                let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
-                let (w, height, depth, levels) = (
-                    less(self, w),
-                    less(self, height),
-                    less(self, depth),
-                    less(self, levels),
-                );
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (k30, k2, k14, k16, mask) = (
-                    k(self, 30),
-                    k(self, 2),
-                    k(self, 14),
-                    k(self, 16),
-                    k(self, 0x3FFF),
-                );
-                let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
-                let hi = self.s.m.bin(c, Bin::LShr, w, k2);
-                let hi = self.s.m.bin(c, Bin::And, hi, mask);
-                let ht = self.s.m.bin(c, Bin::Shl, height, k14);
-                let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
-                let base = k(self, 0xFAC | ty << 28);
-                let last = self.s.m.bin(c, Bin::Shl, levels, k16);
-                let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
-            }
-            None => {
-                // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
-                let stride = used.map_or(0, |u| u.stride);
-                let n = if props.0 & 0xFF == 11 && stride > 1 {
-                    let k = self.s.m.i32(stride);
-                    self.s.m.bin(c, Bin::UDiv, n, k)
-                } else {
-                    n
-                };
-                let mut words = vec![(2, n)];
-                // Its address too, where the code computes with it and the
-                // host can tell it.
-                let computed = (0..2u8).any(|k| {
-                    inst.write(Reg::S(code + first + k))
-                        .is_some_and(|v| self.computed_with(v, 6))
-                });
-                if first == 0
-                    && computed
-                    && let Some((lo, hi)) = self.view_address(site)
-                {
-                    words.extend([(0, lo), (1, hi)]);
-                }
-                words
-            }
+        // A buffer: a raw view counts bytes; the descriptor's record count is in elements.
+        let n = self.s.m.extract(c, d, 0);
+        let stride = used.map_or(0, |u| u.stride);
+        let n = if props.0 & 0xFF == 11 && stride > 1 {
+            let k = self.s.m.i32(stride);
+            self.s.m.bin(c, Bin::UDiv, n, k)
+        } else {
+            n
         };
+        let mut words = vec![(2, n)];
+        // Its address too, where the code computes with it and the
+        // host can tell it.
+        let computed = (0..2u8).any(|k| {
+            inst.write(Reg::S(code + first + k))
+                .is_some_and(|v| self.computed_with(v, 6))
+        });
+        if first == 0
+            && computed
+            && let Some((lo, hi)) = self.view_address(site)
+        {
+            words.extend([(0, lo), (1, hi)]);
+        }
+        self.write_descriptor_words(inst, code, count, first, &words);
+        Ok(())
+    }
+
+    /// The dwords of a descriptor load that rebuild `words` (dword within the descriptor,
+    /// value), the descriptor starting at dword `first` of the load's `count`: the others
+    /// hold an address or a format the host has no value for, and stop a program that
+    /// reads them.
+    fn write_descriptor_words(
+        &mut self,
+        inst: &Inst,
+        code: u8,
+        count: u32,
+        first: u8,
+        words: &[(u32, V)],
+    ) {
+        const OTHER: Why = "a descriptor's address or format read as data";
         for k in 0..count {
             let rel = k.wrapping_sub(u32::from(first));
             match words.iter().find(|w| w.0 == rel) {
@@ -5718,7 +5840,59 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Dwords 1 to 4 of the GFX10 image descriptor of the texture view `h` (DXIL resource
+    /// kind `kind`: 1D, 2D, 3D, 1D or 2D array; `uav`: an unordered access view), its size
+    /// fields rebuilt from the host view's dimensions in the current block: dword 1 bits
+    /// 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits 14-29 height - 1, dword 3 identity
+    /// swizzle, last level at 16, type at 28, dword 4 depth or layers - 1.
+    // shortcut: the base level reads 0 (the host view starts at its own level 0, so sizes
+    // the code shifts by it come out right), and the bits of these dwords that hold an
+    // address or a format read 0.
+    fn image_size_words(&mut self, h: V, kind: u32, uav: bool) -> [V; 4] {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = if uav { self.s.m.undef(i32t) } else { self.s.m.i32(0) };
+        let d = self
+            .s
+            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let one = self.s.m.i32(1);
+        let w = field(self, 0);
+        let (height, depth) = match kind {
+            1 => (one, one),
+            2 => (field(self, 1), one),
+            6 => (one, field(self, 1)),
+            _ => (field(self, 1), field(self, 2)),
+        };
+        let levels = if uav { one } else { field(self, 3) };
+        let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+        let (w, height, depth, levels) = (
+            less(self, w),
+            less(self, height),
+            less(self, depth),
+            less(self, levels),
+        );
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k30, k2, k14, k16, mask) = (
+            k(self, 30),
+            k(self, 2),
+            k(self, 14),
+            k(self, 16),
+            k(self, 0x3FFF),
+        );
+        let d1 = self.s.m.bin(c, Bin::Shl, w, k30);
+        let hi = self.s.m.bin(c, Bin::LShr, w, k2);
+        let hi = self.s.m.bin(c, Bin::And, hi, mask);
+        let ht = self.s.m.bin(c, Bin::Shl, height, k14);
+        let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
+        let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+        let base = k(self, 0xFAC | ty << 28);
+        let last = self.s.m.bin(c, Bin::Shl, levels, k16);
+        let d3 = self.s.m.bin(c, Bin::Or, base, last);
+        [d1, d2, d3, depth]
     }
 
     /// `s_load_dword*` from the program's constant table.
@@ -6199,6 +6373,74 @@ impl<'a> Lower<'a> {
         Ok(Some(v))
     }
 
+    /// Dwords 1 to 4 of the descriptor that the scalar load at `site` reads from the start
+    /// of a view heap slot (a table's or the heap's, at an index the program computes),
+    /// where nothing in the program uses it as a descriptor: the console compiler reads a
+    /// texture's width, height and base level from the descriptor's bits for
+    /// `GetDimensions` of a texture it picks by an index from its constants, in a load of
+    /// its own (the title's material pixel shaders: 35 programs). No use tells the
+    /// view's kind, which a handle needs, so the host's table of view kinds by slot
+    /// (`SLOT_KINDS`) is read and the sizes are taken through a handle of that kind, in a
+    /// branch per kind ([`Self::image_size_words`]), exactly as for a descriptor whose use
+    /// tells its kind. `None` for any other load.
+    // shortcut: a slot holding no texture view, a buffer, a cube or a multisampled view
+    // gives zeros (the program reads it as a texture of the kind its code was compiled
+    // for, which the title binds there).
+    fn slot_image_sizes(&mut self, site: Site) -> Result<Option<[V; 4]>, Why> {
+        let Some(a) = self.scalar.get(&site).copied() else {
+            return Ok(None);
+        };
+        let heap = self
+            .x
+            .native
+            .layout
+            .get(a.param)
+            .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table));
+        let li: &Inst = &self.x.p.blocks[site.0].insts[site.1];
+        let whole = matches!(li.name(), "s_load_dwordx4" | "s_load_dwordx8");
+        if !heap || !whole || !a.offset.is_multiple_of(32) {
+            return Ok(None);
+        }
+        let c = self.cur;
+        let slot = self.heap_index(site, 0, false)?;
+        // Inside the table whatever the index: a root view has no bounds of its own.
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let at = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(at, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, at, two);
+        let h = self.s.root_srv_handle(super::shader::SLOT_KINDS);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        let kind = self.as_int(f);
+        let zero = self.s.m.i32(0);
+        let mut words = [zero; 4];
+        for uav in [false, true] {
+            for k in [1, 2, 4, 6, 7] {
+                let code = if uav { k | super::shader::SLOT_KIND_UAV } else { k };
+                let code = self.s.m.i32(code);
+                let is = self.s.m.cmp(self.cur, pred::EQ, kind, code);
+                let at = self.begin_guarded(Some(is));
+                let props = (if uav { k | 0x1000 } else { k }, 0x409);
+                let h = self.s.heap_handle(self.cur, slot, false, false, props);
+                let inside = self.image_size_words(h, k, uav);
+                let pairs: Vec<(V, V)> = inside.into_iter().zip(words).collect();
+                let merged = self.end_guarded(at, &pairs);
+                words = [merged[0], merged[1], merged[2], merged[3]];
+            }
+        }
+        Ok(Some(words))
+    }
+
     /// The heap index of a descriptor that may differ between lanes,
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
@@ -6507,6 +6749,98 @@ impl<'a> Lower<'a> {
             });
         }
         Ok((r, enable))
+    }
+
+    /// `v_permlane16_b32` and `v_permlanex16_b32`: lane `i` of each row of 16 lanes takes
+    /// src0 of the lane that nibble `i` of {src2, src1} names, in its own row
+    /// (`v_permlane16`) or in the other row of its 32-lane half (`v_permlanex16`), which the
+    /// GFX10 ISA confines them to; a wave64 program's halves stay apart, so two host waves
+    /// of 32 that each hold one run it as the console does. As with DPP, a source lane
+    /// outside EXEC gives 0 with bound_ctrl (op_sel bit 1) and otherwise leaves the lane's
+    /// old value; the host tells it by a ballot of the lanes that run the instruction (a
+    /// lane the console has outside EXEC is not here or is here with its guard clear).
+    /// Fetch-inactive (op_sel bit 0) reads such a lane's register anyway, which the host
+    /// has only for a lane that is here: taken where every lane of a full wave runs the
+    /// block unguarded, refused elsewhere.
+    fn permlane(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() {
+            return Err("lane permute modifiers");
+        }
+        let (Some(Operand::Vector { reg: dreg, .. }), Some(Operand::Vector { .. })) =
+            (v.dst, v.src.first())
+        else {
+            return Err("a lane permute operand");
+        };
+        let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+        self.cross_lane(false)?;
+        if fetch_inactive {
+            let wave = self.s.wave_size.unwrap_or(self.wave());
+            let full = self
+                .s
+                .threads
+                .is_some_and(|t| t.iter().product::<u32>().is_multiple_of(wave));
+            let every = all_lane_blocks(self.x.st)
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false));
+            if guard.is_some() || !full || !every {
+                return Err("a lane permute reading lanes outside EXEC");
+            }
+        }
+        let (x, lo, hi) = (self.src(inst, 0)?, self.src(inst, 1)?, self.src(inst, 2)?);
+        let c = self.cur;
+        let lane = self.lane_index();
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        let (k15, k7, k8, k2, k31, k32, one, zero) = (
+            k(self, 15),
+            k(self, 7),
+            k(self, 8),
+            k(self, 2),
+            k(self, 31),
+            k(self, 32),
+            k(self, 1),
+            k(self, 0),
+        );
+        // The lane's nibble of the 64-bit select, its place in its row.
+        let pos = self.s.m.bin(c, Bin::And, lane, k15);
+        let low = self.s.m.cmp(c, pred::IULT, pos, k8);
+        let word = self.s.m.select(c, low, lo, hi);
+        let at = self.s.m.bin(c, Bin::And, pos, k7);
+        let sh = self.s.m.bin(c, Bin::Shl, at, k2);
+        let pick = self.s.m.bin(c, Bin::LShr, word, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, k15);
+        let not15 = k(self, !15);
+        let mut row = self.s.m.bin(c, Bin::And, lane, not15);
+        if inst.name() == "v_permlanex16_b32" {
+            let k16 = k(self, 16);
+            row = self.s.m.bin(c, Bin::Xor, row, k16);
+        }
+        let src = self.s.m.bin(c, Bin::Or, row, pick);
+        let r = self.read_lane(x, src);
+        // whether the source lane is in EXEC
+        let here = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
+        let (w0, w1) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let first = self.s.m.cmp(c, pred::IULT, src, k32);
+        let bits = self.s.m.select(c, first, w0, w1);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, bits, bit);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let active = self.s.m.cmp(c, pred::NE, bit, zero);
+        let other = if bound_ctrl {
+            zero
+        } else {
+            match inst.read(Reg::V(dreg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) => o,
+                _ => zero,
+            }
+        };
+        let r = self.s.m.select(c, active, r, other);
+        self.write(inst, Reg::V(dreg), r, guard);
+        Ok(())
     }
 
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
@@ -6981,6 +7315,15 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
+            "v_cvt_f32_f64" => {
+                // Rounded to nearest even (the MODE default), as `fptrunc` rounds.
+                // shortcut: a result in the f32 denormal range is what the host gives; the
+                // console flushes it to zero when its MODE flushes f32 denormals (MODE is not
+                // modelled).
+                let a = self.double_src(inst)?;
+                let r = self.s.m.cast(c, Cast::FPTrunc, a, self.s.t.f32);
+                float(self, r)
+            }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
             | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let mut a = s(self, 0)?;
@@ -7236,6 +7579,7 @@ impl<'a> Lower<'a> {
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
+            "v_permlane16_b32" | "v_permlanex16_b32" => self.permlane(inst, guard),
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
@@ -7322,6 +7666,73 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
         }
+    }
+
+    /// Operand 0 of a VALU instruction that reads a double (`dx.op.makeDouble` of its two
+    /// dwords): a register pair, an inline float constant as a double, an integer inline
+    /// constant as the bits of a 64-bit integer (sign extended), a literal as the high dword
+    /// with a zero low one; `abs` and `neg` act on the sign bit.
+    fn double_src(&mut self, inst: &Inst) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.first().ok_or("a missing operand")?;
+        let (lo, mut hi) = match op {
+            Operand::Vector { reg, .. } => self.read_pair(inst, Reg::V(reg), Reg::V(reg + 1))?,
+            Operand::Scalar { code, .. } if code != NULL => {
+                self.read_pair(inst, Reg::S(code), Reg::S(code + 1))?
+            }
+            Operand::Const(code @ 240..=248) => {
+                let constants = [
+                    0.5,
+                    -0.5,
+                    1.0,
+                    -1.0,
+                    2.0,
+                    -2.0,
+                    4.0,
+                    -4.0,
+                    f64::from_bits(0x3fc4_5f30_6dc9_c882), // AMD's inline 1/(2π)
+                ];
+                let bits = constants[usize::from(code - 240)].to_bits();
+                (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
+            }
+            // A floating double literal occupies the high dword.
+            Operand::Literal(bits) => (self.s.m.i32(0), self.s.m.i32(bits)),
+            _ => {
+                let lo = self.operand(inst, &op)?;
+                let hi = if matches!(op, Operand::Const(193..=208)) {
+                    u32::MAX
+                } else {
+                    0
+                };
+                (lo, self.s.m.i32(hi))
+            }
+        };
+        let block = self.cur;
+        if v.abs & 1 != 0 {
+            let mask = self.s.m.i32(0x7fff_ffff);
+            hi = self.s.m.bin(block, Bin::And, hi, mask);
+        }
+        if v.neg & 1 != 0 {
+            let sign = self.s.m.i32(0x8000_0000);
+            hi = self.s.m.bin(block, Bin::Xor, hi, sign);
+        }
+        self.s.flags |= flags::DOUBLES;
+        let ty = self.s.m.double();
+        Ok(self
+            .s
+            .op(block, "makeDouble.f64", Attr::ReadNone, ty, 101, &[lo, hi]))
+    }
+
+    /// The values of registers `lo` and `hi` as `inst` reads them.
+    fn read_pair(&mut self, inst: &Inst, lo: Reg, hi: Reg) -> Result<(V, V), Why> {
+        let lo = self.i32_of(inst.read(lo).ok_or("an unread operand")?)?;
+        let hi = self.i32_of(inst.read(hi).ok_or("an unread operand")?)?;
+        Ok((lo, hi))
     }
 
     /// A 64-bit source (a register pair; inline constants sign-extend).
