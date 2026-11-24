@@ -9147,12 +9147,12 @@ mod tests {
             .flat_map(|b| &b.insts)
             .any(|i| i.name() == "v_perm_b32"));
 
+        let st = structure::structure(&p).unwrap();
         let res = resource::track(
-            &p, &native.layout, native.stage
+            &p, &native.layout, native.stage, Some(&st)
         ).unwrap();
 
         let io = io::raise(&p, &native).unwrap();
-        let st = structure::structure(&p).unwrap();
 
         let emitted = lower(&Parts {
             native: &native,
@@ -9164,6 +9164,9 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            target: crate::emit::Target::ANY,
+            console_cf: false,
+            per_lane_only: false,
         }).unwrap();
 
         let container =
