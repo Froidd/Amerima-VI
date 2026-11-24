@@ -157,6 +157,8 @@ fn lower_cs(words: &[u32]) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        address_map: lowered.address_map,
+        descriptor_words: lowered.descriptor_words,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

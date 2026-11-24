@@ -175,7 +175,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 /// The entry of a container that does not translate: this, then the
 /// error's text (UTF-8).
 const FAILED: &[u8; 4] = b"VSF1";
@@ -266,6 +266,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
+    word(&mut out, u32::from(s.address_map));
+    word(&mut out, u32::from(s.descriptor_words));
     out
 }
 
@@ -322,6 +324,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
+    let flag = |w: u32| match w {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let address_map = flag(r.word()?)?;
+    let descriptor_words = flag(r.word()?)?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -330,6 +339,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         static_samplers,
         root_cbvs,
         root_srvs,
+        address_map,
+        descriptor_words,
     })
 }
 
@@ -356,6 +367,8 @@ mod tests {
             ])],
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
+            address_map: true,
+            descriptor_words: true,
         }
     }
 
