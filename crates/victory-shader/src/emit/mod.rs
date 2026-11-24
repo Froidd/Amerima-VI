@@ -91,6 +91,8 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
+mod interp_tests;
+#[cfg(all(test, windows))]
 mod lane_tests;
 mod lower;
 mod own_bits;
