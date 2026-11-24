@@ -45,9 +45,30 @@ nor lit, nor fast:
   console flow for wave64 programs on 32-lane hosts). Also #1094 (failed
   translations cached) and #1198 (title memory at computed addresses and
   BVH intersection: exposure and ray-traced programs translate now).
+- `victory-fixes` is merged (heap slots that read as nulls of their kind,
+  rectangle lists through a geometry shader, unordered access twins for
+  depth targets with stencil, wave-wide VCC loops, mesh write maxima,
+  empty over-limit indirect dispatches, and the `VICTORY_D3D12_ADAPTER`,
+  `VICTORY_GPU_SERIAL`, `VICTORY_NULL_VIEW` diagnostics).
+- Upstream commits between `d2a4bae` and `ffe310e` that this tree lacked
+  are carried by cherry-pick (`-x` names each source): 51 commits, the HLE,
+  loader, crash report, save and storage fixes, the shader lowerings
+  (`s_bitcmp`, `v_cmp_class_f16`, the f16 conversions, `v_perm_b32`
+  without INT64, `v_cmp_lg` as `olt | ogt`, zero for uninitialized SGPRs,
+  StencilRef, per-sample PSV0), texture uploads before copies, and the CI
+  workflow (clippy with `-D warnings` and the workspace's tests on pull
+  requests and `main`). Checked by build, clippy, `cargo xtask policy` and
+  the workspace's tests; **not yet run with the title**.
+- Left out, because this tree already has them in another form: the
+  watch range saturation, centroid position with conservative depth,
+  `image_sample_o`, the gradient and cube samples, `VICTORY_ADAPTER` for
+  the shader tests, the waterfall tests' lock. Left out as superseded by
+  this stack: #1133, the heap guard, the barriers for LDS shared within
+  one console wave. Left out as written for the copy-back loop this tree
+  replaced: `nvidia-wave32`'s timing counters.
 - Branches: `integration` = upstream `ffe310e` + those six PRs, merged
   plainly (kept for reference); `nvidia-wave32` = copy and copy-back timing
-  counters (diagnostics) on upstream.
+  counters (diagnostics) on upstream. Everything else is in `main`.
 
 ## 2. How to run and measure
 
