@@ -1262,6 +1262,7 @@ impl<'a> Lower<'a> {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -6509,6 +6510,98 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
+    /// `v_permlane16_b32` and `v_permlanex16_b32`: lane `i` of each row of 16 lanes takes
+    /// src0 of the lane that nibble `i` of {src2, src1} names, in its own row
+    /// (`v_permlane16`) or in the other row of its 32-lane half (`v_permlanex16`), which the
+    /// GFX10 ISA confines them to; a wave64 program's halves stay apart, so two host waves
+    /// of 32 that each hold one run it as the console does. As with DPP, a source lane
+    /// outside EXEC gives 0 with bound_ctrl (op_sel bit 1) and otherwise leaves the lane's
+    /// old value; the host tells it by a ballot of the lanes that run the instruction (a
+    /// lane the console has outside EXEC is not here or is here with its guard clear).
+    /// Fetch-inactive (op_sel bit 0) reads such a lane's register anyway, which the host
+    /// has only for a lane that is here: taken where every lane of a full wave runs the
+    /// block unguarded, refused elsewhere.
+    fn permlane(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() {
+            return Err("lane permute modifiers");
+        }
+        let (Some(Operand::Vector { reg: dreg, .. }), Some(Operand::Vector { .. })) =
+            (v.dst, v.src.first())
+        else {
+            return Err("a lane permute operand");
+        };
+        let (fetch_inactive, bound_ctrl) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+        self.cross_lane(false)?;
+        if fetch_inactive {
+            let wave = self.s.wave_size.unwrap_or(self.wave());
+            let full = self
+                .s
+                .threads
+                .is_some_and(|t| t.iter().product::<u32>().is_multiple_of(wave));
+            let every = all_lane_blocks(self.x.st)
+                .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false));
+            if guard.is_some() || !full || !every {
+                return Err("a lane permute reading lanes outside EXEC");
+            }
+        }
+        let (x, lo, hi) = (self.src(inst, 0)?, self.src(inst, 1)?, self.src(inst, 2)?);
+        let c = self.cur;
+        let lane = self.lane_index();
+        let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+        let (k15, k7, k8, k2, k31, k32, one, zero) = (
+            k(self, 15),
+            k(self, 7),
+            k(self, 8),
+            k(self, 2),
+            k(self, 31),
+            k(self, 32),
+            k(self, 1),
+            k(self, 0),
+        );
+        // The lane's nibble of the 64-bit select, its place in its row.
+        let pos = self.s.m.bin(c, Bin::And, lane, k15);
+        let low = self.s.m.cmp(c, pred::IULT, pos, k8);
+        let word = self.s.m.select(c, low, lo, hi);
+        let at = self.s.m.bin(c, Bin::And, pos, k7);
+        let sh = self.s.m.bin(c, Bin::Shl, at, k2);
+        let pick = self.s.m.bin(c, Bin::LShr, word, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, k15);
+        let not15 = k(self, !15);
+        let mut row = self.s.m.bin(c, Bin::And, lane, not15);
+        if inst.name() == "v_permlanex16_b32" {
+            let k16 = k(self, 16);
+            row = self.s.m.bin(c, Bin::Xor, row, k16);
+        }
+        let src = self.s.m.bin(c, Bin::Or, row, pick);
+        let r = self.read_lane(x, src);
+        // whether the source lane is in EXEC
+        let here = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[here]);
+        let (w0, w1) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let first = self.s.m.cmp(c, pred::IULT, src, k32);
+        let bits = self.s.m.select(c, first, w0, w1);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, bits, bit);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        let active = self.s.m.cmp(c, pred::NE, bit, zero);
+        let other = if bound_ctrl {
+            zero
+        } else {
+            match inst.read(Reg::V(dreg)).map(|o| self.i32_of(o)) {
+                Some(Ok(o)) => o,
+                _ => zero,
+            }
+        };
+        let r = self.s.m.select(c, active, r, other);
+        self.write(inst, Reg::V(dreg), r, guard);
+        Ok(())
+    }
+
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -7236,6 +7329,7 @@ impl<'a> Lower<'a> {
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
+            "v_permlane16_b32" | "v_permlanex16_b32" => self.permlane(inst, guard),
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
