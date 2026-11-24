@@ -448,8 +448,10 @@ pub(crate) fn dump_args(frame: u64) {
         let mut bytes = vec![0u8; n * 4];
         crate::host::read_into(at as *const u8, &mut bytes).then(|| {
             bytes
-                .chunks_exact(4)
-                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&w| u32::from_le_bytes(w))
                 .collect()
         })
     };
