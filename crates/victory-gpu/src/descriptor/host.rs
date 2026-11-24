@@ -999,9 +999,26 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 use crate::resource::{DEPTH_FORMATS, family};
                 let d = desc.get_or_insert_with(|| whole_uav(texture));
                 let own = d.Format.0 as u32;
-                if own == 0 || own == family(format) || DEPTH_FORMATS.iter().any(|&(f, _)| f == own)
+                if own == 0
+                    || own == family(format)
+                    || DEPTH_FORMATS.iter().any(|&(f, _)| f == own)
+                    // A planar twin takes its own format whatever the view
+                    // names (the depth plane's, 16- or 24-bit unorm).
+                    || format == crate::planar_twin::TWIN_FORMAT
                 {
                     d.Format.0 = format as i32;
+                }
+                // shortcut: a planar twin holds the depth plane only; views
+                // of the stencil plane get a null view (their writes are
+                // dropped, as before planar twins).
+                if format == crate::planar_twin::TWIN_FORMAT
+                    && d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D
+                {
+                    // SAFETY: the union member of a 2D view.
+                    let plane = unsafe { &mut d.Anonymous.Texture2D.PlaneSlice };
+                    if *plane != 0 {
+                        return None;
+                    }
                 }
             }
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {

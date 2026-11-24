@@ -687,6 +687,10 @@ pub(crate) struct HostList {
     /// Depth targets the list gave unordered access to since it last made
     /// them current: their twins hold their contents until copied back.
     twins: Mutex<Vec<HostCopy>>,
+    /// A depth conversion replaced the compute root signature and the
+    /// pipeline since the draw state last bound its own
+    /// ([`HostList::take_clobbered`]).
+    clobbered: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one.
     prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
     /// The pipelines the list binds, for reports of slow submissions.
@@ -995,6 +999,7 @@ impl Host {
                 states: Mutex::default(),
                 buffers: Mutex::default(),
                 twins: Mutex::default(),
+                clobbered: Default::default(),
                 prelude: (prelude_allocator, prelude),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -1540,9 +1545,39 @@ impl HostList {
         unordered
     }
 
+    /// Whether a depth conversion replaced the compute root signature and
+    /// pipeline since the last call: the draw state binds its own again.
+    pub(crate) fn take_clobbered(&self) -> bool {
+        self.clobbered.swap(false, Ordering::Relaxed)
+    }
+
     /// Records a copy of all of `src` into `dst` (a depth target and its
     /// twin), with the transitions it needs.
     fn copy_texture(&self, dst: &HostCopy, src: &HostCopy) {
+        // A depth target with stencil and its twin: through the staging
+        // buffer (see `planar_twin`).
+        let planar = match (&dst.staging, &src.staging) {
+            (Some(s), None) => Some((dst, src, s, false)),
+            (None, Some(s)) => Some((src, dst, s, true)),
+            _ => None,
+        };
+        if let Some((depth, twin, staging, to_twin)) = planar {
+            const COPY_DEST: u32 = 0x400;
+            const COPY_SOURCE: u32 = 0x800;
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                [self.move_to(dst, COPY_DEST), self.move_to(src, COPY_SOURCE)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            if !barriers.is_empty() {
+                // SAFETY: an open list and live textures.
+                unsafe { self.list.ResourceBarrier(&barriers) };
+            }
+            if crate::planar_twin::copy(self, &depth.texture, &twin.texture, staging, to_twin) {
+                self.clobbered.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> =

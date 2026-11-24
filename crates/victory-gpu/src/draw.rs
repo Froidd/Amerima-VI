@@ -454,6 +454,14 @@ impl State {
         if self.depth != 0 {
             crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
         }
+        // Making the depth current may convert it (see `bind`).
+        if list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            if !self.bind_once(list, p, false) {
+                fail!();
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::capture::note_drawn(&self.targets);
         true
@@ -467,6 +475,25 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // A depth conversion since the last bind (a copy, say) replaced the
+        // pipeline and compute root signature.
+        if list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+        }
+        let bound = self.bind_once(list, p, compute);
+        // A depth conversion while binding (a depth target with stencil
+        // made current, or its twin) replaced the pipeline: again, with
+        // everything current now.
+        if bound && list.take_clobbered() {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            return self.bind_once(list, p, compute);
+        }
+        bound
+    }
+
+    fn bind_once(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
@@ -515,6 +542,18 @@ impl State {
             let t = stage.translated();
             self.table_failed = false;
             let made = self.tables(list, &t.used, compute);
+            // A depth conversion while readying the tables replaced the
+            // pipeline and the compute root signature: ours again before
+            // any root argument is set.
+            if list.take_clobbered() {
+                // SAFETY: an open list; our live root signature and pipeline.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    }
+                    l.SetPipelineState(&p.pso);
+                }
+            }
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
                 let n = DROPPED_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
