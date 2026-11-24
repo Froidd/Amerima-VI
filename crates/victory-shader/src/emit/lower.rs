@@ -8069,8 +8069,10 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
-        // A mesh lane writes its own vertex or primitive, where it exports.
+        // A mesh lane writes its own vertex or primitive, where it exports
+        // and the program's maximum has room for it.
         let at = if mesh {
+            let guard = self.mesh_in_range(guard, primitive);
             self.begin_guarded(guard)
         } else {
             None
@@ -8131,20 +8133,58 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Mesh: `guard` narrowed to the lanes whose vertex (with `primitive`,
+    /// primitive) is within the program's declared maximum. A lane writes
+    /// its own vertex and primitive, and past the maximum only on garbage
+    /// input (counts computed from what a pass we dropped left); on the
+    /// host such a write is undefined, and it hung an RTX 5080.
+    fn mesh_in_range(&mut self, guard: Option<V>, primitive: bool) -> Option<V> {
+        let (Some(mesh), Some([threads, ..])) = (self.s.mesh.as_ref(), self.s.threads) else {
+            return guard;
+        };
+        let max = if primitive {
+            mesh.max_primitives
+        } else {
+            mesh.max_vertices
+        };
+        if threads <= max {
+            return guard;
+        }
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let k = self.s.m.i32(max);
+        let within = self.s.m.cmp(c, pred::IULT, flat, k);
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, within),
+            None => within,
+        })
+    }
+
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all
-    /// indices 0: no area).
+    /// indices 0: no area), and so does an index past the program's vertex
+    /// maximum (10-bit indices reach 1,023, the maximum is at most 256),
+    /// which garbage input gives and which is undefined on the host.
     fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
+        let max_vertices = self.s.mesh.as_ref().map_or(256, |m| m.max_vertices);
+        let guard = self.mesh_in_range(guard, true);
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mut indices = Vec::new();
         for k in 0..3 {
             let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x3FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
+            let limit = self.s.m.i32(max_vertices);
+            let past = self.s.m.cmp(c, pred::IUGE, i, limit);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+            indices.push(i);
+        }
+        let mut args = vec![self.mesh_thread()];
+        for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
         let void = self.s.t.void;
