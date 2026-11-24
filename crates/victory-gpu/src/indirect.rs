@@ -384,7 +384,6 @@ mod tests {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let records = words.len() as u32 / 3;
         assert!(super::bound(&list, &buffer, gpu, (kind, 12, records)));
-        super::done(&list, &buffer);
         list.close();
         host.execute(&[&list]);
         // SAFETY: as above; the list's run finished.
