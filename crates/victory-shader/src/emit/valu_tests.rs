@@ -68,6 +68,13 @@ const fn vgpr(n: u8) -> u16 {
 /// Builds and lowers a 1-thread synthetic RDNA2 compute shader that receives
 /// 4 dwords of root constants in `s0..s3`, runs `body` (leaving its result in
 /// `v0`), and stores `v0` to dword 0 of the raw UAV at heap index 0.
+
+/// One test at a time: with these tests on the hardware adapter and WARP
+/// from several test threads at once, now and then none of their
+/// dispatches ever completes and the test binary hangs. Other GPU tests
+/// (`bvh_tests`) take it too.
+pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn build_valu_cs(body: &[u32]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
@@ -157,6 +164,8 @@ fn lower_cs(words: &[u32]) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        address_map: lowered.address_map,
+        descriptor_words: lowered.descriptor_words,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -176,10 +185,6 @@ fn run_cases(
     cases: &[[u32; 4]],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
-    // One test at a time: with these tests on the hardware adapter and WARP
-    // from several test threads at once, now and then none of their
-    // dispatches ever completes and the test binary hangs.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {

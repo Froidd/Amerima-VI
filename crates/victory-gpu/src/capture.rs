@@ -219,24 +219,29 @@ fn present_1440p_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_1440P").is_some())
 }
 
-/// Draws per `2560x1440` color target since the last present (by title
-/// resource), and whether a resource is one: several such targets are bound
-/// in a world frame, the latest bound is often an empty one, and the one the
-/// most draws went to (the G-buffer) is the one that shows the scene.
+/// Draws per `2560x1440` color target in slot 0 since the last present (by
+/// title resource), and whether a resource is one: several such targets are
+/// bound in a world frame, the latest bound is often an empty one, and the
+/// one the most draws went to (the G-buffer) is the one that shows the
+/// scene. Only slot 0 counts: the G-buffer's planes share their draws, and
+/// its slot 0 (`mrt0`) is the albedo, its others packed normals, material
+/// terms, IDs and motion (Leonida's `docs/gbuffer.md`), which show the scene
+/// in false colour.
 type Drawn = std::collections::HashMap<usize, Option<(u64, std::sync::Arc<crate::resource::HostTexture>)>>;
 static DRAWN: std::sync::Mutex<Option<Drawn>> = std::sync::Mutex::new(None);
 /// The target last shown, kept for frames that draw to none.
 static SHOWN: std::sync::Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> =
     std::sync::Mutex::new(None);
 
-/// A draw went to `targets` (title resources), with `VICTORY_PRESENT_1440P` on.
+/// A draw went to `targets` (title resources, by slot), with
+/// `VICTORY_PRESENT_1440P` on.
 pub(crate) fn note_drawn(targets: &[usize]) {
     if !present_1440p_on() {
         return;
     }
     let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
     let drawn = drawn.get_or_insert_with(Default::default);
-    for &t in targets {
+    if let Some(&t) = targets.first() {
         let entry = drawn.entry(t).or_insert_with(|| {
             let copy = crate::resource::host_copy(t as crate::object::This)?;
             is_1440p(&copy).then_some((0, copy))

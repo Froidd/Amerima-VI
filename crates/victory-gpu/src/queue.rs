@@ -271,8 +271,13 @@ extern "system" fn present(
         );
         #[cfg(windows)]
         if frame >= 256 {
-            let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let (hits, misses, refusals) = crate::shader_cache::counts();
+            tracing::info!(
+                hits,
+                misses,
+                refusals,
+                "shaders from the cache, translated, and known refusals so far"
+            );
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -322,10 +327,13 @@ extern "system" fn present(
                         width = d.Width,
                         height = d.Height,
                         format = d.Format.0,
-                        "VICTORY_PRESENT_1440P: presenting 2560x1440 world target as plane 0"
+                        "VICTORY_PRESENT_1440P: presenting 2560x1440 world target under plane 0"
                     );
                 });
-                sources[0] = (&copy.texture, state);
+                // Under the title's planes, not in place of plane 0: the title
+                // draws subtitles and title cards into plane 0, which then
+                // goes over the scene as an overlay (premultiplied alpha).
+                sources.insert(0, (&copy.texture, state));
             }
             let shown = host.present(&sources, frame);
             for &(resource, _, state) in &resources {
