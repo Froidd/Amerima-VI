@@ -461,6 +461,9 @@ mod gpu {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            target: super::super::Target::ANY,
+            console_cf: false,
+            per_lane_only: false,
         })
         .expect("lower");
         assert!(lowered.address_map);
