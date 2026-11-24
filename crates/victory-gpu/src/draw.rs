@@ -440,6 +440,8 @@ impl State {
         if self.depth != 0 {
             crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::capture::note_drawn(&self.targets);
         true
     }
 

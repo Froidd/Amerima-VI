@@ -219,13 +219,76 @@ fn present_1440p_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_1440P").is_some())
 }
 
-/// Takes the latest `2560x1440` color render target noted this frame, if
+/// Draws per `2560x1440` color target since the last present (by title
+/// resource), and whether a resource is one: several such targets are bound
+/// in a world frame, the latest bound is often an empty one, and the one the
+/// most draws went to (the G-buffer) is the one that shows the scene.
+type Drawn = std::collections::HashMap<usize, Option<(u64, std::sync::Arc<crate::resource::HostTexture>)>>;
+static DRAWN: std::sync::Mutex<Option<Drawn>> = std::sync::Mutex::new(None);
+/// The target last shown, kept for frames that draw to none.
+static SHOWN: std::sync::Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> =
+    std::sync::Mutex::new(None);
+
+/// A draw went to `targets` (title resources), with `VICTORY_PRESENT_1440P` on.
+pub(crate) fn note_drawn(targets: &[usize]) {
+    if !present_1440p_on() {
+        return;
+    }
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let drawn = drawn.get_or_insert_with(Default::default);
+    for &t in targets {
+        let entry = drawn.entry(t).or_insert_with(|| {
+            let copy = crate::resource::host_copy(t as crate::object::This)?;
+            is_1440p(&copy).then_some((0, copy))
+        });
+        if let Some((n, _)) = entry {
+            *n += 1;
+        }
+    }
+}
+
+fn is_1440p(copy: &crate::resource::HostTexture) -> bool {
+    // SAFETY: a live host texture.
+    let d = unsafe { copy.texture.GetDesc() };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count == 1
+        && d.Width == 2560
+        && d.Height == 1440
+        && matches!(d.Format.0, 28 | 29 | 87 | 91)
+        && present_1440p_format().is_none_or(|f| f == d.Format.0)
+}
+
+/// `VICTORY_PRESENT_1440P=<DXGI format>` shows only targets of that format
+/// (the G-buffer's planes share their draws); any other value, all four.
+fn present_1440p_format() -> Option<i32> {
+    static FORMAT: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| {
+        let f = std::env::var("VICTORY_PRESENT_1440P").ok()?.parse().ok()?;
+        matches!(f, 28 | 29 | 87 | 91).then_some(f)
+    })
+}
+
+/// The `2560x1440` color target the most draws went to since the last
+/// present (else the latest one noted, else the one shown last), if
 /// `VICTORY_PRESENT_1440P` is enabled.
 pub(crate) fn take_1440p_target() -> Option<std::sync::Arc<crate::resource::HostTexture>> {
     if !present_1440p_on() {
         return None;
     }
-    LAST_1440P.lock().unwrap_or_else(|e| e.into_inner()).take()
+    let most = DRAWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .into_iter()
+        .flat_map(|d| d.into_values().flatten())
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, copy)| copy);
+    let latest = LAST_1440P.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(copy) = most.or(latest) {
+        *shown = Some(copy);
+    }
+    shown.clone()
 }
 
 fn dump_on() -> bool {
@@ -241,14 +304,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
     if present_1440p_on()
         && let Some(copy) = crate::resource::host_copy(resource)
     {
-        // SAFETY: a live host texture.
-        let d = unsafe { copy.texture.GetDesc() };
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            && d.SampleDesc.Count == 1
-            && d.Width == 2560
-            && d.Height == 1440
-            && matches!(d.Format.0, 28 | 29 | 87 | 91)
-        {
+        if is_1440p(&copy) {
             *LAST_1440P.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
         }
     }
