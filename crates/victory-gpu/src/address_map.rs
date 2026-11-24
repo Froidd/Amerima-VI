@@ -5,10 +5,15 @@
 //! each through raw views in dynamic slots of the view heap a list binds.
 //!
 //! shortcut: every copy is brought up to date (the pages the title wrote
-//! since) once per list that binds the map, and what shaders write through
-//! it stays in the copies (it is not copied back to title memory: the BVH
-//! the title builds on the GPU is only read on the GPU). A list of copies
-//! that grows into the thousands makes that refresh the cost to watch.
+//! since) by the first list of a frame that binds the map, and what shaders
+//! write through it stays in the copies (it is not copied back to title
+//! memory: the BVH the title builds on the GPU is only read on the GPU).
+//! What the title writes later in the frame reaches a shader's computed
+//! address a frame late, unless a view of that memory is bound too (those
+//! are brought up to date for their own lists as before). Once per list
+//! that binds the map (`VICTORY_MAP_REFRESH=list`) is exact and was the
+//! world's largest cost: some 700 copies asked about 17 times a frame,
+//! 20 GB of title memory a frame, 2.7 to 4.3 s of every frame.
 
 use std::sync::Arc;
 
@@ -111,8 +116,10 @@ pub(crate) fn make(list: &HostList, heap: &HostHeap) -> Option<(u64, (u32, u32))
             (bytes / 4) as u32,
         );
     }
+    let frame = (!per_list()).then(crate::queue::presented);
     for c in &copies {
-        if list.first_use(Arc::as_ptr(c) as usize ^ MAP_KEY) {
+        if list.first_use(Arc::as_ptr(c) as usize ^ MAP_KEY) && frame.is_none_or(|f| c.map_due(f))
+        {
             let (start, len) = c.span();
             c.refresh(list, start, len);
         }
@@ -137,6 +144,13 @@ pub(crate) fn make(list: &HostList, heap: &HostHeap) -> Option<(u64, (u32, u32))
         std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), to, words.len() * 4);
     }
     Some((gpu, (first, n)))
+}
+
+/// `VICTORY_MAP_REFRESH=list`: every list that binds the map brings every
+/// copy up to date, not only the first of a frame (see the module notes).
+fn per_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_REFRESH").is_some_and(|v| v == "list"))
 }
 
 /// Keeps the map's refreshes apart from other first uses the list asks

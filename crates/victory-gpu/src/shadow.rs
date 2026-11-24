@@ -43,6 +43,9 @@ pub(crate) struct Shadow {
     /// The copy's bytes before the submission ran, from an offset on,
     /// covering the ranges its shaders write: what the GPU wrote differs.
     before: Mutex<Option<(usize, Vec<u8>)>>,
+    /// The frame in which the address map last brought the whole copy up to
+    /// date ([`Shadow::map_due`]).
+    map_frame: std::sync::atomic::AtomicU64,
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
@@ -111,6 +114,12 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// Whether the address map has yet to bring the whole copy up to date
+    /// in `frame`; it has after this call.
+    pub(crate) fn map_due(&self, frame: u64) -> bool {
+        self.map_frame.swap(frame, Ordering::Relaxed) != frame
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         Shadow {
@@ -123,6 +132,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             before: Mutex::default(),
+            map_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
