@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -25,12 +25,20 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// Where the containers the title asks for are kept for `victory
+/// precompile`: one file per container, named by its BLAKE3, beside the
+/// cache (`shader-requests`).
+static REQUESTS: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let requests = dir.with_file_name("shader-requests");
+    if std::fs::create_dir_all(&requests).is_ok() {
+        let _ = REQUESTS.set(requests);
+    }
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -110,6 +118,65 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         Some(cache) => cached(cache, build(), container, translate),
         None => translate(container),
     }
+}
+
+/// Keeps a container the title asks for, for `victory precompile` (the
+/// first time it asks, before any worker gets to it).
+#[cfg(windows)]
+pub(crate) fn keep(container: &[u8]) {
+    if let Some(dir) = REQUESTS.get() {
+        keep_request(dir, container);
+    }
+}
+
+/// Keeps `container` in `dir` for `victory precompile`, once.
+fn keep_request(dir: &std::path::Path, container: &[u8]) {
+    let path = dir.join(format!("{}.dxbc", blake3::hash(container).to_hex()));
+    if path.exists() {
+        return;
+    }
+    // Workers may keep the same container at once: each writes its own
+    // file and renames it into place.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    if std::fs::write(&temp, container).is_ok() && std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+/// `victory precompile`: every container earlier runs asked for
+/// ([`REQUESTS`]) translated into the cache with `jobs` threads, for this
+/// host and with this build's key, as a run would; the next run finds them
+/// there. `None` without the cache or a host device. Returns the containers
+/// found in the cache, translated now (refusals among them), and refusals
+/// found in the cache.
+pub fn precompile(jobs: usize) -> Option<(u64, u64, u64)> {
+    let dir = REQUESTS.get()?;
+    CACHE.get()?;
+    crate::host::host()?;
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "dxbc"))
+        .collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            // The translator recurses deeply on the largest programs, as
+            // the pipeline workers' stacks allow for.
+            let _ = std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(s, || {
+                    while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Ok(container) = std::fs::read(path) {
+                            let _ = host_shader(&container);
+                        }
+                    }
+                });
+        }
+    });
+    Some(counts())
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -450,6 +517,25 @@ mod tests {
         }
         assert_eq!(cached(&cache, &build, container, fail), error);
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn requests_are_kept_once_by_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        keep_request(dir.path(), b"one container");
+        keep_request(dir.path(), b"one container");
+        keep_request(dir.path(), b"another");
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let want = |b: &[u8]| format!("{}.dxbc", blake3::hash(b).to_hex());
+        let mut expected = vec![want(b"one container"), want(b"another")];
+        expected.sort();
+        assert_eq!(names, expected);
+        let one = std::fs::read(dir.path().join(want(b"one container"))).unwrap();
+        assert_eq!(one, b"one container");
     }
 
     #[test]

@@ -105,6 +105,15 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Translate the shaders earlier runs asked for into the shader cache,
+    /// so the next run finds them there instead of translating while the
+    /// title waits. Use the same build and translation settings as the runs
+    /// (`VICTORY_SHADER_LOOP_LIMIT`): they are part of the cache key.
+    Precompile {
+        /// Worker threads (default: every logical core but two).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -171,8 +180,28 @@ fn main() -> Result<()> {
             console,
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
+        Command::Precompile { jobs } => precompile(jobs),
         Command::Config => show_config(),
     }
+}
+
+fn precompile(jobs: Option<usize>) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let jobs = jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).max(1))
+    });
+    let started = std::time::Instant::now();
+    let Some((cached, translated, refused)) =
+        victory_hle::modules::d3d12x::precompile_shaders(jobs)
+    else {
+        anyhow::bail!("no shader cache or no host D3D12 device");
+    };
+    println!(
+        "shaders: {cached} already in the cache, {translated} translated now, {refused} known refusals ({jobs} threads, {:.0} s)",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
