@@ -312,6 +312,10 @@ pub(crate) struct HostPipeline {
     pub(crate) inputs: Vec<Input>,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
+    /// Rectangle lists go through a geometry shader (see
+    /// [`crate::rect_gs`]): drawn as plain triangle lists, three vertices a
+    /// rectangle, indirect draws too.
+    pub(crate) rect_gs: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -517,6 +521,7 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
+                rect_gs: false,
             });
         }
         let Some(g) = g else {
@@ -567,14 +572,28 @@ impl HostPipeline {
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
+                rect_gs: false,
             });
         }
 
+        // Rectangle lists of a vertex shader without vertex inputs (the CPU
+        // expansion has nothing to expand there) get the rectangle geometry
+        // shader.
+        let rect_gs = (g.topology.0 == RECTANGLES && g.slots() == 0)
+            .then(|| crate::rect_gs::for_vs(code_bytes(&code(0)).as_slice()))
+            .flatten();
+        let gs_code = rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: gs.as_ptr().cast(),
+                BytecodeLength: gs.len(),
+            }
+        });
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
+            GS: gs_code,
             BlendState: g.blend,
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -596,12 +615,20 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::library::name(
-            "graphics",
-            &root_blob,
-            &[&code_bytes(&code(0)), &code_bytes(&code(1))],
-            &state,
-        );
+        let name = match &rect_gs {
+            Some(gs) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1)), gs.as_slice()],
+                &state,
+            ),
+            None => super::library::name(
+                "graphics",
+                &root_blob,
+                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &state,
+            ),
+        };
         let made = if let Some(depth) = depth_with_bounds {
             let vertex = VertexStream {
                 vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
@@ -615,11 +642,18 @@ impl HostPipeline {
                     desc.PrimitiveTopologyType,
                 ),
             };
-            stream_pipeline(
-                &host.device, &root, vertex, desc.PS, g,
-                Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-                &name,
-            )
+            let depth = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth);
+            if rect_gs.is_some() {
+                // (Only rectangle pipelines name a geometry stage: the
+                // stream of the others is the one stored before.)
+                let vertex = RectangleStream {
+                    vertex,
+                    gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, desc.GS),
+                };
+                stream_pipeline(&host.device, &root, vertex, desc.PS, g, depth, &name)
+            } else {
+                stream_pipeline(&host.device, &root, vertex, desc.PS, g, depth, &name)
+            }
         } else {
             super::library::pipeline(
                 &name,
@@ -657,6 +691,7 @@ impl HostPipeline {
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
+            rect_gs: rect_gs.is_some(),
         })
     }
 }
@@ -671,6 +706,14 @@ struct VertexStream {
     input: Sub<D3D12_INPUT_LAYOUT_DESC>,
     strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
     topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+/// A vertex stream with the rectangle geometry shader (see
+/// [`crate::rect_gs`]).
+#[repr(C)]
+struct RectangleStream {
+    vertex: VertexStream,
+    gs: Sub<D3D12_SHADER_BYTECODE>,
 }
 
 /// The mesh stage of a stream, and its topology.

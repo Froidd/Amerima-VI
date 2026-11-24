@@ -133,6 +133,15 @@ fn dxc_library() -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
 
 /// Compiles a compute shader with DXC (see [`dxc_library`]).
 fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
+    dxc_compile_as(source, windows::core::w!("cs_6_0"))
+}
+
+/// Compiles `source`'s `main` for `profile` (`cs_6_0`, `gs_6_0`, ...)
+/// with DXC (see [`dxc_library`]).
+pub(crate) fn dxc_compile_as(
+    source: &str,
+    profile: windows::core::PCWSTR,
+) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::Graphics::Direct3D::Dxc::*;
     use windows::Win32::System::LibraryLoader::GetProcAddress;
     use windows::core::{Interface, w};
@@ -157,7 +166,7 @@ fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
             Size: source.len(),
             Encoding: DXC_CP_UTF8.0,
         };
-        let arguments = [w!("-T"), w!("cs_6_0"), w!("-E"), w!("main"), w!("-O3")];
+        let arguments = [w!("-T"), profile, w!("-E"), w!("main"), w!("-O3")];
         let result: IDxcResult = compiler.Compile(&buffer, Some(&arguments), None)?;
         if let Err(e) = result.GetStatus()?.ok() {
             if let Ok(errors) = result.GetErrorBuffer() {
@@ -165,10 +174,7 @@ fn dxc_compile(source: &str) -> windows::core::Result<Vec<u8>> {
                     errors.GetBufferPointer().cast::<u8>(),
                     errors.GetBufferSize(),
                 );
-                tracing::warn!(
-                    "argument clamp: DXC: {}",
-                    String::from_utf8_lossy(text).trim()
-                );
+                tracing::warn!("DXC: {}", String::from_utf8_lossy(text).trim());
             }
             return Err(e);
         }
