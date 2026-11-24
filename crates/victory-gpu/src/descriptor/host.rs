@@ -1971,8 +1971,7 @@ fn twin_uav(
 /// the device for a larger view, and the title's heap holds such sizes in
 /// slots it does not use.
 fn constant_bytes(size: u32) -> u32 {
-    const LARGEST: u32 = 64 << 10;
-    size.min(LARGEST).next_multiple_of(256)
+    crate::descriptor::constant_staging_bytes(size).next_multiple_of(256)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it

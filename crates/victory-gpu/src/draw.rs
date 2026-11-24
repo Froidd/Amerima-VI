@@ -2079,6 +2079,7 @@ impl State {
                             host.constant_at(index, 0, 0);
                             continue;
                         }
+                        let size = crate::descriptor::constant_staging_bytes(size);
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                             host.constant_at(index, 0, 0);
                             continue;
