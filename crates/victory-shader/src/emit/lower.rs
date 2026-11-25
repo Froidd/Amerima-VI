@@ -51,6 +51,9 @@ pub use helpers::HELPER_SWITCHES;
 /// Which console thread a host thread is where threads are relabelled.
 pub(super) mod lane_order;
 pub use lane_order::LANE_ORDER_SWITCHES;
+/// A mesh program's primitive corners.
+mod prims;
+pub use prims::PRIM_SWITCHES;
 
 type Why = &'static str;
 
@@ -11303,7 +11306,8 @@ impl<'a> Lower<'a> {
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x3FF));
+            // a 9-bit index under its corner's edge flag (`lower/prims.rs`)
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(prims::index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
