@@ -1401,31 +1401,38 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// The runs of [`changed_runs`] joined where fewer than [`PUT_GAP`] equal
-/// bytes lie between them, and where that leaves more than [`PUT_MOST`]
-/// runs, joined across gaps eight times as wide, and so on.
+/// The blocks of [`PUT_GAP`] bytes (from the start) where `now` differs
+/// from `was`, as runs (offset, bytes) of blocks that follow one another;
+/// where that leaves more than [`PUT_MOST`] runs, joined across gaps eight
+/// times as wide, and so on. Blocks, not bytes: compared a block at a time
+/// the search costs little next to the write (byte by byte it was 30-60 us
+/// a piece where shaders changed much of it).
 fn put_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let changed = changed_runs(now, was);
-    let mut gap = PUT_GAP;
+    let n = now.len().min(was.len());
+    let changed: Vec<(usize, usize)> = (0..n)
+        .step_by(PUT_GAP)
+        .map(|at| (at, PUT_GAP.min(n - at)))
+        .filter(|&(at, len)| now[at..at + len] != was[at..at + len])
+        .collect();
+    let mut gap = 1;
     loop {
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        for &(at, n) in &changed {
+        for &(at, len) in &changed {
             match runs.last_mut() {
-                Some(last) if at - (last.0 + last.1) < gap => last.1 = at + n - last.0,
-                _ => runs.push((at, n)),
+                Some(last) if at - (last.0 + last.1) < gap => last.1 = at + len - last.0,
+                _ => runs.push((at, len)),
             }
         }
-        if runs.len() <= PUT_MOST || gap > now.len() {
+        if runs.len() <= PUT_MOST || gap > n {
             return runs;
         }
-        gap *= 8;
+        gap = gap.max(PUT_GAP) * 8;
     }
 }
 
-/// Equal bytes between two changed runs below which [`put_back`] writes
-/// them as one: a title write that lands in so few bytes between two the
-/// shaders changed, in the microseconds between our read and our write, is
-/// not known to happen.
+/// The block [`put_back`] writes whole if a byte of it changed: a title
+/// write that lands in the other bytes of such a block, in the
+/// microseconds between our read and our write, is not known to happen.
 const PUT_GAP: usize = 64;
 
 /// The most writes [`put_back`] makes for one piece: a write through the
@@ -1475,10 +1482,14 @@ mod merge_tests {
         let was = vec![0u8; 1000];
         let mut now = was.clone();
         now[10] = 1;
-        now[10 + PUT_GAP - 1] = 1;
+        now[PUT_GAP + 3] = 1;
         now[500] = 1;
-        assert_eq!(put_runs(&now, &was), [(10, PUT_GAP), (500, 1)]);
+        // Blocks 0 and 1 follow one another; 500 lies in block 7.
+        assert_eq!(put_runs(&now, &was), [(0, 2 * PUT_GAP), (7 * PUT_GAP, PUT_GAP)]);
         assert!(put_runs(&was, &was).is_empty());
+        // The last block is cut to the slice.
+        now[999] = 1;
+        assert_eq!(put_runs(&now, &was).last(), Some(&(15 * PUT_GAP, 1000 - 15 * PUT_GAP)));
         // Many runs far apart: a few writes that hold every changed byte.
         let mut scattered = was.clone();
         for at in (0..1000).step_by(97) {
