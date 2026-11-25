@@ -177,38 +177,81 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The container's newest committed version, if any. Removes what a crash
-/// left: unfinished versions and older ones.
+/// Removes `path`, a directory or a file; gone already is fine.
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Committed version `number` in `version`, if whole: its manifest parses
+/// and every blob it names is there.
+fn load_version(version: PathBuf, number: u64) -> std::io::Result<Version> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
+    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
+    let blobs = names.split_off(2);
+    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
+    if (0..blobs.len()).any(|i| !version.join(i.to_string()).is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "missing save blob"));
+    }
+    Ok(Version {
+        dir: version,
+        number,
+        name,
+        display,
+        blobs,
+    })
+}
+
+/// The container's newest whole committed version, if any. Removes what a
+/// crash left: unfinished versions and older ones, but only once a newer
+/// one is known whole: the versions are looked at newest first, a damaged
+/// one is passed over (and removed), and the last good save is never
+/// removed for a damaged newer one. Before, the older versions went first
+/// and a newest version with a bad manifest left no save at all; a stray
+/// file named like a version failed every load. After
+/// fxceless/victory-fork#706 (AscilCH).
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
+            remove_path(&entry.path())?;
+        } else if entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok())
+        {
             committed.push(n);
         }
     }
     committed.sort_unstable();
-    let Some(&number) = committed.last() else {
-        return Ok(None);
-    };
-    for old in &committed[..committed.len() - 1] {
-        std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+    let mut last_error = None;
+    let mut chosen = None;
+    for &number in committed.iter().rev() {
+        match load_version(dir.join(format!("v{number}")), number) {
+            Ok(v) => {
+                chosen = Some(v);
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(version = number, error = %e, "a damaged save version is passed over");
+                last_error = Some(e);
+            }
+        }
     }
-    let version = dir.join(format!("v{number}"));
-    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
-    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
-    let blobs = names.split_off(2);
-    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
-    Ok(Some(Version {
-        dir: version,
-        number,
-        name,
-        display,
-        blobs,
-    }))
+    let Some(chosen) = chosen else {
+        return match last_error {
+            Some(e) => Err(e),
+            None => Ok(None),
+        };
+    };
+    for &other in committed.iter().filter(|&&n| n != chosen.number) {
+        let _ = std::fs::remove_dir_all(dir.join(format!("v{other}")));
+    }
+    Ok(Some(chosen))
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -243,7 +286,7 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        remove_path(&staged)?;
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
@@ -1510,5 +1553,34 @@ mod tests {
         assert!(found.is_empty());
         close_container(this, container);
         close_provider(this, provider);
+    }
+
+    /// A damaged newest version (a bad manifest, or a blob missing) falls
+    /// back to the version before it, which is kept; stray files named like
+    /// versions are no versions (fxceless/victory-fork#706's test).
+    #[test]
+    fn damaged_newest_version_falls_back_to_previous_good_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let container_dir = dir.path().join("slot");
+        commit(&container_dir, 1, "Slot_1", "Chapter 1", &[("world", Source::Data(b"good-save"))]).unwrap();
+        let v2 = container_dir.join("v2");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v2.join(MANIFEST), b"\x05\x00").unwrap();
+        std::fs::write(container_dir.join("v99"), b"stray").unwrap();
+        std::fs::write(container_dir.join("v3.new"), b"stray").unwrap();
+        let v = current(&container_dir).unwrap().expect("must recover v1");
+        assert_eq!(v.number, 1);
+        assert_eq!(v.name, "Slot_1");
+        assert_eq!(v.blobs, ["world"]);
+        assert_eq!(std::fs::read(v.dir.join("0")).unwrap(), b"good-save");
+        assert!(!v2.exists(), "damaged v2 should be pruned after v1 is validated");
+        assert!(!container_dir.join("v3.new").exists(), "stray .new file cleaned up");
+        // A v2 whose manifest parses but whose blob is missing.
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v2.join(MANIFEST), manifest("Slot_1", "Chapter 2", &["world"])).unwrap();
+        let v = current(&container_dir).unwrap().expect("must still recover v1");
+        assert_eq!(v.number, 1);
+        assert_eq!(std::fs::read(v.dir.join("0")).unwrap(), b"good-save");
+        assert!(!v2.exists());
     }
 }
