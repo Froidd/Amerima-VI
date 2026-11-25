@@ -181,17 +181,25 @@ pub fn title() -> Title {
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
 /// and Windows 11 drops that request while the window is hidden unless the
 /// process opts out. Process-wide, for the whole run.
+///
+/// Also opted out of (unless `VICTORY_EFFICIENCY_MODE=1`): the system's
+/// "efficiency mode", which runs a process whose window is not the one in
+/// front at reduced speed (lower clock, the slow cores of a hybrid
+/// processor), as while its owner works in another window or streams. The
+/// console has eight cores alike and no such mode. After
+/// fxceless/victory-fork commit a2537066 (fxceless; its frame log found the
+/// layer's submitting thread on a slow core in 6 % of its looks).
 #[cfg(windows)]
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    let efficiency = std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1");
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: throttling_controls(efficiency),
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
@@ -206,9 +214,35 @@ pub fn use_console_timers() {
     }
 }
 
+/// The power throttling the process takes control of (and, with a state
+/// mask of 0, turns off): timer resolution always, execution speed unless
+/// `efficiency` leaves it to the system.
+#[cfg(windows)]
+fn throttling_controls(efficiency: bool) -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | if efficiency { 0 } else { PROCESS_POWER_THROTTLING_EXECUTION_SPEED }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Execution speed is taken from the system unless efficiency mode is
+    /// asked for; timer resolution always.
+    #[cfg(windows)]
+    #[test]
+    fn the_process_opts_out_of_efficiency_mode_unless_asked() {
+        use windows_sys::Win32::System::Threading::{
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        };
+        assert_eq!(
+            throttling_controls(false),
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        );
+        assert_eq!(throttling_controls(true), PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    }
 
     #[test]
     fn reads_title_id_store_id_and_storage_quota() {
