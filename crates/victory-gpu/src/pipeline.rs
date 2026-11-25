@@ -71,6 +71,41 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+impl Shader {
+    /// The program's name from its container's debug-name part, if it has
+    /// one: the ray-tracing structure builder's stages are named there
+    /// (`InitHeaders`, `RefitBVH4`, ...; `victory_shader::Container::debug_name`).
+    pub(crate) fn debug_name(&self) -> Option<String> {
+        victory_shader::Container::parse(&self.container)
+            .ok()?
+            .debug_name()
+            .map(str::to_owned)
+    }
+}
+
+/// The builder stage of the title's pipeline `this` (its program's debug
+/// name), for the logs.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn stage_name(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).shaders.first()?.debug_name()
+}
+
+/// A compute pipeline's group size and whether its program leaves out the
+/// threads past a dispatch's thread count (`USER_DISPATCH_THREADS`), from
+/// its translation (made here if it is not yet; no host pipeline is made).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn compute_shape(this: This) -> Option<([u32; 3], bool)> {
+    if this.is_null() {
+        return None;
+    }
+    let t = pipeline(this).shaders.first()?.translated()?;
+    let counted = victory_shader::RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS);
+    Some((t.threads, t.host.user_data.iter().any(|u| u.root == counted)))
+}
+
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
@@ -152,6 +187,8 @@ pub(crate) struct Translated {
     /// Whether it can store to title memory by address
     /// ([`stores_by_address`]); true when its code is not known.
     pub(crate) address_stores: bool,
+    /// A compute program's group size in threads, `[0; 3]` for others.
+    pub(crate) threads: [u32; 3],
 }
 
 #[cfg(windows)]
@@ -211,17 +248,15 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let address_stores = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
+    let main = programs
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Ok(Translated { host, used, stores, address_stores })
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs));
+    let threads = match main.as_ref().map(|p| &p.io) {
+        Some(victory_shader::native::StageIo::Cs(cs)) => cs.threads,
+        _ => [0; 3],
+    };
+    let used = main.map(|p| p.used).unwrap_or_default();
+    Ok(Translated { host, used, stores, address_stores, threads })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -248,7 +283,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
     /// Each of `pipelines`' stage: its number in the order the title made
-    /// them and its program's module name ([`stage_name`]).
+    /// them and its program's module name ([`module_name`]).
     stages: Vec<String>,
     /// Every one of `pipelines` has a host pipeline.
     whole: bool,
@@ -271,7 +306,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// (ubiquitarianism/leonida, `docs/embedded_shaders.md`; our
 /// `docs/fork-ray-tracing.md`). `?` when there is none.
 #[cfg(windows)]
-fn stage_name(shaders: &[Arc<Shader>]) -> String {
+fn module_name(shaders: &[Arc<Shader>]) -> String {
     use victory_shader::{Container, FourCC};
     let name = shaders.first().and_then(|shader| {
         let c = Container::parse(&shader.container).ok()?;
@@ -594,7 +629,7 @@ fn hand_out(
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
-        let stage = format!("#{} {}", b.pipelines.len(), stage_name(&shaders));
+        let stage = format!("#{} {}", b.pipelines.len(), module_name(&shaders));
         tracing::debug!(%stage, programs = make::names(&host), "a pipeline of the ray-tracing structure builder");
         b.stages.push(stage);
         b.whole = false;

@@ -729,7 +729,7 @@ impl HostHeap {
             (!sampler)
                 .then(|| {
                     let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * dwords * 4;
-                    let (buffer, data) = host.upload_buffer(bytes)?;
+                    let (buffer, data) = card_written_buffer(bytes).or_else(|| host.upload_buffer(bytes))?;
                     // SAFETY: the buffer's whole mapping; a live buffer.
                     let gpu = unsafe {
                         std::ptr::write_bytes(data, 0, bytes as usize);
@@ -2458,6 +2458,79 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         host.device
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
+}
+
+/// Whether the tables by view heap slot (element strides, view kinds,
+/// buffer view addresses) live in the card's memory, written by the CPU
+/// through its mapping (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR), where
+/// the device offers it (`VICTORY_SLOT_TABLES_CARD=0`: the upload heap, as
+/// before).
+///
+/// Translated shaders read them by slot index, per thread; the CPU only
+/// writes them, a dword at a time, when a slot is written. In the upload
+/// heap they are the PC's memory: on the RTX 5080 a pass of a million
+/// threads reading a 4 MiB table at spread indices, eight reads each, took
+/// 12.8 ms from the upload heap and 0.46 ms from the card's memory the CPU
+/// writes (0.40 from the card's own; `card_bench_tables`). The tables are
+/// 4-8 MiB (`SLOT_STRIDES_COUNT` slots).
+fn slot_tables_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_TABLES_CARD").is_none_or(|v| v != "0"))
+}
+
+/// A buffer of `size` bytes in the card's memory, mapped for the CPU to
+/// write (`D3D12_HEAP_TYPE_GPU_UPLOAD`), if [`slot_tables_card`] and the
+/// device has such memory; `None` otherwise (the caller takes the upload
+/// heap). Write it only: reading it back on the CPU crosses the bus.
+fn card_written_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !slot_tables_card() {
+        return None;
+    }
+    let host = host()?;
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let supported = *SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: the struct the feature names, of its size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
+            )
+        };
+        let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+        tracing::info!(supported, "the card's memory the CPU writes (tables by view heap slot)");
+        supported
+    });
+    if !supported {
+        return None;
+    }
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation and mapping of a buffer.
+    let made = unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+            .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+    };
+    match made {
+        Ok(()) => Some((buffer?, data.cast())),
+        Err(e) => {
+            tracing::warn!(error = %e, size, "no buffer in the card's memory the CPU writes: the upload heap instead");
+            None
+        }
+    }
 }
 
 /// Diagnostics: with `VICTORY_MISSING_TEXTURES=magenta`, a slot that would

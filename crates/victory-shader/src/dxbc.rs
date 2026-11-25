@@ -113,6 +113,24 @@ impl<'a> Container<'a> {
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         self.parts.iter().find(|p| p.fourcc == fourcc)
     }
+
+    /// The program's name as its debug-name part says (`ILDN`: flags u16,
+    /// length u16, then the debug file's path): the file name without its
+    /// extension. The ray-tracing structure builder's programs carry their
+    /// module's name there (`...\XboxBvhBuilder\InitHeaders.pdb`), which
+    /// names the builder's stages in our logs.
+    pub fn debug_name(&self) -> Option<&'a str> {
+        let data = self.part(FourCC::ILDN)?.data;
+        let len = usize::from(u16_at(data, 2).ok()?);
+        let path = data.get(4..4 + len)?;
+        let path = path.split(|&b| b == 0).next()?;
+        let file = path.rsplit(|&b| b == b'\\' || b == b'/').next()?;
+        let stem = match file.iter().rposition(|&b| b == b'.') {
+            Some(dot) if dot > 0 => &file[..dot],
+            _ => file,
+        };
+        std::str::from_utf8(stem).ok().filter(|s| !s.is_empty())
+    }
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -181,5 +199,24 @@ mod tests {
         assert!(Container::parse(&bytes).is_err());
         bytes.truncate(last);
         assert!(Container::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_debug_name_is_the_debug_files_stem() {
+        let ildn = |path: &[u8]| {
+            let mut d = vec![0u8, 0];
+            d.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            d.extend_from_slice(path);
+            d.extend_from_slice(&[0; 4]); // NUL and padding
+            d
+        };
+        let part = ildn(br"X:\src\Output\XboxBvhBuilder\InitHeaders.pdb");
+        let bytes = build(&[(FourCC::ILDN, &part)]);
+        assert_eq!(Container::parse(&bytes).unwrap().debug_name(), Some("InitHeaders"));
+        let part = ildn(b"0123abcd");
+        let bytes = build(&[(FourCC::ILDN, &part)]);
+        assert_eq!(Container::parse(&bytes).unwrap().debug_name(), Some("0123abcd"));
+        let bytes = build(&[(FourCC::SFI0, &[0; 8])]);
+        assert_eq!(Container::parse(&bytes).unwrap().debug_name(), None);
     }
 }

@@ -55,6 +55,8 @@ pub mod overlay;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod submits;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
