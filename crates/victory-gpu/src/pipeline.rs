@@ -149,6 +149,9 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether it can store to title memory by address
+    /// ([`stores_by_address`]); true when its code is not known.
+    pub(crate) address_stores: bool,
 }
 
 #[cfg(windows)]
@@ -207,6 +210,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let address_stores = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -217,7 +221,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated { host, used, stores, address_stores })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -360,6 +364,28 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
             | Encoding::Global => name.is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+/// Whether a console program can store to title memory by address
+/// (`crate::memory`): a `global_` or flat store or atomic, or code that is
+/// not all known (as [`stores`]). The translation reaches title memory by
+/// address only through `global_*` and `s_load_*` (`Lower::memory`), so a
+/// program without such a store writes no copy through its address views:
+/// what it writes through root views is declared where those are bound.
+#[cfg(windows)]
+fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Flat | Encoding::Global => name.is_none_or(|n| n.contains("store") || n.contains("atomic")),
             Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
             _ => false,
         }
@@ -749,6 +775,32 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// Only a store or atomic by address (`global_`) writes title memory by
+    /// address; a buffer store (through a view) and a load by address do not.
+    #[cfg(windows)]
+    #[test]
+    fn stores_by_address_are_global_stores_and_atomics() {
+        let program = |words: &[u32]| victory_shader::NativeProgram {
+            stage: victory_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 64,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: victory_shader::native::StageIo::Cs(victory_shader::native::ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+            code: words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        // global_load_dwordx4 v[37:40], v[8:9], off
+        let load = [0xDC38_8000, 0x257D_0008];
+        // global_atomic_add v11, v[11:12], v13, off offset:12 glc
+        let atomic = [0xDCC9_800C, 0x0B7D_0D0B];
+        // buffer_store_dword v6, v1, s[12:15], 0 offen
+        let buffer_store = [0xE070_1000, 0x8003_0601];
+        assert!(!super::stores_by_address(&program(&load)));
+        assert!(!super::stores_by_address(&program(&[load, buffer_store].concat())));
+        assert!(super::stores(&program(&buffer_store)));
+        assert!(super::stores_by_address(&program(&[load, atomic].concat())));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

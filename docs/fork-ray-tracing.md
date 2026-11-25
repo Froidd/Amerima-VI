@@ -86,10 +86,30 @@ shaders and emulates the one instruction.
   bringing every numbered copy up to date around each such dispatch
   (`memory.rs`). Not yet run without quarantine: the builder's results rest
   on reads that gave zeros.
+- Title memory by address, measured (runs `bvh-m1` to `bvh-m6`, 2026-11-25,
+  quarantined; the numbers in `memory.rs`): one builder program names some
+  1,000 4 MiB windows in its first frame, and the numbered copies level off
+  at 3,000-3,800 (13-15 GB of host memory) in 1,900-2,400 of the title's
+  allocations. The limit is 8,191 copies now: no "no number left" line. A
+  shader that reads by address but never stores by address no longer
+  declares every copy written; that took frames from 4.7-6.2 s to 0.8-1.2 s
+  with the builder on (copying back 2.0-2.6 s to 65-75 ms).
+- Still lost: what the builder reaches only through pointers it reads out of
+  memory, the first time (in its first frames 764-819, then 110-386 pages,
+  then 0-46 a frame; nine in ten in allocations no copy was in yet). The
+  reads give zeros, and pointers made from them reach addresses that are not
+  title memory (free pages from 0x10000 up, and reserved but uncommitted
+  private memory such as 0x100000000-0x400000000 and 0x8ff..., 0xb3f...),
+  25-500 of them a frame. Copies made ahead of time cannot know those pages;
+  the title's memory read in place could (`inplace.rs`), which the page
+  pool's reserved section does not allow yet. So the bar for a run without
+  quarantine is not met.
+- In world frames 13 trace programs (`image_bvh`) are dispatched, 22
+  indirect dispatches a frame, and they read title memory by address (they
+  are the only programs outside the builder that do).
 - Five shadow-mask trace programs do not translate yet.
 - An access to a title page that has no host copy is lost (a read gives zero, a
-  store is dropped), and there are at most 1,023 copies (`memory.rs`,
-  `COPIES`): the next thing the builder needs.
+  store is dropped).
 - Not publicly documented, and assumed: the instruction's rounding, the order
   of two boxes entered at the same distance, and the result for a ray exactly
   through an edge.
