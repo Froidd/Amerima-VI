@@ -2460,39 +2460,23 @@ impl State {
                 continue;
             }
             let v = self.vertex[slot as usize];
-            let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
-            if v.address == 0
-                || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
-            {
+            let Some((from, src_bytes, dst_bytes)) = rect_vertex_range(v, first, count) else {
+                once!(slot, "rectangle vertices outside their buffer");
+                return false;
+            };
+            if crate::shadow::find(from, src_bytes).is_none() {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(u64::from(dst_bytes)) else {
                 return false;
             };
-            let (from, to, stride) = (from as usize, to as usize, stride as usize);
+            let (from, to, stride) = (from as usize, to as usize, v.stride as usize);
             let n = rects as usize;
-            list.defer_host(move || {
-                // The vertices are read in place, at submission: no change
-                // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
-                // SAFETY: the vertices lie in a title buffer (checked when
-                // recorded) and the scratch memory is the list's.
-                let (src, dst) = unsafe {
-                    (
-                        std::slice::from_raw_parts(from as *const u8, n * 3 * stride),
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
-                    )
-                };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
-            });
+            list.defer_host(move || expand_title_rects(from, to, n, stride, &elements));
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: dst_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -3067,6 +3051,94 @@ pub(crate) fn thread_groups(counts: [u32; 3], group: [u32; 3], flags: u32) -> Op
         }
     }
     Some((groups, limits))
+}
+
+/// For a rectangle list's vertices `first..first + count` in vertex buffer
+/// `v` ([`State::rectangles`]): the address and bytes of the rectangles'
+/// vertices, and the bytes of the triangles they expand to; `None` for a
+/// view that is empty, a range past its buffer, or arithmetic that wraps.
+/// `first + count` was a u32 sum, and the expanded size an `as u32` cast
+/// (upstream VIctory pull request #2446 by Texbirds).
+fn rect_vertex_range(v: VertexView, first: u32, count: u32) -> Option<(u64, u64, u32)> {
+    if v.address == 0 || v.stride == 0 {
+        return None;
+    }
+    let stride = u64::from(v.stride);
+    let first_bytes = u64::from(first).checked_mul(stride)?;
+    let end_bytes = (u64::from(first) + u64::from(count)).checked_mul(stride)?;
+    if end_bytes > u64::from(v.size) {
+        return None;
+    }
+    let from = v.address.checked_add(first_bytes)?;
+    let rects = u64::from(count / 3);
+    let src_bytes = rects.checked_mul(3)?.checked_mul(stride)?;
+    from.checked_add(src_bytes)?;
+    let dst_bytes = u32::try_from(rects.checked_mul(6)?.checked_mul(stride)?).ok()?;
+    Some((from, src_bytes, dst_bytes))
+}
+
+/// Expands `n` rectangles of `stride`-byte vertices of title memory at
+/// `from` into the list's scratch memory at `to`, at submission
+/// ([`State::rectangles`]). The vertices are read through the kernel: the
+/// title may have unmapped them since the draw was recorded, and the read
+/// in place then faulted on our submitting thread; the scratch keeps what
+/// it held (upstream VIctory pull request #2296 by denkencar-sketch).
+fn expand_title_rects(from: usize, to: usize, n: usize, stride: usize, elements: &[(u32, u32)]) {
+    let mut src = vec![0u8; n * 3 * stride];
+    if !crate::host::read_into(from as *const u8, &mut src) {
+        return;
+    }
+    // SAFETY: the scratch memory is the list's, `n * 6 * stride` bytes.
+    let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+    crate::primitive::expand_rects(&src, dst, stride, elements);
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use super::{VertexView, expand_title_rects, rect_vertex_range};
+
+    #[test]
+    fn rect_vertex_range_rejects_u32_wrap_address_overflow_and_size_truncation() {
+        // 1 rectangle (3 vertices) from vertex 3.
+        let ok = VertexView { address: 0x1000, size: 96, stride: 16 };
+        assert_eq!(rect_vertex_range(ok, 3, 3), Some((0x1030, 48, 96)));
+        // `first + count` wraps in u32.
+        assert_eq!(rect_vertex_range(ok, u32::MAX, 3), None);
+        // The address arithmetic overflows u64.
+        let near_max = VertexView { address: u64::MAX - 8, size: 64, stride: 16 };
+        assert_eq!(rect_vertex_range(near_max, 1, 3), None);
+        assert_eq!(rect_vertex_range(near_max, 0, 3), None);
+        // The expanded buffer would not fit the view's u32 size.
+        let huge = VertexView { address: 0x1000, size: u32::MAX, stride: 16 };
+        assert_eq!(rect_vertex_range(huge, 0, 3 * 0x0400_0000), None);
+    }
+
+    /// Vertices the title unmapped since the draw was recorded leave the
+    /// scratch alone instead of faulting.
+    #[test]
+    fn rectangles_of_unmapped_vertices_are_skipped() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: a fresh allocation of two pages, freed below.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!page.is_null());
+        let at = page as usize;
+        // SAFETY: bytes of our allocation.
+        unsafe { (0..12).for_each(|i| page.add(i).write(i as u8)) };
+        let mut out = [0xEEu8; 24];
+        expand_title_rects(at, out.as_mut_ptr() as usize, 1, 4, &[]);
+        assert_eq!(out[..12], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "v0 v1 v2");
+        let mut old = 0;
+        // SAFETY: the second page of our allocation.
+        assert!(unsafe { VirtualProtect(page.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) } != 0);
+        let mut out = [0xEEu8; 24];
+        // The rectangle's last vertex is on the inaccessible page.
+        expand_title_rects(at + 4096 - 8, out.as_mut_ptr() as usize, 1, 4, &[]);
+        assert_eq!(out, [0xEE; 24]);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]
