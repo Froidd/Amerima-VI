@@ -80,7 +80,8 @@ Rendering:
 
 Speed and memory:
 - Waits for memory values, write-watch queries and page queries no longer walk page tables per call.
-- Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
+- Title buffers of 1 MiB or more (16 MiB until 2026-11-25) get a copy in card memory, with shader writes found by hashing on the card; the smaller ones were what the slowest compute passes read over the bus.
+- Texture refreshes and the runtime's remappings of title memory wait for each other only where their bytes meet (the texture spikes at scene changes were that wait).
 - Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
 - Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
@@ -90,7 +91,7 @@ Speed and memory:
 
 Most of the newer speed changes sit behind environment switches that are off
 by default (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
-`VICTORY_CARD_BUFFERS_MIN_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).
+`VICTORY_CARD_WINDOWS_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).
 Each is described in a comment where it is read.
 
 ### Known problems
