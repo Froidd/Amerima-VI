@@ -1635,6 +1635,8 @@ fn install() {
 // ---- Lines --------------------------------------------------------------
 
 static LINES: AtomicU64 = AtomicU64::new(0);
+/// Presents in lines that put back a MiB or more a frame ([`line`]).
+static BUSY_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Whether anything was counted yet (no line before).
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -1666,6 +1668,13 @@ pub(crate) fn line(frames: f64) {
     let mut by_mem: HashMap<Mem, u64> = HashMap::new();
     let mut by_view: HashMap<View, u64> = HashMap::new();
     let mut by_src: HashMap<Src, u64> = HashMap::new();
+    // The summary's frames: those of lines that put back a MiB or more a
+    // frame (the world's), not the menus' at 30 a second (run
+    // speed-s2-census-count: 20.7 MB a frame over all presents, 52 in the
+    // world).
+    if interval.values().map(|p| p.written).sum::<u64>() as f64 / frames >= (1 << 20) as f64 {
+        BUSY_FRAMES.fetch_add(frames as u64, Relaxed);
+    }
     for (c, p) in &interval {
         all.add(*p);
         *by_mem.entry(c.mem).or_default() += p.written;
@@ -1739,7 +1748,8 @@ fn summary(frame: u64) {
         let t = tally();
         (t.total.clone(), t.ranges.clone(), t.first.unwrap_or(frame))
     };
-    let frames = frame.saturating_sub(first).max(1) as f64;
+    let presents = frame.saturating_sub(first);
+    let frames = BUSY_FRAMES.load(Relaxed).max(1) as f64;
     let mb = |v: u64| v as f64 / frames / (1 << 20) as f64;
     let (classes, range_shares, sites) = {
         let t = trap();
@@ -1754,7 +1764,8 @@ fn summary(frame: u64) {
         everything.merge(s);
     }
     tracing::info!(
-        "copied back since the start (VICTORY_BACK_CENSUS, {frames:.0} presents): {:.2} MB a frame written, {:.2} MB of it \
+        "copied back since the start (VICTORY_BACK_CENSUS, {presents} presents; \"a frame\" is of the {frames:.0} of them in \
+         lines that put back a MiB or more a frame): {:.2} MB a frame written, {:.2} MB of it \
          changed title memory; of all sampled blocks: {}",
         mb(all.written),
         mb(all.changed),
