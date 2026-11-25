@@ -120,9 +120,25 @@ shaders and emulates the one instruction.
   console's GPU reads an unmapped page of a sparse heap (inference).
 - Unquarantined, the page pool is read in place (`inplace::pool_in_place`:
   the runtime makes the pool's section committed, the host opens it as a
-  heap; the card's driver takes it, `card_probe_says_what_the_driver_takes`),
-  which drops the 6.2 GB of copies of the long view and their refresh. Not
-  run yet in the title (see below).
+  heap; the card's driver takes a 64 MB one,
+  `card_probe_says_what_the_driver_takes`), which would drop the 6.2 GB of
+  copies of the long view and their refresh. In run `rtl-c2` the host opened
+  the title's 185 MB section but refused the big one (`0x80070057`); the
+  pool then falls back to copies, as it did there. Why (a size limit of the
+  driver's or the runtime's, suspected) is not known.
+- **The first run without quarantine (`rtl-c2`, 2026-11-25) stopped the
+  title about 10 s after the builder's first dispatch**: reads of
+  0xffffffffffffffff at title+0x8f92a, +0x27c195d, +0x55ceb22, +0x52ecf93 on
+  several threads, the addresses fxceless/victory-fork#346 reports for its
+  unquarantined runs (the crash of fork issue #16), where the builder still
+  read zeros. So it is not the zeros: something the builder writes into
+  title memory, or when it lands there, is read by the title's code as a
+  pointer of -1. Not looked into further (stopped there, as asked). Leads:
+  the counters and sizes the title reads back from the builder (a wrong
+  prefix sum gives -1), a structure cleared to -1 by one submission and
+  filled by a later one while the CPU reads it in between (on the console
+  the two may be one submission), the builder's wave64 programs in their
+  32-lane forms.
 - Cost with the builder on correct memory (`rtl-b1`, RTX 5080, quarantined):
   1.5-3.4 s a frame (median 2.2 s) against 0.8-1.2 s when it ran on zeros:
   0.3-1.3 s on the GPU (the builder and the traces walk real structures),

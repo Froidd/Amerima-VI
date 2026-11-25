@@ -402,6 +402,9 @@ pub(crate) fn shown_at(at: usize) -> Option<(usize, u64, u64, bool)> {
 /// stands (what the runtime and the guards do), and the card's writes show
 /// through every view. The card copies out of such a heap at about half the
 /// speed of a host copy of today's kind (64 MB in 4.2 ms against 2.1 ms).
+/// shortcut: in the title (run `rtl-c2`) the host opened the 185 MB section
+/// and refused the 6.1 GiB one (`0x80070057`, why not known: a size limit
+/// is suspected); `crate::memory` then copies the pool as without.
 pub fn pool_in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_POOL").ok().as_deref().map(str::trim) {
