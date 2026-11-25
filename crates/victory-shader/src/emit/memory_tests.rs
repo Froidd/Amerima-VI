@@ -235,3 +235,104 @@ fn a_load_with_glc_reads_through_a_globally_coherent_view() {
     assert!(faults[1..].iter().all(|&d| d == 0), "no fault note");
     assert!(marks.iter().all(|&d| d == 0), "a load marks no page");
 }
+
+/// A store of two dwords by address whose second dword is in the next page
+/// (`lower/straddle.rs`, after fxceless/victory-fork#846): with page 1 at
+/// byte 0x100 of copy 1 and page 2 at 0x20000 of the same copy, the first
+/// dword lands at the end of page 1 and the second at the start of page 2,
+/// not past page 1 in the copy. With `VICTORY_PAGE_STRADDLE=0` the second
+/// lands past page 1, as before.
+#[test]
+fn a_store_across_a_page_lands_in_each_page() {
+    const FIRST: u32 = 0x1111_1111;
+    const SECOND: u32 = 0x2222_2222;
+    const PAGE_2_AT: u32 = 0x2_0000;
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A02_02FF,
+        0x0001_FFFC, // v_add_nc_u32 v1, 0x1fffc, v1 (thread 0: the last dword of page 1)
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_02FF,
+        FIRST, // v_mov_b32 v3, FIRST
+        0x7E08_02FF,
+        SECOND,                   // v_mov_b32 v4, SECOND
+        0x7DA8_0000 | (0x80 + 1), // v_cmpx_gt_u32 exec_lo, 1, v0 (thread 0)
+        0xDC74_8000,
+        0x007D_0301, // global_store_dwordx2 v[1:2], v[3:4], off
+        0xBF81_0000, // s_endpgm
+    ];
+    let mut native = native(&words);
+    native.vgprs = 5;
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("the program lowers");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+        approximate: false,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let mut user = vec![0u32; (shader.user_data_dwords() as usize).max(1)];
+        for u in &shader.user_data {
+            if u.root == RootType::Other(USER_MEMORY_BASE) {
+                user[u.index as usize] = 0;
+            }
+        }
+        // Pages 1 and 2 both in copy 1, far apart.
+        let directory = vec![0, 0, 1, OFFSET, 1, PAGE_2_AT];
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(user)), (1, Root::Written(2)), (2, Root::View { srv: true, data: directory })],
+                    views: &[View::RawUav(64), View::RawUav((PAGE_2_AT + 0x1_0000) / 4), View::RawUav(MEMORY_FAULTS + 16)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        let copy = &out[1];
+        let end_of_page_1 = ((OFFSET + 0xFFFC) / 4) as usize;
+        let start_of_page_2 = (PAGE_2_AT / 4) as usize;
+        assert_eq!(copy[end_of_page_1], FIRST, "{label}: the first dword at the end of page 1");
+        assert_eq!(copy[start_of_page_2], SECOND, "{label}: the second dword at the start of page 2");
+        assert_eq!(copy[end_of_page_1 + 1], 0, "{label}: nothing past page 1 in the copy");
+        eprintln!("{label}: a store across a page landed in each page");
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no device ran the page-crossing test");
+    }
+}

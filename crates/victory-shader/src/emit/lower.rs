@@ -51,6 +51,8 @@ mod groups;
 pub(super) mod depth;
 /// 16-bit typed buffer accesses as integers.
 mod halves;
+/// Accesses by address that cross a 64 KiB page.
+mod straddle;
 /// A pixel shader's helper lanes in first-lane reads.
 pub(super) mod helpers;
 pub use helpers::HELPER_SWITCHES;
@@ -3257,7 +3259,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.effect_guard(b, i)?;
         let c = self.cur;
-        let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
         let name = inst.name();
@@ -3273,19 +3275,11 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false, cache.glc || cache.dlc);
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            // (each page's view where the dwords cross one: `lower/straddle.rs`)
+            let words = self.memory_transfer((lo, hi), guard, (false, cache.glc || cache.dlc), n, |l, h, byte, r| {
+                l.memory_load_words(h, byte, r.end - r.start)
+            });
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -3294,15 +3288,10 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true, false);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
             let at = self.begin_guarded(guard);
-            self.s
-                .op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+            self.memory_transfer((lo, hi), guard, (true, false), n, |l, h, byte, r| {
+                l.memory_store_words(h, byte, &vals[usize::from(r.start)..usize::from(r.end)])
+            });
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -3441,7 +3430,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -3451,23 +3440,13 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false, cache.glc || cache.dlc);
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let words = self.memory_transfer((lo, hi), None, (false, cache.glc || cache.dlc), n, |l, h, byte, r| {
+                l.memory_load_words(h, byte, r.end - r.start)
+            });
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::S(code + first + k), x, None);
             }
         }
