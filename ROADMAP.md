@@ -167,6 +167,7 @@ logs print for its program.
 | Whether a pass read old bytes | `VICTORY_STALE_CHECK=1` with listed frames: `frame-<n>-stale.txt`, the ranges whose host copy is not title memory's bytes right after it was brought up to date |
 | Every render target | `VICTORY_DUMP_TARGETS=1` with the frames above |
 | What a program reads and writes in title memory | `VICTORY_PEEK=<16-hex hash>,...` (`peek.rs`): every `VICTORY_PEEK_EVERY`-th frame (8), the first 256 bytes of each buffer a listed program's dispatch names, as title memory holds them; what it writes again 1-4 frames later (whether and when a GPU result reached title memory) |
+| Whether the title reads what we copy back | `VICTORY_BACK_CENSUS=1` counts, `=2` adds the trap (`census.rs`; the trap not with `VICTORY_READ_TRAP` or title memory in place): a `copied back per frame` line after each frame line (bytes put back by the destination's memory as the title allocated it, write-combine or not; by view; by the copy they come from; how many changed title memory; the refreshes' echo of our own bytes; what the census cost) and every 30 lines a summary since the start (with `=2`, of sampled 64 KiB blocks: read by 1/4/16/64 presents after our last write, written only, untouched for 64 presents and how often we wrote them meanwhile; by class; the ten ranges with the most bytes; the title code that read them). One block written back in `VICTORY_BACK_CENSUS_N` (8) is made inaccessible until its first access, at most `VICTORY_BACK_CENSUS_MOST` (1,024) at a time |
 | Whether the CPU touches what the GPU wrote | `VICTORY_READ_TRAP=1` (`readtrap.rs`): the title pages of each texture of 8 MiB or less the host GPU writes (whose contents never go back to title memory) are made inaccessible once; the first access logs a `read trap:` line (read or write, the instruction's module and offset, thread, texture); with `VICTORY_PEEK`, the written ranges are watched again after every access |
 | Skip suspects | `VICTORY_SKIP_PIPELINES=<16-hex hash>,...` |
 | Whether black is a missing texture | `VICTORY_MISSING_TEXTURES=magenta`: null 2D texture views read magenta; a surface that turns magenta sampled a slot with no texture, one that stays black is black for another reason. The frame lines' `textures picked by index, the passes` say where the queue of such slots stops |
@@ -314,6 +315,7 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone. The fork's README reports two device losses with #220's windows on an RTX 4070 (one a page fault on the card), undiagnosed; the one known way a window serves a wrong record (fork #663: a copy into the arguments recorded after the window, run on the CPU before the list) is closed since: a recorded copy, declared shader write or deferred work ends the window |
 | S-10 | The card's time per frame, by part: what forces the ~40 submissions a frame, how busy the card is with them, and how much of it is ours | the split known; our share cut | done in part (2026-11-25): `VICTORY_SUBMIT_STATS=1` (`submits.rs`) stamps every submission (relay included) and prints per frame by origin the card busy as our copies up and their rehash / the title's lists / our compare, and the card idle before them. Relay off, 5k shots (`speed-card-r3-cnt`, `r4-cnt`): 40.5 submissions a frame (18.3 the graphics queue's, 21.2 parts of held submissions released at memory-value waits, mostly the four compute queues' one-list submissions, 1 present), the card busy 164 of the 172 ms waited; held parts that free each other now run together (`VICTORY_HELD_TOGETHER=0` back; only without the relay): 32.1. Our compare was 12 ms a frame (one thread per 64 KiB piece): a group per piece (fork #518) makes it about 3. With the relay (`speed-card-r5-cnt`, two other titles on the card during it, so only the shares count): card busy 144 ms = ours 6 (copies up 3.3, compare 2.9) + the title's lists 137. Benches on the card alone (`card_bench`): a clamp of an indirect execution 3.7 us (its state changes, not its waits), about 9 ms a frame; tables read divergently 13 ms from the upload heap against 0.2 from the card's memory, so the tables by view heap slot moved to the GPU upload heap (`VICTORY_SLOT_TABLES_CARD=0` back). Left: the title's lists themselves (per-pipeline table on the current tree not taken: no run) |
 | S-13 | **Occlusion queries measured on the host** (`VICTORY_OCCLUSION=1`, off by default; upstream #1731, #159). We answered every occlusion query "a million samples" and every binary one "visible", so nothing the title tests is ever found hidden. A world frame (water-peek-2, frame 1456) begins and ends 28 occlusion queries in one list, each around a 36-index draw with the depth test on and depth writes off, and resolves them in a later list into title memory. With the switch the queries run on the host's own occlusion heap; their counts reach the title's buffer when the resolving list has run, before its bottom-of-pipe writes (a reader after the title's fence sees them; a GPU reader in the same submission would see the frame before; no predication exists here). A query whose list dropped a draw while it was open, or that was not begun and ended in one host list, answers "visible" as before (`query.rs`) | draws a frame and frame time measured with it on and off from the user's save, the picture unchanged | code done (card test); not run |
+| S-14 | **What we copy back that the title never reads** (speed step 2). Copying back is some 44 ms and 35-45 MB a frame from the save at the railing (`speed-s1-diag`), plus 31 textures (13 MB) back; fork pull request #868's census (not verified here) reports 97-99 % of such bytes in memory the title reserved write-combining, and about half the uploads an echo of what was fetched. `VICTORY_BACK_CENSUS=1` (`census.rs`, diagnostics builds, off by default) counts the bytes put back by the destination's memory as the title asked for it (`XMemVirtualAlloc`'s protection, recorded by `victory-hle` only for the census; heap properties for D3D12 heaps and committed resources), by view (the long view, small views, private memory) and by the copy they come from; how many changed title memory; whether the title's CPU reads them (a sampled trap on 64 KiB blocks after a copy-back, with every address of their pages; our own kernel copies go through it opened, our in-place reads end a sample apart, system calls are told before they are handed it); and the refreshes' echo of bytes we put back. Unit tests on plain pages (the handler's paths, the guards' protections kept, the kernel copies through an armed block). Run `speed-s2-census` (first version, 2026-11-25): the title stopped 56 s in, as copying back began in earnest, on two write faults of its own threads that both handlers passed on, and a sample lived only until our next copy-back of its block (2 counted in 920 presents). Since: the counts alone (`=1`) apart from the trap (`=2`); a sample lives through our own copy-backs; the fault rules made race-proof (module doc, "No fault may be lost"), with stress tests of several threads on plain and on guarded pages that reproduced the loss (4 in 30) and pass since (0 in 150) | one 240 s run from the save read at each level; the rule for not bringing back what is never read stated | done (2026-11-25, runs `speed-s2-census-count` and `-trap`, section 5, "Copying back"): of the bytes put back 94 % lie in write-combined memory, and of 8,593 samples in write-combined buffer classes 2 were read; 99.5 % of the sampled bytes were untouched for 64 presents while we wrote them 66 times on average. The rule and what it needs: section 5 |
 | S-12 | **The smaller console's profile** (`VICTORY_CONSOLE=series-s`, with the upscaler patch of fxceless/victory-fork#798): the title renders at a lower resolution with lighter settings; #798 measured 72-74 ms on the card against ~125 on a Series X (RTX 3090 Ti) | measured here against the default profile on the same save | measured (2026-11-25, `speed-ss-1`, section 5): the world renders, lit, but the card's time was about **twice** the default's in the same place (160-185 ms against 56-92 at 5-6k draws) and no frame was faster; the title's own HUD and messages are missing. Open: a `VICTORY_GPU_TIMING=1` run of each profile to see which passes cost more; why no UI reaches the picture. The patches were made on the default profile too until 2026-11-25 (main after batch 2) and blackened everything out of the sun there (`speed-main-m14`, `-m15`); since then a Series S run only (`bisect-1`, section 5). Open: why the patched functions change a Series X frame |
 
 ### Stability and tooling
@@ -602,6 +604,64 @@ S-7: windows outside buffers on the card gave no gain on the card in the
 14.3 GB in use; the textures' own rule stops at nine tenths of the
 budget). The passes that collapsed with S-5 read title buffers; the
 windows hold vertices and constants. Off; not worth more runs.
+
+### Copying back on 2026-11-25 (S-14)
+
+Diagnostics build of `e28e431` (the census), 240 s each from the save at
+the railing, the title alone on the machine, the second and third runs of
+the build's cache (`VICTORY_SHADER_CACHE_TAG`): `speed-s2-census-count`
+(`VICTORY_BACK_CENSUS=1`) and `speed-s2-census-trap` (`=2`); against
+`speed-s1-diag` (201 ms a frame, copying back 44.5 ms). World medians:
+
+| Run | ms a frame | preparing (copies) | card | copying back | census's own time |
+|---|---|---|---|---|---|
+| `speed-s1-diag` (no census) | 201 | 101 (55 ms, 182 MB) | 84 | 44.5 ms, 39.3 MB | - |
+| counts (`=1`) | 218 | 107 (62 ms, 179 MB) | 93 | 54.4 ms, 41.9 MB | 18 ms on all threads |
+| trap (`=2`) | 274 | 135 (84 ms, 177 MB) | 115 | 112.7 ms, 36.5 MB | 83 ms: 3,900 of our kernel copies a frame met an armed block and ran again opened, 37 faults |
+
+What goes back in the world, a frame (count run): 52 MB written to title
+memory, 14.6 MB of it changing it; 39.6 MB from buffer copies (36.8 from
+the 97 copies in the card's memory, which fetch 75 MB of pieces for it)
+plus 12.6 MB of texture read-backs (the frame line's "copying back" MB is
+the first, its "textures back" the second). By the title's protection: 94 %
+write-combined (`0x2404`), 6 % cached (the 174 MB heap, whose reservation
+says `PAGE_NOACCESS`, and small blocks). By class, share of the bytes and
+share of the samples (trap run, 11,816 samples) read by 64 presents:
+
+| Class (copy / memory / view) | bytes | samples read | written only | untouched 64 presents |
+|---|---|---|---|---|
+| card buffer / write-combine / small views | 53 % | 0 of 4,933 | 0 % | 100 % |
+| texture / write-combine / private | 17 % | 32 % (0.9 % of bytes) | 0 % | 68 % |
+| card buffer / write-combine / private | 13 % | 0 of 1,780 | 10 % | 90 % |
+| texture / write-combine / small views | 6 % | 0 of 348 | 0 % | 100 % |
+| card buffer / cached / small views (174 MB heap) | 4 % | 39 % | 42 % | 19 % |
+| buffer / write-combine / private | 4 % | 0.2 % of 1,195 | 40 % | 60 % |
+| texture / cached / private | 2 % | 66 % | 0 % | 34 % |
+| buffer / write-combine / small views | 1 % | 0 of 337 | 0 % | 100 % |
+| buffer / cached / private | 0.4 % | 94 % | 6 % | 0 % |
+
+All reads came within one present of our last write. The ten ranges with
+the most bytes (1.9 to 0.7 MB a frame each: a 90 MB, a 36 MB, two 10.6 MB,
+two 7 MB and a 3.5 MB title buffer in the card's memory, two 2 MB linear
+textures) were never read; the 174 MB heap is the only one of them read.
+The one title site among the ten commonest first accesses that reads is
+`+0x4e4b680` (487 reads); the others write (`+0x35a3d6c`, `+0x4e31e9b`,
+`+0x75885`, ...). The echo: of 162 MB a frame the refreshes copy into
+copies, 42 MB are bytes we put back, unchanged (39.6 MB of them into
+copies in the card's memory, which send them up again); 0.07 MB are bytes
+we put back that the title changed since.
+
+So: what the title's CPU reads of it is the linear textures it samples
+(water), small cached blocks and the 174 MB heap, about 6 MB of the 52 a
+frame; the 34 MB a frame of write-combined title buffers in the card's
+memory were never read in 6,713 samples. A rule that would bring back
+only what is read (not built): a block shaders wrote stays in its copy,
+the copy is the truth there, and the title's pages of it (every address
+that shows them) are inaccessible until a title access, a system call or
+a remapping fetches and lands it, as the trap does; blocks read lately
+come back eagerly. Inferred, not measured: most of the 44 ms of copying
+back (the 75 MB fetched and the merges of 37 MB) and the 42 MB a frame of
+echo in the refreshes and the uploads to the card.
 
 ### The submitting thread on 2026-11-25 (S-3, S-9)
 

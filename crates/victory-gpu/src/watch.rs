@@ -494,6 +494,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// [`guard`], for the census's tests.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn guard_for_test(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard(start, end)
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -590,6 +596,20 @@ fn alias_blocks(block: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Gives title view memory `[at, at + len)` the protection `protection`;
+/// whether it took. Blocks the census of what is copied back keeps
+/// inaccessible stay so, and get it when the census is done with them
+/// (`crate::census::protect`).
+fn set_protection(at: usize, len: usize, protection: u32) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::census::on() || cfg!(test) {
+        return crate::census::protect(at, len, protection);
+    }
+    let mut old = 0;
+    // SAFETY: title view memory; only its protection changes.
+    unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, protection, &mut old) != 0 }
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent. The blocks that show the
@@ -600,7 +620,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     if !alias_guards() {
         return;
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     for block in from..to {
         if !g.protected.contains(&block) {
             continue;
@@ -609,9 +629,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             if g.protected.contains(&alias) {
                 continue;
             }
-            let mut old = 0;
-            // SAFETY: title view memory; only its protection changes.
-            if unsafe { VirtualProtect((alias * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
+            if set_protection(alias * BLOCK, BLOCK, PAGE_READONLY) {
                 g.protected.insert(alias);
             }
         }
@@ -620,19 +638,8 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
 
 /// [`protect`] at the address asked for.
 fn protect_at(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let set = |from: usize, to: usize| {
-        let mut old = 0;
-        // SAFETY: title view memory; only its protection changes.
-        unsafe {
-            VirtualProtect(
-                (from * BLOCK) as *const _,
-                (to - from) * BLOCK,
-                PAGE_READONLY,
-                &mut old,
-            ) != 0
-        }
-    };
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    let set = |from: usize, to: usize| set_protection(from * BLOCK, (to - from) * BLOCK, PAGE_READONLY);
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
@@ -671,7 +678,7 @@ fn uncommitted_end(block: usize) -> usize {
 /// show the same pages at other addresses ([`alias_guards`]): a write
 /// through one address is a write of them all.
 fn open(g: &mut Guards, start: usize, end: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     let blocks: Vec<usize> = g
         .protected
         .range(start / BLOCK..end.div_ceil(BLOCK))
@@ -682,9 +689,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
             return;
         }
         g.clean.remove(&block);
-        let mut old = 0;
-        // SAFETY: a block we made read-only.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        set_protection(block * BLOCK, BLOCK, PAGE_READWRITE);
     };
     for &block in &blocks {
         release(g, block);
@@ -705,6 +710,10 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// then written already, and a copy taken while they were being written is
 /// taken again.
 pub fn writing(at: usize, len: usize) {
+    // The census's samples there end first: the kernel fails on a page it
+    // keeps inaccessible.
+    #[cfg(feature = "diagnostics")]
+    crate::census::system(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
@@ -892,6 +901,10 @@ impl Drop for Remapping {
 /// changes.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     use std::sync::atomic::Ordering::Relaxed;
+    // What the census keeps inaccessible there is given back before the
+    // views go.
+    #[cfg(feature = "diagnostics")]
+    crate::census::gone(at, len);
     let asked = std::time::Instant::now();
     let held = if by_range() {
         let end = at.saturating_add(len);
@@ -959,6 +972,8 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::gone(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -977,6 +992,21 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         g.protected.remove(&block);
         g.clean.remove(&block);
     }
+}
+
+/// A write faulted at `at` in a block the census of what is copied back
+/// arms or lately armed (`crate::census`): the guards' part of the handler
+/// below, for the census's handler to call itself, so that a write to a
+/// block read-only for a guard is taken whichever handler runs first and
+/// whatever runs between them. Whether the write may run again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_write(at: usize) -> bool {
+    let mut g = guards();
+    if open(&mut g, at, at + 1) {
+        crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+        return true;
+    }
+    writable(at)
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -998,6 +1028,18 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // A block the census keeps inaccessible (perhaps armed since its
+        // handler passed this fault on, which was a guard's then): its
+        // handler's, whichever of the two runs first.
+        #[cfg(feature = "diagnostics")]
+        if crate::census::closed_at(at) {
+            // SAFETY: the exception being dispatched, passed on as given.
+            let census = unsafe { crate::census::on_fault(info) };
+            // Passed on: opened again meanwhile, read-only, a guard's.
+            if census == EXCEPTION_CONTINUE_EXECUTION {
+                return census;
+            }
+        }
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
@@ -1008,15 +1050,32 @@ fn install() {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
+        drop(g);
+        // Armed by the census after the look above.
+        #[cfg(feature = "diagnostics")]
+        if crate::census::closed_at(at)
+            // SAFETY: as above.
+            && unsafe { crate::census::on_fault(info) } == EXCEPTION_CONTINUE_EXECUTION
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A block the census has armed, opened or let go of lately: its
+        // protection changes under these looks (a step of another thread's
+        // opens it again between the two above), so the write runs again
+        // and is looked at anew, by both handlers.
+        #[cfg(feature = "diagnostics")]
+        if crate::census::related(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
+
     });
 }
 

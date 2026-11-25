@@ -1013,6 +1013,8 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::census::heap_memory_gone(self.address() as usize);
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -1055,6 +1057,8 @@ pub(crate) extern "system" fn create_heap(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::census::heap_memory(memory.address() as usize, desc.size as usize, desc.properties.kind, desc.properties.cpu_pages);
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),
         desc,
@@ -1911,6 +1915,8 @@ pub(crate) extern "system" fn create_committed(
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::census::heap_memory(memory.address() as usize, info.size as usize, heap.kind, heap.cpu_pages);
     hand_out_resource(
         desc,
         heap,

@@ -21,6 +21,8 @@ mod back;
 mod capture;
 #[cfg(all(test, windows))]
 mod card_bench;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod census;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -72,6 +74,8 @@ mod texture_prep;
 #[cfg(windows)]
 mod watch;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use census::title_memory_allocated as census_title_memory;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
