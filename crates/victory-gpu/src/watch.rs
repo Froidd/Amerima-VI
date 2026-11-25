@@ -494,6 +494,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// [`guard`], for the census's tests.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn guard_for_test(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard(start, end)
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -596,7 +602,7 @@ fn alias_blocks(block: usize) -> Vec<usize> {
 /// (`crate::census::protect`).
 fn set_protection(at: usize, len: usize, protection: u32) -> bool {
     #[cfg(feature = "diagnostics")]
-    if crate::census::on() {
+    if crate::census::on() || cfg!(test) {
         return crate::census::protect(at, len, protection);
     }
     let mut old = 0;
@@ -988,6 +994,21 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
+/// A write faulted at `at` in a block the census of what is copied back
+/// arms or lately armed (`crate::census`): the guards' part of the handler
+/// below, for the census's handler to call itself, so that a write to a
+/// block read-only for a guard is taken whichever handler runs first and
+/// whatever runs between them. Whether the write may run again.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_write(at: usize) -> bool {
+    let mut g = guards();
+    if open(&mut g, at, at + 1) {
+        crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+        return true;
+    }
+    writable(at)
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 fn install() {
@@ -1007,10 +1028,17 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
-        // A block the census keeps inaccessible: its handler's.
+        // A block the census keeps inaccessible (perhaps armed since its
+        // handler passed this fault on, which was a guard's then): its
+        // handler's, whichever of the two runs first.
         #[cfg(feature = "diagnostics")]
         if crate::census::closed_at(at) {
-            return EXCEPTION_CONTINUE_SEARCH;
+            // SAFETY: the exception being dispatched, passed on as given.
+            let census = unsafe { crate::census::on_fault(info) };
+            // Passed on: opened again meanwhile, read-only, a guard's.
+            if census == EXCEPTION_CONTINUE_EXECUTION {
+                return census;
+            }
         }
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
@@ -1022,15 +1050,32 @@ fn install() {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
+        drop(g);
+        // Armed by the census after the look above.
+        #[cfg(feature = "diagnostics")]
+        if crate::census::closed_at(at)
+            // SAFETY: as above.
+            && unsafe { crate::census::on_fault(info) } == EXCEPTION_CONTINUE_EXECUTION
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A block the census has armed, opened or let go of lately: its
+        // protection changes under these looks (a step of another thread's
+        // opens it again between the two above), so the write runs again
+        // and is looked at anew, by both handlers.
+        #[cfg(feature = "diagnostics")]
+        if crate::census::related(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
+
     });
 }
 

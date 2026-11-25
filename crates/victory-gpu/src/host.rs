@@ -3106,32 +3106,33 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                #[cfg(feature = "diagnostics")]
-                let census = crate::census::on() && *rows > 0;
-                #[cfg(feature = "diagnostics")]
-                let mut changed = 0;
-                #[cfg(feature = "diagnostics")]
-                if census {
-                    crate::census::before(*at, pitch * (rows - 1) + row);
-                }
-                for line in 0..*rows {
-                    #[cfg(feature = "diagnostics")]
-                    if census {
-                        let (new, old) = (
-                            std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row),
-                            std::slice::from_raw_parts((*at as *const u8).add(line * pitch), *row),
-                        );
-                        changed += crate::census::counts(new, old, &[(0, *row)]).1;
+                let copy_rows = || {
+                    for line in 0..*rows {
+                        std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                     }
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
+                };
                 #[cfg(feature = "diagnostics")]
-                if census {
-                    let pieces: Vec<(usize, &[u8])> = (0..*rows)
-                        .map(|line| (*at + line * pitch, std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row)))
-                        .collect();
-                    crate::census::wrote(crate::census::Src::Texture, (*at, pitch * (rows - 1) + row), &pieces, changed);
+                if crate::census::on() && *rows > 0 {
+                    // The census's samples of these rows stay, opened for
+                    // our copy; how many bytes it changed, counted on the
+                    // way.
+                    let span = pitch * (rows - 1) + row;
+                    let source = |line: usize| std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row);
+                    let changed = crate::census::ours(*at, span, || {
+                        let mut changed = 0;
+                        for line in 0..*rows {
+                            let old = std::slice::from_raw_parts((*at as *const u8).add(line * pitch), *row);
+                            changed += crate::census::counts(source(line), old, &[(0, *row)]).1;
+                        }
+                        copy_rows();
+                        changed
+                    });
+                    let pieces: Vec<(usize, &[u8])> = (0..*rows).map(|line| (*at + line * pitch, source(line))).collect();
+                    crate::census::wrote(crate::census::Src::Texture, (*at, span), &pieces, changed);
+                    buffer.Unmap(0, None);
+                    continue;
                 }
+                copy_rows();
                 buffer.Unmap(0, None);
             }
         }

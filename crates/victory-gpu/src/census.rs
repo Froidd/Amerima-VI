@@ -1,6 +1,7 @@
-//! Diagnostics (`VICTORY_BACK_CENSUS=1`, off by default; diagnostics
+//! Diagnostics (`VICTORY_BACK_CENSUS`, off by default; diagnostics
 //! builds): how much of what we copy back from the card into title memory
-//! the title never reads.
+//! the title never reads. `=1` counts (points 1, 2 and 4 below) and
+//! changes no protection; `=2` adds the trap (point 3).
 //!
 //! Copying back ("copying back" on the frame line: some 44 ms and 35-45 MB
 //! a frame in the open world, plus the linear textures of `crate::back`)
@@ -29,18 +30,22 @@
 //!    copy-back writes a 64 KiB block, with probability 1 in
 //!    `VICTORY_BACK_CENSUS_N` (8) the block, and every other address that
 //!    shows the same physical pages (`crate::inplace::aliases`), is made
-//!    inaccessible ([`arm`]), while fewer than `VICTORY_BACK_CENSUS_MOST`
-//!    (1,024) are. The first access by title code is noted: read or write,
-//!    the presents since the copy-back, the code (module and offset). A
-//!    read ends the sample. A write is followed, the access let through
-//!    under a single step and the block made inaccessible again, up to 16
-//!    writes, so that a read after it is seen ("written, then read"; else
-//!    "written only"). A sample also ends untouched when our next
-//!    copy-back writes the block ("untouched until we wrote it again") or
-//!    after 64 presents ("untouched for 64 frames"); when the runtime
-//!    remaps or frees the memory ("gone"); when a system call is handed it
-//!    ("by a system call", below); and when our own code touches it first
-//!    ("our code", kept out of the shares).
+//!    inaccessible (`Trap::arm`), while fewer than
+//!    `VICTORY_BACK_CENSUS_MOST` (1,024) are. The first access by title
+//!    code is noted: read or write, the presents since our last copy-back
+//!    into the block, the code (module and offset). A read ends the
+//!    sample. A write is followed, the access let through under a single
+//!    step and the block made inaccessible again, up to 16 writes, so that
+//!    a read after it is seen ("written, then read"; else "written only").
+//!    A sample lives through our own later copy-backs into the block
+//!    (counted, and their bytes added to its weight): the first version
+//!    ended it there, and as we write most blocks every frame no sample
+//!    lived past one (run speed-s2-census: 2 samples counted in 920
+//!    presents). It ends untouched after 64 presents ("untouched for 64
+//!    presents", with how often we wrote it again meanwhile); when the
+//!    runtime remaps or frees the memory ("gone"); when a system call is
+//!    handed it ("by a system call", below); and when our own code touches
+//!    it first ("our code", kept out of the shares).
 //! 4. **The echo**: of what the refreshes copy from title memory into our
 //!    copies (`crate::shadow::Shadow::copy`, which for a copy in the card's
 //!    memory goes up to the card next), the bytes we put back ourselves and
@@ -68,8 +73,8 @@
 //! texture refreshes and their hashes): the sample ends, opened, and is
 //! counted apart, with the code's offsets in the summary. A stack with
 //! neither (a thread of the system's) counts as the title's, named by its
-//! first module. Our own copies of read-backs and of memory caught up end
-//! the samples they write first ([`before`]).
+//! first module. Our own copies of read-backs in place hold the samples
+//! they write open meanwhile ([`ours`]).
 //! shortcut: a system API of ours that the title calls (`victory-hle`) and
 //! that reads its buffer in place counts as our code too; its offsets say.
 //!
@@ -87,6 +92,27 @@
 //! shortcut: a kernel read of title memory the runtime does not tell (a
 //! file written from a buffer the card wrote) would fail while armed;
 //! none is known.
+//!
+//! **No fault may be lost.** The trap's handler ([`on_fault`]) and the
+//! guards' (`crate::watch`) take faults on the same pages, and other
+//! threads arm, open and close blocks while a fault is looked at, so the
+//! lists and the page's protection disagree for moments. Run
+//! `speed-s2-census` (the first version) lost the title 56 s in to two
+//! write faults both handlers passed on; the stress tests on plain and on
+//! guarded pages reproduced it (4 runs of the census's tests in 30) and
+//! pass since (0 in 150, and 0 in 50 beside the guards' own tests).
+//! The rules now: the trap counts as live before its first block is made
+//! inaccessible, and a fault looks at the lists under the lock that arming
+//! holds; the guards' protection changes are made under
+//! the trap's lock; a fault on a block armed now is the trap's; one the
+//! page's protection allows now runs again; one on a block the trap armed
+//! or let go of lately runs again too (a write to a read-only block there
+//! is a guard's, which the trap's handler takes itself through
+//! `crate::watch::guard_write`), a million times in a second at most; the
+//! guards' handler gives a fault on an armed block to the trap's and goes
+//! on with its own part if that one passes; and a block several threads
+//! hold open (steps over writes, our copies) is counted, so only the last
+//! makes it inaccessible again.
 //!
 //! **Cost**: the bytes written are compared once more and hashed, the
 //! refreshed bytes of blocks we wrote hashed; a sample costs one change of
@@ -115,13 +141,28 @@ const SUMMARY_EVERY: u64 = 30;
 /// Echo records kept per block.
 const RECORDS: usize = 32;
 
-/// Whether the census is on (`VICTORY_BACK_CENSUS=1`), and allowed.
+/// Whether the census is on (`VICTORY_BACK_CENSUS=1`: the counts; `=2`
+/// the counts and the trap).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if std::env::var_os("VICTORY_BACK_CENSUS").is_none_or(|v| v != "1") {
-            return false;
-        }
+    level() > 0
+}
+
+/// Whether the trap is on too (`VICTORY_BACK_CENSUS=2`), and allowed.
+fn trap_on() -> bool {
+    level() > 1
+}
+
+/// `VICTORY_BACK_CENSUS`: 0 off, 1 the counts (classes, changed bytes,
+/// the echo), 2 the counts and the trap. The trap is refused (level 1)
+/// with title memory in place and with `VICTORY_READ_TRAP`.
+fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let asked = match std::env::var("VICTORY_BACK_CENSUS").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => return 0,
+        };
         let refused = if crate::inplace::level() > 0 || crate::inplace::pool_in_place() {
             Some("title memory in place (the card would read pages made inaccessible)")
         } else if crate::readtrap::on() {
@@ -129,16 +170,21 @@ pub(crate) fn on() -> bool {
         } else {
             None
         };
-        if let Some(why) = refused {
-            tracing::warn!("the census of what is copied back (VICTORY_BACK_CENSUS) is off: {why}");
-            return false;
-        }
+        let level = match refused {
+            Some(why) if asked > 1 => {
+                tracing::warn!("the census of what is copied back counts, but sets no trap: {why}");
+                1
+            }
+            _ => asked,
+        };
         tracing::info!(
+            level,
             one_in = one_in(),
             most = most(),
-            "the census of what is copied back is on (VICTORY_BACK_CENSUS=1): a line after each frame line, a summary every {SUMMARY_EVERY}"
+            "the census of what is copied back is on (VICTORY_BACK_CENSUS: 1 the counts, 2 with the trap): a line after each \
+             frame line, a summary every {SUMMARY_EVERY}"
         );
-        true
+        level
     })
 }
 
@@ -444,19 +490,34 @@ fn differing(a: &[u8], b: &[u8]) -> u64 {
     n + ar.iter().zip(br).filter(|(x, y)| x != y).count() as u64
 }
 
-/// Our copy-back is about to write `[at, at + len)`: samples there end,
-/// untouched since our last write.
-pub(crate) fn before(at: usize, len: usize) {
+/// Runs `f`, our own reads and writes of title memory `[at, at + len)` in
+/// place (the rows of a read-back): the armed blocks there are opened for
+/// it, under the trap's lock, and armed again after. A sample lives on
+/// through our writes: what it asks is whether the title touches the
+/// block, whatever we write there meanwhile.
+pub(crate) fn ours<R>(at: usize, len: usize, f: impl FnOnce() -> R) -> R {
     if ARMED.load(Relaxed) == 0 || len == 0 {
-        return;
+        return f();
     }
-    let _cost = Cost::start();
-    let frame = crate::queue::presented();
-    let mut t = trap();
-    for id in t.meeting(&[(at, len)], false) {
-        let d = t.samples.get(&id).map_or(0, |s| frame.saturating_sub(s.frame));
-        t.end(id, End::Again(d), true);
+    // Held open (counted) while `f` runs, without the lock: `f` may fault
+    // on a guard (a read-only block of view memory), whose handler asks
+    // the trap, and the lock is not this thread's to take twice.
+    let ids = {
+        let mut t = trap();
+        let ids = t.meeting(&[(at, len)], false);
+        for &id in &ids {
+            t.open(id);
+        }
+        ids
+    };
+    let r = f();
+    if !ids.is_empty() {
+        let mut t = trap();
+        for &id in &ids {
+            t.close(id);
+        }
     }
+    r
 }
 
 /// A merge put `runs` (offset, bytes) of `merged` into title memory at
@@ -470,7 +531,7 @@ pub(crate) fn put(src: Src, range: (usize, usize), at: usize, merged: &[u8], rea
 
 /// `pieces` (address, bytes) went into title memory from `src` (a
 /// texture's rows, memory caught up), `changed` of their bytes changing
-/// it. Call [`before`] for their span first.
+/// it.
 pub(crate) fn wrote(src: Src, range: (usize, usize), pieces: &[(usize, &[u8])], changed: u64) {
     let _cost = Cost::start();
     let written = pieces.iter().map(|p| p.1.len() as u64).sum();
@@ -529,6 +590,14 @@ fn note(src: Src, range: (usize, usize), pieces: &[(usize, &[u8])], put: Put) {
                     record_hashed(&mut echo, alias * BLOCK + at % BLOCK, len, h, frame);
                 }
             }
+        }
+        if !trap_on() {
+            continue;
+        }
+        // A block sampled already: we wrote it again (through the kernel,
+        // which went through it opened, `around`), and the sample goes on.
+        if ARMED.load(Relaxed) > 0 && trap().rewrote(block, bytes, frame) {
+            continue;
         }
         if !sampled(next_random(), one_in()) || !may_arm(block) {
             continue;
@@ -696,15 +765,14 @@ enum Who {
 /// How a sample ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
-    /// Read by the title this many presents after the copy-back (after a
-    /// write or not).
+    /// Read by the title this many presents after our last copy-back
+    /// into the block (after a write of the title's or not).
     Read(u64),
     /// Written by the title, no read seen.
     WrittenOnly,
-    /// Untouched until our next copy-back, this many presents later.
-    Again(u64),
-    /// Untouched for [`LONGEST`] presents.
-    Expired,
+    /// Untouched for [`LONGEST`] presents, while we wrote the block again
+    /// this many times.
+    Expired(u32),
     /// Touched by our own code first.
     Ours,
     /// Handed to a system call first.
@@ -721,10 +789,11 @@ struct Shares {
     /// Of the reads, after a write.
     read_after_write: [u64; 2],
     written_only: [u64; 2],
-    again: [u64; 2],
-    /// Presents to our next copy-back, summed (for the mean).
-    again_frames: u64,
     expired: [u64; 2],
+    /// Of the expired, those we wrote again meanwhile, and how often in
+    /// all.
+    rewritten: [u64; 2],
+    rewrites: u64,
     ours: [u64; 2],
     system: [u64; 2],
     gone: [u64; 2],
@@ -742,11 +811,14 @@ impl Shares {
                 &mut self.read[i]
             }
             End::WrittenOnly => &mut self.written_only,
-            End::Again(d) => {
-                self.again_frames += d;
-                &mut self.again
+            End::Expired(rewrites) => {
+                if rewrites > 0 {
+                    self.rewritten[0] += 1;
+                    self.rewritten[1] += bytes;
+                    self.rewrites += u64::from(rewrites);
+                }
+                &mut self.expired
             }
-            End::Expired => &mut self.expired,
             End::Ours => &mut self.ours,
             End::System => &mut self.system,
             End::Gone => &mut self.gone,
@@ -764,8 +836,8 @@ impl Shares {
         for (a, b) in [
             (&mut self.read_after_write, &o.read_after_write),
             (&mut self.written_only, &o.written_only),
-            (&mut self.again, &o.again),
             (&mut self.expired, &o.expired),
+            (&mut self.rewritten, &o.rewritten),
             (&mut self.ours, &o.ours),
             (&mut self.system, &o.system),
             (&mut self.gone, &o.gone),
@@ -773,7 +845,7 @@ impl Shares {
             a[0] += b[0];
             a[1] += b[1];
         }
-        self.again_frames += o.again_frames;
+        self.rewrites += o.rewrites;
     }
 
     /// Samples (k 0) or bytes (k 1) that count in the shares: all but our
@@ -781,7 +853,6 @@ impl Shares {
     fn counted(&self, k: usize) -> u64 {
         self.read.iter().map(|r| r[k]).sum::<u64>()
             + self.written_only[k]
-            + self.again[k]
             + self.expired[k]
             + self.system[k]
     }
@@ -808,13 +879,17 @@ struct Sample {
     /// with the protection it gets back.
     blocks: Vec<(usize, u32)>,
     /// Opened for a moment (a step over a write, a kernel call of ours).
-    open: bool,
-    /// The present of the copy-back.
+    open: u32,
+    /// The present of the copy-back that armed it, and of our last one
+    /// into the block.
     frame: u64,
+    last: u64,
     class: Class,
     range: RangeKey,
-    /// Bytes that copy-back wrote into the block.
+    /// Bytes our copy-backs wrote into the block while it was sampled.
     bytes: u64,
+    /// Our copy-backs into it after the first.
+    rewrites: u32,
     /// The title wrote it first.
     wrote: bool,
     writes: u32,
@@ -890,6 +965,9 @@ impl Trap {
             return false;
         }
         install();
+        // Before the first block is made inaccessible: a fault there looks
+        // at the lists only once this is set (and then waits for this lock).
+        EVER.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut done: Vec<(usize, u32)> = Vec::new();
         for (i, &block) in blocks.iter().enumerate() {
             match set_protection(block, PAGE_NOACCESS) {
@@ -915,9 +993,33 @@ impl Trap {
         for &(b, _) in &done {
             self.blocks.insert(b, id);
         }
-        self.samples.insert(id, Sample { blocks: done, open: false, frame, class, range, bytes, wrote: false, writes: 0 });
+        self.samples.insert(id, Sample {
+                blocks: done,
+                open: 0,
+                frame,
+                last: frame,
+                class,
+                range,
+                bytes,
+                rewrites: 0,
+                wrote: false,
+                writes: 0,
+            });
         ARMED.store(self.samples.len(), Relaxed);
-        EVER.store(true, Relaxed);
+        true
+    }
+
+    /// Our copy-back wrote `bytes` into `block` again at present `frame`:
+    /// whether a sample holds it (it goes on, counting the write).
+    fn rewrote(&mut self, block: usize, bytes: u64, frame: u64) -> bool {
+        let Some(&id) = self.blocks.get(&block) else {
+            return false;
+        };
+        if let Some(s) = self.samples.get_mut(&id) {
+            s.bytes += bytes;
+            s.rewrites += 1;
+            s.last = frame;
+        }
         true
     }
 
@@ -931,7 +1033,7 @@ impl Trap {
             }
             let (first, last) = (at / BLOCK, at.saturating_add(len - 1) / BLOCK);
             for (_, &id) in self.blocks.range(first..=last) {
-                if !ids.contains(&id) && (!closed_only || self.samples.get(&id).is_some_and(|s| !s.open)) {
+                if !ids.contains(&id) && (!closed_only || self.samples.get(&id).is_some_and(|s| s.open == 0)) {
                     ids.push(id);
                 }
             }
@@ -968,20 +1070,29 @@ impl Trap {
         self.ranges.entry(s.range).or_default().add(end, s.bytes, s.wrote);
     }
 
-    /// Gives sample `id`'s blocks their protection for a moment.
+    /// Gives sample `id`'s blocks their protection for a moment. Counted:
+    /// several may hold a sample open at once (a step over a write on each
+    /// of two threads, a copy of ours), and only the last [`Trap::close`]
+    /// makes it inaccessible again.
     fn open(&mut self, id: u64) {
         if let Some(s) = self.samples.get_mut(&id) {
-            for &(block, protection) in &s.blocks {
-                let _ = set_protection(block, protection);
+            if s.open == 0 {
+                for &(block, protection) in &s.blocks {
+                    let _ = set_protection(block, protection);
+                }
             }
-            s.open = true;
+            s.open += 1;
         }
     }
 
-    /// Makes sample `id`'s blocks inaccessible again after [`Trap::open`],
-    /// keeping what each had meanwhile to give back later.
+    /// Undoes one [`Trap::open`]; the last makes the blocks inaccessible
+    /// again, keeping what each had meanwhile to give back later.
     fn close(&mut self, id: u64) {
         if let Some(s) = self.samples.get_mut(&id) {
+            s.open = s.open.saturating_sub(1);
+            if s.open > 0 {
+                return;
+            }
             for (block, protection) in &mut s.blocks {
                 if let Some(old) = set_protection(*block, PAGE_NOACCESS)
                     && !closed(old)
@@ -989,7 +1100,6 @@ impl Trap {
                     *protection = old;
                 }
             }
-            s.open = false;
         }
     }
 }
@@ -1004,24 +1114,23 @@ impl Trap {
 /// let go for the call, left a block armed between the look and the call
 /// to fail the call.) Calling `op` again is harmless: a copy of the same
 /// bytes to the same place.
-pub(crate) fn around(ranges: &[(usize, usize)], op: impl Fn() -> bool) -> bool {
+pub(crate) fn around(ranges: &[(usize, usize)], mut op: impl FnMut() -> bool) -> bool {
     if op() {
         return true;
     }
-    if ARMED.load(Relaxed) == 0 {
+    if !EVER.load(Relaxed) {
         return false;
     }
     let cost = Cost::start();
     let mut t = trap();
+    // Again with the lock held whatever it finds: no block is armed, and
+    // none open now is closed, until the call is done. The kernel's call
+    // raises no fault, so the lock is never asked for by this thread
+    // meanwhile.
     let ids = t.meeting(ranges, true);
-    if ids.is_empty() {
-        // A page that is not there, which the caller goes around; or a
-        // block that was armed during the call and is open since.
-        drop(t);
-        drop(cost);
-        return op();
+    if !ids.is_empty() {
+        STATS[S_OPENED].fetch_add(1, Relaxed);
     }
-    STATS[S_OPENED].fetch_add(1, Relaxed);
     for &id in &ids {
         t.open(id);
     }
@@ -1049,15 +1158,23 @@ pub(crate) fn protect(at: usize, len: usize, protection: u32) -> bool {
         // changes.
         n == 0 || unsafe { VirtualProtect(a as *const _, n, protection, &mut old) } != 0
     };
-    if ARMED.load(Relaxed) == 0 || len == 0 {
+    // (Tests call it directly, the trap off.)
+    if !(trap_on() || cfg!(test)) || len == 0 {
         return set(at, len);
     }
+    // Under the trap's lock even with nothing armed, and the protection
+    // set before it is let go: a block armed between a look at the count
+    // and the call would lose its trap to the guards' protection, and the
+    // guards would take a block for read-only that the trap gives back
+    // writable (run speed-s2-census: two write faults of the title's
+    // passed on unhandled, 56 s in).
     let mut t = trap();
     let (first, last) = (at / BLOCK, (at + len - 1) / BLOCK);
     let armed: Vec<(usize, u64)> = t.blocks.range(first..=last).map(|(&b, &id)| (b, id)).collect();
     if armed.is_empty() {
+        let ok = set(at, len);
         drop(t);
-        return set(at, len);
+        return ok;
     }
     let _cost = Cost::start();
     let (mut ok, mut from) = (true, at);
@@ -1066,7 +1183,7 @@ pub(crate) fn protect(at: usize, len: usize, protection: u32) -> bool {
         if let Some(b) = s.blocks.iter_mut().find(|b| b.0 == block) {
             b.1 = protection;
         }
-        if !s.open {
+        if s.open == 0 {
             ok &= set(from, (block * BLOCK).saturating_sub(from));
             from = (block + 1) * BLOCK;
         }
@@ -1083,6 +1200,12 @@ pub(crate) fn closed_at(at: usize) -> bool {
     ARMED.load(Relaxed) > 0 && state_at(at) == Block::Closed
 }
 
+/// Whether the block of `at` is armed, or was lately (a fault there may be
+/// one of the trap's, its protection changing under the handlers' looks).
+pub(crate) fn related(at: usize) -> bool {
+    state_at(at) != Block::None && retry_again(at)
+}
+
 /// What the block of `at` is to the trap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
@@ -1096,13 +1219,13 @@ enum Block {
 }
 
 fn state_at(at: usize) -> Block {
-    if !EVER.load(Relaxed) {
+    if !EVER.load(std::sync::atomic::Ordering::SeqCst) {
         return Block::None;
     }
     let block = at / BLOCK;
     let t = trap();
     match t.blocks.get(&block).and_then(|id| t.samples.get(id)) {
-        Some(s) if !s.open => Block::Closed,
+        Some(s) if s.open == 0 => Block::Closed,
         Some(_) => Block::Open,
         None if t.recent_count.contains_key(&block) => Block::Open,
         None => Block::None,
@@ -1142,7 +1265,11 @@ fn expire(frame: u64) {
     let mut t = trap();
     let old: Vec<u64> = t.samples.iter().filter(|(_, s)| frame.saturating_sub(s.frame) > LONGEST).map(|(&id, _)| id).collect();
     for id in old {
-        let end = if t.samples.get(&id).is_some_and(|s| s.wrote) { End::WrittenOnly } else { End::Expired };
+        let end = match t.samples.get(&id) {
+            Some(s) if s.wrote => End::WrittenOnly,
+            Some(s) => End::Expired(s.rewrites),
+            None => continue,
+        };
         t.end(id, end, true);
     }
 }
@@ -1293,23 +1420,53 @@ fn who(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Who
 /// Whether `at` is committed memory that allows a read (`write`: a write)
 /// now.
 fn allows(at: usize, write: bool) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
-        VirtualQuery,
-    };
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+    page_protection(at).is_some_and(|p| permits(p, write))
+}
+
+/// Whether protection `p` allows a read (`write`: a write).
+fn permits(p: u32, write: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE};
+    if p & PAGE_GUARD != 0 {
         return false;
     }
-    let p = info.Protect & 0xff;
+    let p = p & 0xff;
     if write {
         p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE
     } else {
         matches!(p, PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
     }
+}
+
+/// The protection of the page holding `at` now; `None` if not committed.
+/// Asked of the working set first (one page, no walk: `VirtualQuery`
+/// walks to the end of the pages that share the page's state, which in a
+/// guarded heap is milliseconds, and every guard fault asks), then of
+/// `VirtualQuery` for a page not in it (an inaccessible one is not).
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    // SAFETY: plain data.
+    let mut entry: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    entry.VirtualAddress = (at & !0xfff) as *mut _;
+    // SAFETY: one entry of the size given; our own process.
+    let asked = unsafe {
+        K32QueryWorkingSetEx(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            (&raw mut entry).cast(),
+            size_of::<PSAPI_WORKING_SET_EX_INFORMATION>() as u32,
+        )
+    } != 0;
+    // SAFETY: plain data the query filled in.
+    let flags = unsafe { entry.VirtualAttributes.Flags };
+    // Bit 0: in the working set; bits 4-14: the page's Win32 protection.
+    if asked && flags & 1 != 0 {
+        return Some(((flags >> 4) & 0x7ff) as u32);
+    }
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && info.State == MEM_COMMIT).then_some(info.Protect)
 }
 
 /// What the handler does with an access to an armed block, under the
@@ -1319,9 +1476,9 @@ fn take(t: &mut Trap, at: usize, write: bool, who: Who, frame: u64) -> Option<Op
     let &id = t.blocks.get(&(at / BLOCK))?;
     let (open, armed_at, wrote) = {
         let s = t.samples.get(&id)?;
-        (s.open, s.frame, s.wrote)
+        (s.open, s.last, s.wrote)
     };
-    if open {
+    if open > 0 {
         // Opened by another thread since this one faulted.
         return allows(at, write).then_some(None);
     }
@@ -1357,72 +1514,121 @@ fn take(t: &mut Trap, at: usize, write: bool, who: Who, frame: u64) -> Option<Op
     Some(Some(id))
 }
 
-/// Registers the handler, once.
-fn install() {
+const TRAP_FLAG: u32 = 0x100;
+
+/// The trap's handler (and, for a write to a block armed after the trap's
+/// handler had passed it on, the guards' handler calls it:
+/// `crate::watch`). Rules: an access to a block armed and inaccessible now
+/// is the trap's; an access the block's protection allows now is retried,
+/// whatever the lists say (the block was opened since the fault: a step
+/// of another thread's, a copy of ours, the sample's end); anything else
+/// is passed on (a guard's write to a read-only block, the title's own
+/// fault).
+///
+/// # Safety
+/// `info` is the exception being dispatched, as the system passes it.
+pub(crate) unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_SINGLE_STEP, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-    };
-    const TRAP_FLAG: u32 = 0x100;
-    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched and the
-        // faulting thread's context.
-        let (r, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-        if r.ExceptionCode == EXCEPTION_SINGLE_STEP as NTSTATUS {
-            let ids = STEP.with(|s| std::mem::take(&mut *s.borrow_mut()));
-            if ids.is_empty() {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-            context.EFlags &= !TRAP_FLAG;
-            let mut t = trap();
-            for id in ids {
-                if t.samples.get(&id).is_some_and(|s| s.open) {
-                    t.close(id);
-                }
-            }
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+    use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
+    // SAFETY: the system passes the exception being dispatched and the
+    // faulting thread's context.
+    let (r, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if r.ExceptionCode == EXCEPTION_SINGLE_STEP as NTSTATUS {
+        let ids = STEP.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        if ids.is_empty() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let (at, write) = (r.ExceptionInformation[1], r.ExceptionInformation[0] == 1);
-        match state_at(at) {
-            Block::Closed => {}
-            // Opened by another thread since this one faulted (stepping
-            // over a write, a kernel call of ours, the sample's end): the
-            // access goes through if the protection allows it now; if not,
-            // it is a guard's (a write to a read-only block).
-            Block::Open => {
-                return if allows(at, write) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH };
-            }
-            // Not ours: a guard's write, the title's own fault.
-            Block::None => return EXCEPTION_CONTINUE_SEARCH,
-        }
-        let _cost = Cost::start();
-        #[cfg(target_arch = "x86_64")]
-        let who = who(context);
-        #[cfg(not(target_arch = "x86_64"))]
-        let who = Who::Other(u32::MAX);
-        let frame = crate::queue::presented();
+        context.EFlags &= !TRAP_FLAG;
         let mut t = trap();
-        match take(&mut t, at, write, who, frame) {
-            Some(Some(id)) => {
-                STEP.with(|s| s.borrow_mut().push(id));
-                context.EFlags |= TRAP_FLAG;
-                EXCEPTION_CONTINUE_EXECUTION
-            }
-            Some(None) => EXCEPTION_CONTINUE_EXECUTION,
-            None => {
-                drop(t);
-                if allows(at, write) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH }
+        for id in ids {
+            t.close(id);
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let (at, write) = (r.ExceptionInformation[1], r.ExceptionInformation[0] == 1);
+    // Looked at again while the lists and the page say different things
+    // for a moment: another thread is arming, opening or closing the block.
+    for _ in 0..8 {
+        let state = state_at(at);
+        if state == Block::Closed {
+            let _cost = Cost::start();
+            #[cfg(target_arch = "x86_64")]
+            let who = who(context);
+            #[cfg(not(target_arch = "x86_64"))]
+            let who = Who::Other(u32::MAX);
+            let frame = crate::queue::presented();
+            let mut t = trap();
+            match take(&mut t, at, write, who, frame) {
+                Some(Some(id)) => {
+                    STEP.with(|s| s.borrow_mut().push(id));
+                    context.EFlags |= TRAP_FLAG;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                Some(None) => return EXCEPTION_CONTINUE_EXECUTION,
+                // Ended or opened between the look and the lock.
+                None => continue,
             }
         }
+        match page_protection(at) {
+            // Allowed now: the access runs again (opened since it faulted).
+            Some(p) if permits(p, write) => return EXCEPTION_CONTINUE_EXECUTION,
+            // Inaccessible, and the trap's a moment ago (being closed or
+            // armed again by another thread): again, and the fault that
+            // follows is the trap's.
+            Some(p) if p & 0xff == PAGE_NOACCESS && state == Block::Open && retry_again(at) => return EXCEPTION_CONTINUE_EXECUTION,
+            // Inaccessible and not the trap's when looked at: perhaps being
+            // armed now; look again.
+            Some(p) if p & 0xff == PAGE_NOACCESS => {}
+            // A write to a read-only block: a guard's (`crate::watch`),
+            // taken here when the block is the trap's or was lately (the
+            // guards' handler may have run before this one, while the block
+            // was inaccessible); else the guards' handler's.
+            Some(_) if write && state == Block::Open => {
+                if crate::watch::guard_write(at) || retry_again(at) {
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // Uncommitted memory, a guard's write to a block not the trap's,
+            // the title's own fault.
+            _ => return EXCEPTION_CONTINUE_SEARCH,
+        }
+        std::thread::yield_now();
     }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Whether a fault at `at` may run again once more: the trap's lists and
+/// the page's protection say different things for a moment while another
+/// thread changes them, but not for long. Counted per thread and address
+/// within a second; past a million there, the fault is passed on (it would
+/// else spin for good).
+fn retry_again(at: usize) -> bool {
+    std::thread_local! {
+        static LAST: std::cell::Cell<(usize, u64, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    // SAFETY: a plain query.
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    LAST.with(|l| {
+        let (last, since, n) = l.get();
+        let (since, n) = if last == at && now.saturating_sub(since) < 1000 { (since, n + 1) } else { (now, 1) };
+        l.set((at, since, n));
+        n < 1_000_000
+    })
+}
+
+/// Registers the handler, once.
+fn install() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler takes this module's locks only (and the loader's,
     // to name modules) and changes the protection of blocks it armed.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
+
     });
 }
 
@@ -1500,12 +1706,12 @@ fn pct(v: f64) -> String {
 
 /// The shares of `s` as one text.
 fn shares_text(s: &Shares) -> String {
-    let again = if s.again[0] > 0 { s.again_frames as f64 / s.again[0] as f64 } else { 0.0 };
+    let rewrites = if s.rewritten[0] > 0 { s.rewrites as f64 / s.rewritten[0] as f64 } else { 0.0 };
     format!(
-        "{} samples ({:.1} MB put back in them) counted: read by 1/4/16/64 presents {}/{}/{}/{} (by bytes {}/{}/{}/{}; \
-         {} after a write of the title's), written only {}, untouched until we wrote them again {} (after {again:.1} \
-         presents on average), untouched for 64 presents {}, handed to a system call {}; left out: our code first {}, \
-         remapped or freed first {}",
+        "{} samples ({:.1} MB put back in them) counted: read by 1/4/16/64 presents after our last write {}/{}/{}/{} (by \
+         bytes {}/{}/{}/{}; {} after a write of the title's), written only {}, untouched for 64 presents {} (by bytes {}; \
+         {} of the samples rewritten by us meanwhile, {rewrites:.1} times on average), handed to a system call {}; left \
+         out: our code first {}, remapped or freed first {}",
         s.counted(0),
         s.counted(1) as f64 / (1 << 20) as f64,
         pct(s.read_by(0, 0)),
@@ -1518,8 +1724,9 @@ fn shares_text(s: &Shares) -> String {
         pct(s.read_by(3, 1)),
         pct(s.share(s.read_after_write, 0)),
         pct(s.share(s.written_only, 0)),
-        pct(s.share(s.again, 0)),
         pct(s.share(s.expired, 0)),
+        pct(s.share(s.expired, 1)),
+        pct(s.share(s.rewritten, 0)),
         pct(s.share(s.system, 0)),
         s.ours[0],
         s.gone[0],
@@ -1606,7 +1813,7 @@ fn summary(frame: u64) {
             pct(s.read_by(3, 0)),
             pct(s.read_by(0, 0)),
             pct(s.share(s.written_only, 0)),
-            pct(s.share([s.again[0] + s.expired[0], s.again[1] + s.expired[1]], 0)),
+            pct(s.share(s.expired, 0)),
         );
     }
     let mut code: Vec<(Who, [u64; 2])> = sites.into_iter().collect();
@@ -1808,12 +2015,22 @@ mod tests {
         assert_eq!(u32::from_le_bytes(got), 11);
         assert!(trap().blocks.contains_key(&(at(2) / BLOCK)));
         assert_eq!(shares(2).counted(0), 0);
-        // Our next copy-back: untouched until then.
-        before(at(2) + 16, 64);
-        assert_eq!(shares(2).again, [1, 100]);
-        // SAFETY: as above; open again.
+        // Our next copy-back, and our own copy in place: the sample goes on,
+        // counting our write, and stays armed.
+        assert!(trap().rewrote(at(2) / BLOCK, 50, 3));
+        ours(at(2), 8, || {
+            // SAFETY: as above; opened for us.
+            unsafe { p(2).add(1).write_volatile(12) };
+        });
+        assert!(trap().blocks.contains_key(&(at(2) / BLOCK)));
+        assert_eq!(shares(2).counted(0), 0);
+        // The title's read, counted from our last write (the presents
+        // counter of a test stays 0, so in the first bucket).
+        // SAFETY: as above.
         assert_eq!(unsafe { p(2).read_volatile() }, 11);
-        assert_eq!(shares(2).counted(0), 1);
+        let s = shares(2);
+        assert_eq!(s.read[0], [1, 150]);
+        assert_eq!(s.counted(0), 1);
 
         // The guards make the block read-only while it is armed: it stays
         // inaccessible and is read-only once the read went through.
@@ -1851,5 +2068,155 @@ mod tests {
         lock(&TEST_RANGES).retain(|r| r.0 != base);
         // SAFETY: the allocation made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Four threads read and write the eight blocks at `base` while another
+    /// arms them in pairs (as a block and its other address), ends their
+    /// samples (as a system call, a remap), changes their protection (as
+    /// the guards do), notes our writes again and writes them in place (as
+    /// our read-backs do), and another copies them through the kernel (as
+    /// our refreshes and copy-backs do), each copy whole. With `guarded`
+    /// the blocks are view memory under `crate::watch`'s guards, which a
+    /// fifth thread puts back again and again (as refreshes do): writes
+    /// then fault on read-only blocks too, the guards' handler opens them,
+    /// and the two handlers meet. A fault passed on ends the test process.
+    fn stress(base: usize, guarded: bool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        const N: usize = 8;
+        lock(&TEST_RANGES).push((base, N * BLOCK));
+        TEST_TITLE.store(true, Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let random = |seed: &mut u64| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut threads = Vec::new();
+        for t in 0..4u64 {
+            let stop = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut seed = 0x9e37_79b9_7f4a_7c15 ^ (t + 1);
+                let mut n = 0u64;
+                while !stop.load(Relaxed) {
+                    let r = random(&mut seed);
+                    let at = base + (r as usize % N) * BLOCK + ((r >> 20) as usize % (BLOCK / 4)) * 4;
+                    // SAFETY: our own committed blocks; the handlers open
+                    // the armed and the guarded ones.
+                    unsafe {
+                        if r & 1 == 0 {
+                            n += u64::from((at as *const u32).read_volatile());
+                        } else {
+                            (at as *mut u32).write_volatile(r as u32);
+                        }
+                    }
+                }
+                n
+            }));
+        }
+        {
+            let stop = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut seed = 0x1234_5678_9abc_def1u64;
+                while !stop.load(Relaxed) {
+                    let r = random(&mut seed);
+                    let at = base + (r as usize % N) * BLOCK + ((r >> 24) as usize % 64) * 512;
+                    let mut bytes = [0u8; 4096];
+                    if r & 2 == 0 || guarded {
+                        // (A kernel write into a guarded block goes through
+                        // `watch::opened`, not tested here.)
+                        assert!(around(&[(at, 4096)], || crate::host::read_into(at as *const u8, &mut bytes)), "a kernel read failed");
+                    } else {
+                        let bytes = [7u8; 256];
+                        assert!(
+                            around(&[(at, 256)], || crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), 256)),
+                            "a kernel write failed"
+                        );
+                    }
+                }
+                0
+            }));
+        }
+        if guarded {
+            let stop = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    let _ = crate::watch::guard_for_test(base, base + N * BLOCK);
+                    std::thread::yield_now();
+                }
+                0
+            }));
+        }
+        let mut seed = 0x0f0f_1234_5555_aaaau64 ^ u64::from(guarded);
+        let started = std::time::Instant::now();
+        let mut armed = 0;
+        while started.elapsed() < std::time::Duration::from_millis(1500) {
+            let r = random(&mut seed);
+            let block = base / BLOCK + (r as usize % (N / 2)) * 2;
+            match r >> 60 {
+                0..=7 => {
+                    armed += u64::from(trap().arm(&[block, block + 1], class(), (Src::Buffer, base, N * BLOCK), 8, 0));
+                }
+                8..=9 => system(block * BLOCK + 64, 16),
+                10 => gone(block * BLOCK, BLOCK),
+                11 if !guarded => {
+                    let _ = protect((block + (r as usize >> 8 & 1)) * BLOCK, BLOCK, PAGE_READWRITE);
+                }
+                11..=12 => {
+                    let _ = trap().rewrote(block, 8, 0);
+                }
+                _ if guarded => {}
+                _ => ours(block * BLOCK, 256, || {
+                    // SAFETY: as above; opened for us.
+                    unsafe { ((block * BLOCK) as *mut u32).write_volatile(5) };
+                }),
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, Relaxed);
+        for t in threads {
+            t.join().expect("a thread of the test panicked");
+        }
+        gone(base, N * BLOCK);
+        assert!(armed > 100, "only {armed} samples armed");
+        for b in 0..N {
+            let p = protection_of(base / BLOCK + b).map(|p| p & 0xff);
+            assert!(p.is_some_and(|p| p != PAGE_NOACCESS), "block {b} left closed: {p:?}");
+        }
+        lock(&TEST_RANGES).retain(|r| r.0 != base);
+    }
+
+    /// No fault escapes on private memory.
+    #[test]
+    fn no_fault_escapes_while_blocks_are_armed_and_opened_on_other_threads() {
+        const N: usize = 8;
+        // SAFETY: a plain allocation of eight blocks, freed at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), N * BLOCK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        stress(base, false);
+        // SAFETY: the allocation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// No fault escapes on guarded view memory, where the guards' handler
+    /// and the trap's take turns (run speed-s2-census lost the title to two
+    /// write faults passed on between them).
+    #[test]
+    fn no_fault_escapes_where_the_guards_take_writes_too() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        const N: usize = 8;
+        // SAFETY: a pagefile section of eight blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (N * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        stress(view, true);
+        // The guards forget the view before it goes (`crate::watch`'s tests).
+        crate::watch::title_memory_remapped(view, N * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     }
 }

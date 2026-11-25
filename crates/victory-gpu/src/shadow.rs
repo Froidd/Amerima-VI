@@ -1504,10 +1504,6 @@ fn put_back(copy: &Shadow, at: usize, merged: &[u8], read: &[u8]) -> usize {
     let end = runs.last().map_or(first, |r| r.0 + r.1);
     #[cfg(feature = "diagnostics")]
     let census = crate::census::on();
-    #[cfg(feature = "diagnostics")]
-    if census {
-        crate::census::before(at + first, end - first);
-    }
     crate::watch::opened(at + first, end - first, || {
         let mut all = true;
         for &(r, n) in &runs {
@@ -2226,10 +2222,6 @@ impl Shadow {
             let n = last + 1 - first;
             #[cfg(feature = "diagnostics")]
             let census = crate::census::on();
-            #[cfg(feature = "diagnostics")]
-            if census {
-                crate::census::before(a + first, n);
-            }
             crate::watch::writing(a + first, n);
             crate::host::write_mapped((a + first) as *mut u8, host[first..].as_ptr(), n);
             #[cfg(feature = "diagnostics")]
