@@ -109,6 +109,16 @@ stops only the title it started.
   (`VICTORY_DATA_DIR`); the run writes it again.
 - `VICTORY_SHADER_LOOP_LIMIT=32` for long runs: others report device
   removal without it on some cards. It is part of the shader cache key.
+- **The smaller console's profile**: `VICTORY_CONSOLE=series-s` (read by
+  `victory run` when `--console` is not given; default `series-x`). The
+  title then renders at a lower internal resolution with lighter settings.
+  It works only with the known build's code patches (`victory-game`,
+  `KNOWN_BUILDS`; the log's `title patch` lines): both functions that pick
+  the upscaler return the title's own, as on a Series X, where it would pick
+  FSR 4, whose frames are black here (fxceless/victory-fork#798).
+  `VICTORY_TITLE_PATCHES=0` leaves the patches out. The profile may ask for
+  programs a Series X run never did: precompile from its own
+  `shader-requests` after a first run.
 
 ### Shader cache
 

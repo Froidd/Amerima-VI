@@ -98,9 +98,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without
+        /// it, `VICTORY_CONSOLE` (`series-x` or `series-s`), else series-x.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -125,10 +126,22 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
+}
+
+/// The console for a run without `--console`: `VICTORY_CONSOLE`
+/// (`series-x` or `series-s`, as the option takes), so the run script's
+/// command line need not change to pick the profile; Series X when unset or
+/// empty. Anything else is an error, not a silent Series X.
+fn console_from_env(value: Option<&str>) -> Result<Console> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(Console::SeriesX),
+        Some(v) => Console::from_str(v, true)
+            .map_err(|_| anyhow::anyhow!("VICTORY_CONSOLE={v}: expected series-x or series-s")),
+    }
 }
 
 fn main() -> Result<()> {
@@ -180,7 +193,13 @@ fn main() -> Result<()> {
             execute,
             console,
             title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+        } => {
+            let console = match console {
+                Some(c) => c,
+                None => console_from_env(std::env::var("VICTORY_CONSOLE").ok().as_deref())?,
+            };
+            run::run(&exe, unimplemented, strict, execute, console)
+        }
         Command::Precompile { jobs } => precompile(jobs),
         Command::Config => show_config(),
     }
@@ -269,5 +288,26 @@ mod tests {
         assert_eq!(zero.kind(), clap::error::ErrorKind::ValueValidation);
         assert_eq!(jobs(&["--jobs", "1"]).unwrap(), Some(1));
         assert_eq!(jobs(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn console_comes_from_the_option_then_the_environment() {
+        let console = |args: &[&str]| {
+            let all = [&["victory", "run", "title.exe"][..], args].concat();
+            match Cli::try_parse_from(all).unwrap().command {
+                Command::Run { console, .. } => console,
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(console(&[]), None);
+        assert_eq!(console(&["--console", "series-s"]), Some(Console::SeriesS));
+        assert_eq!(console_from_env(None).unwrap(), Console::SeriesX);
+        assert_eq!(console_from_env(Some(" ")).unwrap(), Console::SeriesX);
+        let s = console_from_env(Some("series-s")).unwrap();
+        assert_eq!(s, Console::SeriesS);
+        let x = console_from_env(Some("Series-X")).unwrap();
+        assert_eq!(x, Console::SeriesX);
+        assert!(console_from_env(Some("series_s")).is_err());
+        assert!(console_from_env(Some("one")).is_err());
     }
 }
