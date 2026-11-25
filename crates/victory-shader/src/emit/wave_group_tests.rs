@@ -27,6 +27,7 @@ const S_WAITCNT_LGKM0: u32 = 0xBF8C_C07F;
 const S_CBRANCH_EXECZ: u32 = 0xBF88_0000;
 const S_CBRANCH_EXECNZ: u32 = 0xBF89_0000;
 const S_BRANCH: u32 = 0xBF82_0000;
+const S_CBRANCH_SCC1: u32 = 0xBF85_0000;
 
 /// An inline integer constant (0..=64) as a source operand.
 const fn int(n: u16) -> u16 {
@@ -93,6 +94,7 @@ const S_MOV_B32: u32 = 0x03;
 const S_MOV_B64: u32 = 0x04;
 const S_AND_SAVEEXEC_B64: u32 = 0x24;
 const S_ADD_U32: u32 = 0x00;
+const S_AND_B32: u32 = 0x0E;
 const S_AND_B64: u32 = 0x0F;
 const S_LSHL_B32: u32 = 0x1E;
 const DS_WRITE_B32: u32 = 0x0D;
@@ -534,6 +536,69 @@ fn a_branch_on_a_scalar_from_the_lanes_parts_the_console_waves_of_a_group() {
     }
 }
 
+
+/// A loop each lane leaves on its own, with two ways round (a branch on a scalar, then a plain
+/// jump), and an exchange through LDS after it: two 64-thread light programs of the first
+/// room have such a loop (`55679a0547649d0b` at 0x1dd0). Thread t goes round l(t) = (t & 3) +
+/// 1 + (t >> 5) times adding t to its sum, then writes the sum to LDS dword t, reads dword
+/// t ^ 32 and stores that.
+/// The branch back tests the iteration limit where it stands; the jump had no exit to take
+/// and left the program, so the barrier of the exchange was not proved to be reached by every
+/// thread, every form with barriers was refused and the programs kept 64-lane waves, which
+/// the host refuses. The exit both ways round pass now tests the limit for the jump
+/// ([`super::lower::limit`]).
+#[test]
+fn a_loop_with_a_jump_and_a_branch_back_is_left_at_the_limit_by_its_own_exit() {
+    let mut a = Asm::default();
+    a.op(&[
+        vop2(V_LSHLREV_B32, 1, int(2), 0), // v1 = 4 t
+        vop2(V_AND_B32, 5, int(3), 0),
+        vop2(V_LSHRREV_B32, 6, int(5), 0),
+        vop2(V_ADD_NC_U32, 5, vgpr(5), 6),
+        vop2(V_ADD_NC_U32, 5, int(1), 5), // v5 = l(t)
+        vop1(V_MOV_B32, 2, int(0)),       // v2 = the sum
+        vop2(V_XOR_B32, 8, int(32), 0),
+        vop2(V_LSHLREV_B32, 8, int(2), 8), // v8 = 4 (t ^ 32)
+        sop1(S_MOV_B32, 20, int(0)),       // s20 = i
+        sop1(S_MOV_B64, 14, EXEC),
+    ])
+    .label("loop")
+    .op(&[
+        sop2(S_ADD_U32, 20, 20, int(1)),
+        vop2(V_ADD_NC_U32, 2, vgpr(2), 0),
+        vopc(V_CMP_LT_U32, 20, 5),
+        sop2(S_AND_B64, EXEC, EXEC, VCC),
+    ])
+    .branch(S_CBRANCH_EXECZ, "done")
+    .op(&[sop2(S_AND_B32, 22, 20, int(1))])
+    .branch(S_CBRANCH_SCC1, "loop")
+    .branch(S_BRANCH, "loop")
+    .label("done")
+    .op(&[sop1(S_MOV_B64, EXEC, 14)])
+    .op(&ds(DS_WRITE_B32, 0, 1, 2))
+    .op(&ds(DS_READ_B32, 10, 8, 0))
+    .op(&[S_WAITCNT_LGKM0])
+    .op(&store_at(10, 1));
+    let native = native(&a.finish(), 64, 512);
+    let (p, _, _, _) = stages(&native);
+    let last = |name: &str| p.blocks.iter().any(|b| b.insts.last().is_some_and(|i| i.name() == name));
+    assert!(last("s_branch") && last("s_cbranch_scc1"), "a jump and a branch back");
+    super::bitcode::converge::ask();
+    let (shader, wave) = translated(&native).expect("translates");
+    assert_eq!(wave, Some(32));
+    assert_eq!(super::bitcode::converge::take(), Some(Ok(())), "every thread reaches the barriers alike");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = on_the_card(&shader, [0, 0], 64) else { return };
+    for t in 0..64u32 {
+        let o = t ^ 32;
+        assert_eq!(got[t as usize], ((o & 3) + 1 + (o >> 5)) * o, "thread {t}");
+    }
+    eprintln!("ran on the hardware device: the loop with two ways round, every thread's value");
+}
 
 /// The loop of [`loop_with_lds`] closed by a plain jump, its test leaving it in the middle:
 /// the iteration limit is tested at that exit ([`super::lower::limit`]), so a thread held at
