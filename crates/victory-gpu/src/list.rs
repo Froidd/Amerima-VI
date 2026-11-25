@@ -221,8 +221,18 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
+///
+/// 512 lists (128 before; the memory cap is as before): with submissions
+/// sent ahead of the card (the relay, on by default here) the title has its
+/// lists back at once and resets them while the flights of the frame
+/// before are still in the air, so more than 128 are out at a time and the
+/// rest were made and thrown away every frame. After fxceless/victory-fork
+/// commit f85101b6 (fxceless: 80 host lists made and as many freed a
+/// frame, 8 ms to make on the thread that submits) and #868 (Chipsraine,
+/// on an RTX 5080: about 7,400 graphics-kernel allocations and 28,000 DMA
+/// packets per 20 s with 128, about 1,200 and 4,500 with 512).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (128, 256 << 20);
+const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
