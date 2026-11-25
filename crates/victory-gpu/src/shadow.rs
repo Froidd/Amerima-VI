@@ -497,7 +497,7 @@ mod card_tests {
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
 /// beside the submitting thread and outside the submission lock
-/// (`VICTORY_RELAY=1` or `2`; off by default; not with kept snapshots,
+/// ([`relay_level`] above 0, the default; not with kept snapshots,
 /// [`keeps`]). `crate::host::relay` says what it does; here it changes
 /// what a copy keeps:
 ///
@@ -513,7 +513,32 @@ mod card_tests {
 ///   had not received from bytes the card wrote.
 pub(crate) fn relay() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").is_ok_and(|v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| relay_level() > 0 && !keeps())
+}
+
+/// The relay's stage, from `VICTORY_RELAY`: `0` turns it off (and with it
+/// the sending ahead it turns on, `crate::host::late`, unless
+/// `VICTORY_LATE_WAIT` says a stage), `1` is its first stage, `2` its
+/// second (`crate::host::relay`), which is also what any other value and
+/// no value give (after fxceless/victory-fork#187; measurements in
+/// `ROADMAP.md`, S-3). Unset, it is 0 with title memory in place at
+/// level 2 (`VICTORY_INPLACE=2`), which assumes every submission is
+/// waited for (`crate::inplace::level`).
+pub(crate) fn relay_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_RELAY").ok() {
+        None if crate::inplace::level() >= 2 => 0,
+        value => relay_level_of(value.as_deref()),
+    })
+}
+
+/// [`relay_level`] for a value of `VICTORY_RELAY` (`None`: unset).
+fn relay_level_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    }
 }
 
 /// The submission being prepared (its number among those started): what
@@ -634,7 +659,18 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, merge_piece, outside, relay_level_of};
+
+    /// The relay is at its second stage unless `VICTORY_RELAY` says 0 or 1.
+    #[test]
+    fn the_relay_is_at_stage_two_unless_told_otherwise() {
+        assert_eq!(relay_level_of(None), 2);
+        assert_eq!(relay_level_of(Some("2")), 2);
+        assert_eq!(relay_level_of(Some("1")), 1);
+        assert_eq!(relay_level_of(Some("0")), 0);
+        assert_eq!(relay_level_of(Some(" 0 ")), 0);
+        assert_eq!(relay_level_of(Some("")), 2);
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -1363,6 +1399,13 @@ mod wide_tests {
 static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// [`MERGED`], taken.
+/// Since the last frame-rate line: why [`Shadow::merge_under_writes`] left
+/// the title's bytes to a settle: the memory is not write-watched, nothing
+/// could say what the title wrote, a copy in the card's memory had more
+/// changed runs than were left to send up (and the runs it had, summed),
+/// a snapshot was missing.
+pub(crate) static MERGE_REFUSED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
@@ -1394,9 +1437,108 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The blocks of [`PUT_GAP`] bytes (from the start) where `now` differs
+/// from `was`, as runs (offset, bytes) of blocks that follow one another;
+/// where that leaves more than [`PUT_MOST`] runs, joined across gaps eight
+/// times as wide, and so on. Blocks, not bytes: compared a block at a time
+/// the search costs little next to the write (byte by byte it was 30-60 us
+/// a piece where shaders changed much of it).
+fn put_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let changed: Vec<(usize, usize)> = (0..n)
+        .step_by(PUT_GAP)
+        .map(|at| (at, PUT_GAP.min(n - at)))
+        .filter(|&(at, len)| now[at..at + len] != was[at..at + len])
+        .collect();
+    let mut gap = 1;
+    loop {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &(at, len) in &changed {
+            match runs.last_mut() {
+                Some(last) if at - (last.0 + last.1) < gap => last.1 = at + len - last.0,
+                _ => runs.push((at, len)),
+            }
+        }
+        if runs.len() <= PUT_MOST || gap > n {
+            return runs;
+        }
+        gap = gap.max(PUT_GAP) * 8;
+    }
+}
+
+/// The block [`put_back`] writes whole if a byte of it changed: a title
+/// write that lands in the other bytes of such a block, in the
+/// microseconds between our read and our write, is not known to happen.
+const PUT_GAP: usize = 64;
+
+/// The most writes [`put_back`] makes for one piece: a write through the
+/// kernel costs a microsecond or more whatever its size, and pieces where
+/// shaders changed bytes here and there made thousands of them a frame
+/// (run speed-cpu-m4-norelay: copying back 37 to 76 ms a frame with one
+/// write per run). Past it the runs are joined over wider gaps, which
+/// brings back a little of the window this closes.
+const PUT_MOST: usize = 4;
+
+/// Puts what a merge changed into title memory at `at`: `merged` is the
+/// title's bytes there as read (`read`) with the shaders' bytes put in.
+/// Only the bytes the merge changed are written ([`put_runs`]), with the
+/// guards held open for the whole span (`crate::watch::opened`). Returns
+/// the bytes written.
+///
+/// The merges wrote the whole stretch from the first byte the shaders
+/// changed to the last, title bytes between them included: what the
+/// title's threads wrote there between our read and our write was undone.
+/// With the copy-back on its own thread (`crate::host::relay`), which runs
+/// while the title runs, that was often: in run speed-cpu-m2 the title
+/// named physical page 0 in 232 DirectStorage requests (3 without the
+/// relay), its page lists' entries undone (fxceless/victory-fork#690 found
+/// the same with synthetic data).
+fn put_back(at: usize, merged: &[u8], read: &[u8]) -> usize {
+    let runs = put_runs(merged, read);
+    let Some(&(first, _)) = runs.first() else {
+        return 0;
+    };
+    let end = runs.last().map_or(first, |r| r.0 + r.1);
+    crate::watch::opened(at + first, end - first, || {
+        let mut all = true;
+        for &(r, n) in &runs {
+            all &= crate::host::write_mapped((at + r) as *mut u8, merged[r..].as_ptr(), n);
+        }
+        all
+    });
+    runs.iter().map(|r| r.1).sum()
+}
+
 #[cfg(test)]
 mod merge_tests {
-    use super::changed_runs;
+    use super::{PUT_GAP, changed_runs, put_runs};
+
+    /// Runs closer than the gap are written as one; farther ones apart, and
+    /// nothing outside the changed bytes' span is written.
+    #[test]
+    fn put_runs_join_only_close_runs() {
+        let was = vec![0u8; 1000];
+        let mut now = was.clone();
+        now[10] = 1;
+        now[PUT_GAP + 3] = 1;
+        now[500] = 1;
+        // Blocks 0 and 1 follow one another; 500 lies in block 7.
+        assert_eq!(put_runs(&now, &was), [(0, 2 * PUT_GAP), (7 * PUT_GAP, PUT_GAP)]);
+        assert!(put_runs(&was, &was).is_empty());
+        // The last block is cut to the slice.
+        now[999] = 1;
+        assert_eq!(put_runs(&now, &was).last(), Some(&(15 * PUT_GAP, 1000 - 15 * PUT_GAP)));
+        // Many runs far apart: a few writes that hold every changed byte.
+        let mut scattered = was.clone();
+        for at in (0..1000).step_by(97) {
+            scattered[at] = 1;
+        }
+        let runs = put_runs(&scattered, &was);
+        assert!(runs.len() <= super::PUT_MOST, "{runs:?}");
+        for at in (0..1000).step_by(97) {
+            assert!(runs.iter().any(|&(a, n)| a <= at && at < a + n), "{at}");
+        }
+    }
 
     /// The runs hold exactly the bytes that differ: putting them into the
     /// old bytes gives the new ones, and no run holds an equal byte.
@@ -1969,6 +2111,7 @@ impl Shadow {
                 self.changed(at, at + n);
             }
             let mut title = vec![0u8; PIECE];
+            let mut read = Vec::with_capacity(PIECE);
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
@@ -1995,6 +2138,8 @@ impl Shadow {
                 // before the submission, else the title's. (With the two
                 // searches above this was 44 ms a frame for 970 pieces.)
                 let mut differs = 0u8;
+                read.clear();
+                read.extend_from_slice(title);
                 for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
                     let gpu = if *h != *o { 0xffu8 } else { 0 };
                     let merged = (*t & !gpu) | (*h & gpu);
@@ -2003,9 +2148,7 @@ impl Shadow {
                     *h = merged;
                 }
                 if differs != 0 {
-                    crate::watch::writing(start + at, n);
-                    crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                    written += n;
+                    written += put_back(start + at, title, &read);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -2143,12 +2286,11 @@ impl Shadow {
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
+        let read = title.clone();
         if !merge_piece(now, held, title) {
             return 0;
         }
-        crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        n
+        put_back(start + at, title, &read)
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -2357,6 +2499,7 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            MERGE_REFUSED[0].fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let base = start / PAGE;
@@ -2369,6 +2512,7 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                MERGE_REFUSED[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
             let stale: Vec<usize> = {
@@ -2408,6 +2552,8 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
+                        MERGE_REFUSED[2].fetch_add(1, Ordering::Relaxed);
+                        MERGE_REFUSED[4].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         return true;
                     }
                     *runs_left -= runs.len();
@@ -2419,6 +2565,7 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
+                        MERGE_REFUSED[3].fetch_add(1, Ordering::Relaxed);
                         return true;
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
@@ -2725,6 +2872,7 @@ impl Shadow {
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
+            let read = title.clone();
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
             let mut differs = 0u8;
@@ -2736,9 +2884,7 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                crate::watch::writing(start + at, n);
-                crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                written = n;
+                written = put_back(start + at, title, &read);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -2801,6 +2947,7 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
+        let read = title.clone();
         let mut changed = false;
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
@@ -2811,9 +2958,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        n
+        put_back(start + at, title, &read)
     }
 }
 

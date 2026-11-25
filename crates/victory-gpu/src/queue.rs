@@ -44,8 +44,9 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence (its address) to reach the value;
+    /// since when (`crate::host::now_us`).
+    Wait(usize, u64, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -330,16 +331,18 @@ pub(crate) fn release_held(force: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !forcing && crate::fence::completed(fence as This) < value =>
-                    {
+                    Some(&Held::Wait(fence, value, _)) if !forcing && !fence_met(fence, value) => {
                         break;
                     }
                     Some(Held::Value(wait)) if !forcing && !value_met(wait) => break,
                     Some(_) => {}
                 }
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(_, _, since) => {
+                        let us = crate::host::now_us().saturating_sub(since);
+                        HELD_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                        HELD_WAITS[1].fetch_add(us, Ordering::Relaxed);
+                    }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -440,6 +443,18 @@ pub(crate) fn release_held(force: bool) {
 fn value_met(wait: &crate::list::ValueWait) -> bool {
     wait.met() || (crate::host::late() && crate::host::late_met(wait))
 }
+
+/// Whether a queue may pass a wait for `fence` to reach `value`.
+#[cfg(windows)]
+fn fence_met(fence: usize, value: u64) -> bool {
+    crate::fence::completed(fence as This) >= value
+}
+
+/// Since the last frame-rate line: fence waits a queue held work behind,
+/// and the microseconds they held it (until the fence got there or a
+/// present forced it).
+#[cfg(windows)]
+pub(crate) static HELD_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn queue<'a>(this: This) -> &'a Queue {
     // SAFETY: called from queue methods only.
@@ -666,7 +681,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(fence as usize, value, crate::host::now_us()));
             }
             behind
         };
