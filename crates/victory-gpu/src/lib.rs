@@ -17,6 +17,8 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(test, windows))]
+mod card_bench;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
