@@ -855,6 +855,19 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     list.defer_texture(staging);
 }
 
+/// The part of a staging buffer `data` that subresource bytes from `offset`
+/// may take: `padded_bytes` (every row at its pitch), cut at the buffer's
+/// end. GetCopyableFootprints leaves the last row's padding out of the
+/// size it asks for, so a slice of every row at its pitch ran up to a
+/// pitch past the buffer (undefined behaviour; a write there lands in
+/// other memory); the detiler writes no byte past the last row's texels.
+/// After fxceless/victory-fork#989 (gmankab) and #408 (AscilCH).
+fn staging_subresource(data: &mut [u8], offset: u64, padded_bytes: usize) -> Option<&mut [u8]> {
+    let offset = usize::try_from(offset).ok()?;
+    let end = offset.saturating_add(padded_bytes).min(data.len());
+    data.get_mut(offset..end)
+}
+
 impl Staging {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
@@ -1073,19 +1086,19 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // SAFETY: the mapped staging buffer holds at least `bytes` (what
+        // GetCopyableFootprints asked for); only the staging refresh writes it.
+        let data = unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes as usize) };
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
-            let len = pitch * rows as usize * f.Depth as usize;
-            // SAFETY: the subresource's part of the mapped staging buffer.
-            let linear = unsafe {
-                std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+            let depth_pitch = pitch * rows as usize;
+            let Some(linear) = staging_subresource(data, footprint.Offset, depth_pitch.saturating_mul(f.Depth as usize)) else {
+                tracing::warn!(mip, slice, "a texture footprint starts beyond its staging buffer");
+                return;
             };
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
+            if let Err(e) = self.layout.detile(tiled, mip, slice, linear, pitch, depth_pitch) {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
@@ -1603,5 +1616,23 @@ mod pool_tests {
         let pooled = pooled.elapsed();
         eprintln!("{N} staging buffers of {} KiB: made and released {made:?}, from the pool {pooled:?}", SIZE >> 10);
         assert!(pooled * 5 < made, "made {made:?}, pooled {pooled:?}");
+    }
+}
+
+#[cfg(test)]
+mod staging_bounds_tests {
+    use super::staging_subresource;
+
+    /// The last subresource's slice ends with the buffer, not a pitch past
+    /// it; a footprint past the buffer has none (fxceless/victory-fork#989).
+    #[test]
+    fn final_staging_row_does_not_include_unallocated_padding() {
+        let mut data = [0xff; 48];
+        let last = staging_subresource(&mut data, 16, 256).unwrap();
+        assert_eq!(last.len(), 32);
+        last.fill(0);
+        assert_eq!(&data[..16], &[0xff; 16]);
+        assert_eq!(&data[16..], &[0; 32]);
+        assert!(staging_subresource(&mut data, 49, 256).is_none());
     }
 }
