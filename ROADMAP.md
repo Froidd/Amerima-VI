@@ -292,6 +292,17 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | T-7 | **Fork main after 9376fd6 and its pull requests after #815** (triage of 2026-11-25, table 3 outside the tree), each re-derived against ours with a test | carried pieces in a batched run, no worse | doing (fork3): the relay's fetch on the copy queue beside a later flight: the pieces it brought down are fetched again at that flight's landing whatever its compare says (fork f85101b6; before, a flight that left a piece as the one before it had left it flagged nothing, and title memory kept the bytes the fetch had caught half written; `VICTORY_RELAY_REFETCH=0` back); a draw record of 2^23 vertices an instance or more runs empty (fork f85101b6: its window check found a list drawing 90 records of 2^24 from a window, which charges a record once, in the runs that lost the device; windows are on by default here; `VICTORY_INDIRECT_MOST_DRAW=0` back); a copy between two title textures that share one host texture (a copy onto itself, which the host does not allow) left out and counted, a box moved within one subresource counted apart as lost (fork a2537066: 402 in five minutes there; `VICTORY_SELF_COPY=1` back); the process opts out of the system's efficiency mode, as of its timer throttling (fork a2537066; `VICTORY_EFFICIENCY_MODE=1` back) |
 | T-6 | `victory-gpu`'s tests died now and then with `STATUS_ACCESS_VIOLATION` under `cargo test --workspace`, and two guard tests of `watch.rs` failed about 1 run in 8 | 200 runs of the test binary, six at once, clean | done (2026-11-25): both were the tests' own. The crash was the software adapter (`d3d10warp.dll`, its thread pool) reading freed memory when one test released its objects while another's queue ran on the one WARP device: the WARP tests now take the device in turn (`inplace::tests::warp`). The guard tests forgot their views after unmapping them, so another test's view mapped at the freed address lost its guards: forgotten first now. Six copies of the binary at once: 11 of 240 runs crashed before, 0 of 240 after; the `watch` tests alone 24 of 240 failed before, 0 of 240 after. The test binary prints the faulting address, thread and backtrace of an unhandled exception (`crash_tests.rs`). Not the title's: its clamp and device live as long as the host, and it uses WARP only with `VICTORY_D3D12_WARP` |
 
+### From upstream VIctory (triage of 2026-11-25)
+
+Upstream's main (ffe310e + 319 commits) and its 1,121 open pull requests,
+triaged against this tree: `C:\Users\connor\victory-data\upstream-pr-triage.tsv`
+outside the repository (verdict per PR). Carried on branch `upstream-prs`,
+one commit per PR, each re-derived with a test:
+
+| ID | Task | Done when | Status |
+|---|---|---|---|
+| U-1 | **Input at a few frames a second.** The title reads pad and keyboard once a frame with `GetCurrentReading`; a tap between two frames was lost, and a walk over a frame's readings ran past the 32 kept. Carried: 256 readings kept (upstream #2218), held keys in press order (#927), taps latched until a current read has seen them (#2230, opt-in `VICTORY_INPUT_LATCH=1`; measured by its author in the world on an RTX 5080 at 306 ms a frame, 39 taps kept in 40 s) | taps register in play at the world's frame rate | code done, tests only; not run in the title here |
+
 ### Later
 
 Character control and the HUD over the real picture, audio in the world,
