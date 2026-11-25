@@ -325,17 +325,25 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards know (its first block guarded by us or noted
+    // absent) is not write-watched: the kernel is not asked, only to fail
+    // (some 2,500 refreshes of such copies a frame asked it first).
+    let known_view = guarded && known_view(first * PAGE);
+    if known_view {
+        GUARD_PARTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
+    let failed = known_view
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -374,6 +382,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Since the last frame-rate line, of [`guard`]: calls, those that found
+/// every block of the range clean, microseconds looking at the range,
+/// microseconds guarding blocks again; and askings of the kernel left out
+/// for view memory the guards know ([`writes`]).
+pub(crate) static GUARD_PARTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether the block at `at` is view memory the guards know: guarded by
+/// us, or noted absent (an unmapped block of a view's placeholder).
+fn known_view(at: usize) -> bool {
+    let g = guards();
+    g.protected.contains(&(at / BLOCK)) || g.absent.contains(&(at / BLOCK))
+}
 
 struct Guards {
     /// Blocks we made read-only.
@@ -425,11 +446,17 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
+    let looking = std::time::Instant::now();
+    GUARD_PARTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
+        GUARD_PARTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GUARD_PARTS[2].fetch_add(looking.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         return Some(written);
     }
+    let protecting = std::time::Instant::now();
+    GUARD_PARTS[2].fetch_add((protecting - looking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -463,6 +490,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             protect(&mut g, from, block);
         }
     }
+    GUARD_PARTS[3].fetch_add(protecting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     Some(written)
 }
 

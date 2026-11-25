@@ -2051,6 +2051,14 @@ fn phases_line(frames: f64) {
         names.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", us[from + i])).collect::<Vec<_>>().join(", ")
     };
     let [copies, textures, written, ours] = [0, 1, 2, 3].map(|i| STEP_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    let [calls, clean, looking, protecting, skipped] =
+        [0, 1, 2, 3, 4].map(|i| crate::watch::GUARD_PARTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "guards of view memory per frame: {calls:.0} ranges looked at, {clean:.0} of them all clean, {:.1} ms looking, {:.1} ms \
+         guarding again; {skipped:.0} askings of the kernel left out for view memory",
+        looking / 1e3,
+        protecting / 1e3
+    );
     tracing::info!(
         "inside submissions per frame, ms: waited for: {}; sent ahead: {}; the steps by kind: copies and refreshes {copies:.1}, \
          textures {textures:.1}, shader-written ranges {written:.1}, steps of ours {ours:.1}",
@@ -2735,9 +2743,13 @@ fn late_line(frames: f64) {
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        let [unwatched, unknown, many, snapshot, many_runs] =
+            [0, 1, 2, 3, 4].map(|i| crate::shadow::MERGE_REFUSED[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; left to a settle: {unwatched:.1} not write-watched, {unknown:.1} not known \
+             what the title wrote, {many:.1} copies in the card's memory with more changed runs than left to send ({many_runs:.0} \
+             runs), {snapshot:.1} without a snapshot",
             bytes / (1 << 20) as f64
         );
     }
