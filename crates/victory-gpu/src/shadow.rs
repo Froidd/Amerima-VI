@@ -1394,9 +1394,70 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// The runs of [`changed_runs`] joined where fewer than [`PUT_GAP`] equal
+/// bytes lie between them.
+fn put_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, n) in changed_runs(now, was) {
+        match runs.last_mut() {
+            Some(last) if at - (last.0 + last.1) < PUT_GAP => last.1 = at + n - last.0,
+            _ => runs.push((at, n)),
+        }
+    }
+    runs
+}
+
+/// Equal bytes between two changed runs below which [`put_back`] writes
+/// them as one: a write through the kernel costs about a microsecond
+/// whatever its size, and a title write that lands in so few bytes between
+/// two the shaders changed, in the microseconds between our read and our
+/// write, is not known to happen.
+const PUT_GAP: usize = 64;
+
+/// Puts what a merge changed into title memory at `at`: `merged` is the
+/// title's bytes there as read (`read`) with the shaders' bytes put in.
+/// Only the bytes the merge changed are written ([`put_runs`]), with the
+/// guards held open for the whole span (`crate::watch::opened`). Returns
+/// the bytes written.
+///
+/// The merges wrote the whole stretch from the first byte the shaders
+/// changed to the last, title bytes between them included: what the
+/// title's threads wrote there between our read and our write was undone.
+/// With the copy-back on its own thread (`crate::host::relay`), which runs
+/// while the title runs, that was often: in run speed-cpu-m2 the title
+/// named physical page 0 in 232 DirectStorage requests (3 without the
+/// relay), its page lists' entries undone (fxceless/victory-fork#690 found
+/// the same with synthetic data).
+fn put_back(at: usize, merged: &[u8], read: &[u8]) -> usize {
+    let runs = put_runs(merged, read);
+    let Some(&(first, _)) = runs.first() else {
+        return 0;
+    };
+    let end = runs.last().map_or(first, |r| r.0 + r.1);
+    crate::watch::opened(at + first, end - first, || {
+        for &(r, n) in &runs {
+            crate::host::write_mapped((at + r) as *mut u8, merged[r..].as_ptr(), n);
+        }
+    });
+    runs.iter().map(|r| r.1).sum()
+}
+
 #[cfg(test)]
 mod merge_tests {
-    use super::changed_runs;
+    use super::{PUT_GAP, changed_runs, put_runs};
+
+    /// Runs closer than the gap are written as one; farther ones apart, and
+    /// nothing outside the changed bytes' span is written.
+    #[test]
+    fn put_runs_join_only_close_runs() {
+        let was = vec![0u8; 1000];
+        let mut now = was.clone();
+        now[10] = 1;
+        now[10 + PUT_GAP - 1] = 1;
+        now[500] = 1;
+        assert_eq!(put_runs(&now, &was), [(10, PUT_GAP), (500, 1)]);
+        assert!(put_runs(&was, &was).is_empty());
+    }
 
     /// The runs hold exactly the bytes that differ: putting them into the
     /// old bytes gives the new ones, and no run holds an equal byte.
@@ -1963,6 +2024,7 @@ impl Shadow {
                 self.changed(at, at + n);
             }
             let mut title = vec![0u8; PIECE];
+            let mut read = Vec::with_capacity(PIECE);
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
@@ -1989,6 +2051,8 @@ impl Shadow {
                 // before the submission, else the title's. (With the two
                 // searches above this was 44 ms a frame for 970 pieces.)
                 let mut differs = 0u8;
+                read.clear();
+                read.extend_from_slice(title);
                 for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
                     let gpu = if *h != *o { 0xffu8 } else { 0 };
                     let merged = (*t & !gpu) | (*h & gpu);
@@ -1997,9 +2061,7 @@ impl Shadow {
                     *h = merged;
                 }
                 if differs != 0 {
-                    crate::watch::writing(start + at, n);
-                    crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                    written += n;
+                    written += put_back(start + at, title, &read);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -2083,12 +2145,11 @@ impl Shadow {
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
         }
+        let read = title.clone();
         if !merge_piece(now, held, title) {
             return 0;
         }
-        crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        n
+        put_back(start + at, title, &read)
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -2665,6 +2726,7 @@ impl Shadow {
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
+            let read = title.clone();
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
             let mut differs = 0u8;
@@ -2676,9 +2738,7 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                crate::watch::writing(start + at, n);
-                crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-                written = n;
+                written = put_back(start + at, title, &read);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -2741,6 +2801,7 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
+        let read = title.clone();
         let mut changed = false;
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
@@ -2751,9 +2812,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        n
+        put_back(start + at, title, &read)
     }
 }
 

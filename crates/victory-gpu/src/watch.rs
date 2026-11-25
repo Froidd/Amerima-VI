@@ -683,6 +683,29 @@ pub fn writing(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
 }
 
+/// Runs `write`, a write of ours into title memory `[at, at + len)` through
+/// the kernel (what shaders wrote, put back; a title buffer copy done at
+/// submission), with the range's guarded blocks opened first and the
+/// guards' lock held until it is done, so that no refresh on another thread
+/// guards a block again in between.
+///
+/// [`writing`] and the write one after the other left that gap. With the
+/// copy-back on a thread of its own (`crate::host::relay`), beside the
+/// submitting thread that guards blocks as it refreshes copies (and the
+/// title's threads that refresh textures), a block guarded again before the
+/// write made the kernel refuse it, silently (`crate::host::write_mapped`
+/// leaves out what it cannot write): what the shaders wrote was lost
+/// (fxceless/victory-fork#690 describes the same gap).
+pub(crate) fn opened<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
+    let done = {
+        let mut g = guards();
+        open(&mut g, at, at.saturating_add(len));
+        write()
+    };
+    crate::descriptor::host::remapped(at, len);
+    done
+}
+
 /// Held shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.
 ///
