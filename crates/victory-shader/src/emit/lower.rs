@@ -62,6 +62,9 @@ pub use lane_order::LANE_ORDER_SWITCHES;
 /// A mesh program's primitive corners.
 mod prims;
 pub use prims::PRIM_SWITCHES;
+/// Whether a pixel shader's lane at the end made its final export.
+pub(super) mod exports;
+pub use exports::EXPORT_SWITCHES;
 
 type Why = &'static str;
 
@@ -261,7 +264,7 @@ struct Lower<'a> {
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
-    exported: Vec<bool>,
+    exported: Vec<exports::Exported>,
     /// Reverse-postorder index per IR block.
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
@@ -1879,7 +1882,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
-            exported: vec![false; p.blocks.len()],
+            exported: vec![exports::Exported::Never; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
@@ -2562,6 +2565,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.export_states(&order);
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2574,13 +2578,6 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
-            let preds: Vec<usize> = p.blocks[b]
-                .preds
-                .iter()
-                .copied()
-                .filter(|&q| self.block[q].is_some())
-                .collect();
-            self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -2642,10 +2639,6 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
-    }
-
-    fn exported_out(&self, b: usize) -> bool {
-        self.exported[b] || self.has_done_export(b)
     }
 
     fn has_done_export(&self, b: usize) -> bool {
@@ -11444,11 +11437,9 @@ impl<'a> Lower<'a> {
                 Term::CondBr(cond, t, f)
             }
             LaneExit::End => {
-                if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
-                    // A lane leaving without its final export was killed.
-                    let t = self.s.m.bool(true);
-                    self.s
-                        .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                // A lane leaving without its final export was killed (`lower/exports.rs`).
+                if let Some(kill) = self.exit_kill(b) {
+                    self.s.op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
                 }
                 Term::Ret
             }
@@ -11703,6 +11694,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.fill_export_phis();
         Ok(())
     }
 }
