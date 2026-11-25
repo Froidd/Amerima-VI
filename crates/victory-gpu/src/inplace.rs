@@ -419,6 +419,14 @@ pub fn pool_in_place() -> bool {
     })
 }
 
+/// The bytes of the view the runtime told us of that holds `at`, if one
+/// does (`crate::census`: the long view or a small one).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_at(at: usize) -> Option<usize> {
+    let v = views();
+    v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(_, view)| view.0)
+}
+
 /// Every view the runtime told us of (address, bytes).
 pub(crate) fn all_views() -> Vec<(usize, usize)> {
     views().views.iter().map(|(&at, view)| (at, view.0)).collect()

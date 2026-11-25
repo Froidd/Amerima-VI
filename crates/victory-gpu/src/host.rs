@@ -3106,8 +3106,31 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
+                #[cfg(feature = "diagnostics")]
+                let census = crate::census::on() && *rows > 0;
+                #[cfg(feature = "diagnostics")]
+                let mut changed = 0;
+                #[cfg(feature = "diagnostics")]
+                if census {
+                    crate::census::before(*at, pitch * (rows - 1) + row);
+                }
                 for line in 0..*rows {
+                    #[cfg(feature = "diagnostics")]
+                    if census {
+                        let (new, old) = (
+                            std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row),
+                            std::slice::from_raw_parts((*at as *const u8).add(line * pitch), *row),
+                        );
+                        changed += crate::census::counts(new, old, &[(0, *row)]).1;
+                    }
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                }
+                #[cfg(feature = "diagnostics")]
+                if census {
+                    let pieces: Vec<(usize, &[u8])> = (0..*rows)
+                        .map(|line| (*at + line * pitch, std::slice::from_raw_parts(from.add(line * row.next_multiple_of(256)), *row)))
+                        .collect();
+                    crate::census::wrote(crate::census::Src::Texture, (*at, pitch * (rows - 1) + row), &pieces, changed);
                 }
                 buffer.Unmap(0, None);
             }
@@ -6314,7 +6337,13 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             read_pieces(at, to, remaining);
             break;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        // A block the census keeps inaccessible is there: read through it
+        // (`read` opens it).
+        #[cfg(feature = "diagnostics")]
+        let armed = info.Protect == PAGE_NOACCESS && crate::census::closed_at(at as usize);
+        #[cfg(not(feature = "diagnostics"))]
+        let armed = false;
+        if info.State != MEM_COMMIT || (info.Protect == PAGE_NOACCESS && !armed) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -6355,6 +6384,17 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // The census's armed blocks are opened for the kernel's copy
+    // (`crate::census::around`): it would fail on them.
+    #[cfg(feature = "diagnostics")]
+    if crate::census::on() {
+        return crate::census::around(&[(src as usize, len), (dst as usize, len)], || read_now(src, dst, len));
+    }
+    read_now(src, dst, len)
+}
+
+/// [`read`] itself.
+fn read_now(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
@@ -6392,6 +6432,16 @@ fn direct_writes() -> bool {
 /// wrote), leaving pages that are not mapped alone. Whether every byte was
 /// written.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // As in [`read`].
+    #[cfg(feature = "diagnostics")]
+    if crate::census::on() {
+        return crate::census::around(&[(dst as usize, len)], || write_mapped_now(dst, src, len));
+    }
+    write_mapped_now(dst, src, len)
+}
+
+/// [`write_mapped`] itself.
+fn write_mapped_now(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
@@ -6642,6 +6692,8 @@ impl Meter {
         }
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::census::line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {

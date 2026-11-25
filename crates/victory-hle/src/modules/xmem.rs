@@ -92,6 +92,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    // What the title asked for, console bits and all, for the GPU side's
+    // census of what it copies back (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    let asked = (protect, kind);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -162,6 +166,8 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::census_title_memory(at as usize, size, asked.0, asked.1, flags);
     at
 }
 

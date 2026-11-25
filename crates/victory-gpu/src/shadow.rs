@@ -1493,12 +1493,21 @@ const PUT_MOST: usize = 4;
 /// named physical page 0 in 232 DirectStorage requests (3 without the
 /// relay), its page lists' entries undone (fxceless/victory-fork#690 found
 /// the same with synthetic data).
-fn put_back(at: usize, merged: &[u8], read: &[u8]) -> usize {
+///
+/// `copy` is the copy the bytes come from (diagnostics: the census of what
+/// is copied back, `crate::census`).
+fn put_back(copy: &Shadow, at: usize, merged: &[u8], read: &[u8]) -> usize {
     let runs = put_runs(merged, read);
     let Some(&(first, _)) = runs.first() else {
         return 0;
     };
     let end = runs.last().map_or(first, |r| r.0 + r.1);
+    #[cfg(feature = "diagnostics")]
+    let census = crate::census::on();
+    #[cfg(feature = "diagnostics")]
+    if census {
+        crate::census::before(at + first, end - first);
+    }
     crate::watch::opened(at + first, end - first, || {
         let mut all = true;
         for &(r, n) in &runs {
@@ -1506,6 +1515,12 @@ fn put_back(at: usize, merged: &[u8], read: &[u8]) -> usize {
         }
         all
     });
+    #[cfg(feature = "diagnostics")]
+    if census {
+        crate::census::put(copy.census_source(), (copy.start as usize, copy.len as usize), at, merged, read, &runs);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = copy;
     runs.iter().map(|r| r.1).sum()
 }
 
@@ -2148,7 +2163,7 @@ impl Shadow {
                     *h = merged;
                 }
                 if differs != 0 {
-                    written += put_back(start + at, title, &read);
+                    written += put_back(self, start + at, title, &read);
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -2209,8 +2224,24 @@ impl Shadow {
             };
             let last = last_difference(host, title).unwrap_or(first);
             let n = last + 1 - first;
+            #[cfg(feature = "diagnostics")]
+            let census = crate::census::on();
+            #[cfg(feature = "diagnostics")]
+            if census {
+                crate::census::before(a + first, n);
+            }
             crate::watch::writing(a + first, n);
             crate::host::write_mapped((a + first) as *mut u8, host[first..].as_ptr(), n);
+            #[cfg(feature = "diagnostics")]
+            if census {
+                let (_, changed) = crate::census::counts(&host[first..=last], &title[first..=last], &[(0, n)]);
+                crate::census::wrote(
+                    crate::census::Src::CatchUp,
+                    (start, self.len as usize),
+                    &[(a + first, &host[first..=last])],
+                    changed,
+                );
+            }
             bytes += n;
         }
         bytes
@@ -2290,7 +2321,7 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
-        put_back(start + at, title, &read)
+        put_back(self, start + at, title, &read)
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -2771,10 +2802,31 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        if crate::census::on() && from < to {
+            // SAFETY: inside the mapping, just written; only this thread
+            // writes these bytes of the copy now.
+            let copy = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
+            crate::census::refreshed(from, copy, self.card.is_some());
+        }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// The census's name for the copy what is put back comes from
+    /// (`crate::census`).
+    #[cfg(feature = "diagnostics")]
+    fn census_source(&self) -> crate::census::Src {
+        use crate::census::Src;
+        if self.card.is_some() {
+            Src::Card
+        } else if self.window {
+            Src::Window
+        } else {
+            Src::Buffer
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -2884,7 +2936,7 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                written = put_back(start + at, title, &read);
+                written = put_back(self, start + at, title, &read);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -2958,7 +3010,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        put_back(start + at, title, &read)
+        put_back(self, start + at, title, &read)
     }
 }
 
