@@ -24,6 +24,11 @@ use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
+/// The stack of a thread that translates: the translator recurses deeply
+/// on the largest programs (the world's mesh programs overflow the default
+/// 2 MiB). The pipeline workers and `victory precompile` use it.
+pub(crate) const TRANSLATOR_STACK: usize = 64 << 20;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 /// Where the containers the title asks for are kept for `victory
 /// precompile`: one file per container, named by its BLAKE3, beside the
@@ -97,6 +102,10 @@ fn build() -> &'static [u8; 32] {
                 bytes.extend_from_slice(&limit.to_le_bytes());
                 // Which group barriers wait is part of the translation too.
                 bytes.push(victory_shader::emit::group_sync());
+                // And the host's wave width: a wave64 program takes another
+                // form on a host of 32 lanes, and a cache folder may serve
+                // two adapters (`VICTORY_D3D12_ADAPTER`, WARP).
+                bytes.extend_from_slice(&victory_shader::emit::host_max_wave().to_le_bytes());
                 // So are the switches that pick the form of a wave64 program:
                 // without them here a run with `VICTORY_WAVE_WIDE=0` was
                 // served the translations an earlier run of the same
@@ -104,6 +113,7 @@ fn build() -> &'static [u8; 32] {
                 for name in [
                     "VICTORY_WAVE_WIDE",
                     "VICTORY_WAVE_DEEP_SKIPS",
+                    "VICTORY_WAVE_LOCAL",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
                 ] {
@@ -183,10 +193,8 @@ pub fn precompile(jobs: usize) -> Option<(u64, u64, u64)> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..jobs.max(1) {
-            // The translator recurses deeply on the largest programs, as
-            // the pipeline workers' stacks allow for.
             let _ = std::thread::Builder::new()
-                .stack_size(64 << 20)
+                .stack_size(TRANSLATOR_STACK)
                 .spawn_scoped(s, || {
                     while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if let Ok(container) = std::fs::read(path) {
