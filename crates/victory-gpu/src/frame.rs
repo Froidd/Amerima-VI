@@ -238,7 +238,12 @@ mod tests {
                 LAST[2].load(Ordering::Relaxed)
             })
             .collect();
-        assert!(flips.windows(2).all(|w| w[1] == w[0] + 1), "{flips:?}");
+        // Each on a tick of its own; one more apart if the test's thread
+        // was held off the processor past a whole tick (5 ms), as a busy
+        // machine does: a wait that ends late ends on the last tick that
+        // passed, not on each one missed (seen once in 120 runs, six
+        // copies of the tests at once: [3, 4, 5, 7]).
+        assert!(flips.windows(2).all(|w| w[1] > w[0]), "{flips:?}");
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);

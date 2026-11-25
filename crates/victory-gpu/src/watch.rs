@@ -1032,6 +1032,15 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
+// The guard state is the process's, and libtest runs these tests side by
+// side: a test forgets its views (`title_memory_remapped`) before it unmaps
+// or frees them, never after. Freed, the address goes to the next mapping,
+// often another test's view; forgotten after that, the other test's guards
+// went with it: its blocks still read-only but no longer ours, so its next
+// write was an access violation the handler passed on (seen: a write fault
+// in `a_write_through_a_known_second_view_is_seen`), or its next copy found
+// blocks clean or written that were not. 24 of 240 runs of these tests
+// failed so (6 at once, 40 each), none after.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,6 +1130,8 @@ mod tests {
             guard(view, view + 2 * BLOCK),
             Some((view / PAGE..view / PAGE + 1).collect())
         );
+        // Forgotten before the view goes (see the top of the tests).
+        title_memory_remapped(view, 2 * BLOCK);
         // SAFETY: our view.
         unsafe {
             UnmapViewOfFile(
@@ -1129,7 +1140,6 @@ mod tests {
                 },
             )
         };
-        title_memory_remapped(view, 2 * BLOCK);
     }
 
     /// A write through a second view of guarded pages raises no fault, so
@@ -1399,6 +1409,8 @@ mod tests {
         let mut local = [0u8; 16];
         let at = local.as_mut_ptr() as usize;
         assert!(!is_view(at, at + local.len()));
+        // Forgotten before the memory goes (see the top of the tests).
+        title_memory_remapped(p, 3 * BLOCK);
         // SAFETY: our views and placeholder.
         unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
@@ -1408,7 +1420,6 @@ mod tests {
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
-        title_memory_remapped(p, 3 * BLOCK);
     }
 
     /// Blocks of a placeholder between views are reported once, then not
@@ -1483,6 +1494,8 @@ mod tests {
         title_memory_remapped(p + BLOCK, BLOCK);
         assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(1).collect()));
         assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()));
+        // Forgotten before the memory goes (see the top of the tests).
+        title_memory_remapped(p, 3 * BLOCK);
         // SAFETY: our views and placeholder.
         unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
@@ -1492,7 +1505,6 @@ mod tests {
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
-        title_memory_remapped(p, 3 * BLOCK);
     }
 
     /// A write or mapping that runs past the end of the address space (a

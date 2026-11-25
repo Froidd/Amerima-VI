@@ -1194,7 +1194,7 @@ pub(crate) fn tick() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Views as the runtime tells them: a range inside one view, or over
@@ -1317,7 +1317,47 @@ mod tests {
         }
     }
 
-    pub(crate) fn warp() -> Option<ID3D12Device> {
+    /// The software adapter's device, for one test at a time: the tests
+    /// that use it (here and in `crate::indirect`) hold this while they
+    /// make, run and release their objects on it.
+    pub(crate) struct Warp {
+        pub(crate) device: ID3D12Device,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// [`Warp`], once the test before has let it go; `None` without a
+    /// software adapter.
+    ///
+    /// The device is one per process, and libtest ran its tests side by
+    /// side, each with a queue of its own. While one test's queue ran,
+    /// another test releasing its objects (after its own fence said its
+    /// work was done) made the adapter's thread pool read and write freed
+    /// memory: `STATUS_ACCESS_VIOLATION` in `d3d10warp.dll` on a pool
+    /// thread, or in `ExecuteCommandLists` on a test's (a read of
+    /// `0x24`), the crash of `cargo test --workspace` first seen on
+    /// 2026-11-25, after the tests of `crate::indirect`'s windows came in.
+    /// What was measured (debug test binary, six copies at once):
+    /// - Two threads each running `warp_window_executions_...` 20 times:
+    ///   13 processes of 15 died. The same with the clamp's pipeline never
+    ///   released: none of 15; its root signature kept instead, or the two
+    ///   threads' clamps different programs: 13 of 15 still. One thread
+    ///   alone, 40 times: none of 15.
+    /// - The whole binary: 2 runs of 240 died with the clamp made once for
+    ///   the process, so other objects released do it too, less often.
+    ///
+    /// No rule of D3D12 is broken there (each test's objects go after its
+    /// own work), so this is the software adapter's fault; the card's driver
+    /// has not shown it. The title uses the software adapter only with
+    /// `VICTORY_D3D12_WARP` (diagnostics), where it may.
+    pub(crate) fn warp() -> Option<Warp> {
+        static DEVICE: std::sync::OnceLock<Option<ID3D12Device>> = std::sync::OnceLock::new();
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let device = DEVICE.get_or_init(warp_new).clone()?;
+        Some(Warp { device, _alone: alone })
+    }
+
+    fn warp_new() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::*;
         // SAFETY: plain DXGI queries and device creation on the software
@@ -1340,12 +1380,13 @@ mod tests {
     /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.
     #[test]
     fn warp_probe_opens_title_like_memory_and_the_gpu_sees_its_bytes() {
-        let Some(device) = warp() else { return };
+        let Some(alone) = warp() else { return };
+        let device = &alone.device;
         if device.cast::<ID3D12Device13>().is_err() {
             eprintln!("no ID3D12Device13 here: parts of an allocation cannot be opened");
             return;
         }
-        let probe = probe(&device, &|| None, 4);
+        let probe = probe(device, &|| None, 4);
         for line in &probe.lines {
             eprintln!("in place probe: {line}");
         }
@@ -1384,7 +1425,8 @@ mod tests {
     /// whole is turned down without asking the host.
     #[test]
     fn warp_a_title_buffer_in_place_shows_its_bytes_at_its_offset() {
-        let Some(device) = warp() else { return };
+        let Some(alone) = warp() else { return };
+        let device = &alone.device;
         if device.cast::<ID3D12Device13>().is_err() {
             return;
         }
@@ -1392,28 +1434,28 @@ mod tests {
         unsafe {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
             let (start, len) = (base as u64 + K64 as u64 + 0x1230, 2 * K64 as u64 + 5);
-            let placed = place_part(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            let placed = place_part(device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(placed.bias, 0x1230);
             assert_eq!(placed.gpu, placed.buffer.GetGPUVirtualAddress() + 0x1230);
             assert_eq!(placed.buffer.GetDesc().Width, 3 * K64 as u64, "the pages that hold the buffer");
-            let mut rig = Rig::new(&device).unwrap();
+            let mut rig = Rig::new(device).unwrap();
             fill(start as *mut u8, len as usize, 7);
             let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
             assert!(same(start as *const u8, &got), "the GPU reads the title buffer's bytes");
             rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
             assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
             drop(placed);
-            // Half of it decommitted: turned down, the host not asked. The
-            // WARP device is one per process, shared with the other tests
-            // running at the same time; while it is busy the runtime lets
-            // the heap go a moment later, and until then Windows refuses
-            // the decommit (error 87). Ask again for a while.
+            // Half of it decommitted: turned down, the host not asked. While
+            // the WARP device is busy the runtime lets the heap go a moment
+            // later (seen when the tests shared it at the same time), and
+            // until then Windows refuses the decommit (error 87). Ask again
+            // for a while.
             let asked = std::time::Instant::now();
             while mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) == 0 {
                 assert!(asked.elapsed().as_secs() < 5, "the pages stay held after their heap is gone");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            assert!(matches!(place_part(&device, start, len), Err(None)));
+            assert!(matches!(place_part(device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }
     }

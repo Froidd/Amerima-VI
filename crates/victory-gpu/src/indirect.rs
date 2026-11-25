@@ -703,9 +703,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
 
@@ -730,22 +728,17 @@ void main() {
         event: HANDLE,
         clamp: Clamp,
         worker: Clamp,
+        /// The software adapter for this test alone, until everything above
+        /// and the test's own objects are gone (`inplace::tests::warp`).
+        _alone: crate::inplace::tests::Warp,
     }
 
     impl WarpHarness {
         fn new() -> Option<Self> {
             // SAFETY: plain DXGI WARP query and D3D12 test harness setup.
             unsafe {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
-                let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                    return None;
-                }
-                let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
-                let device = device?;
+                let alone = crate::inplace::tests::warp()?;
+                let device = alone.device.clone();
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -772,6 +765,7 @@ void main() {
                     event,
                     clamp,
                     worker,
+                    _alone: alone,
                 })
             }
         }
@@ -1883,6 +1877,24 @@ void main() {
         let expected: u32 = windows.iter().flat_map(|g| g.iter()).sum();
         assert_eq!(hits, expected, "every record of both windows runs once");
         assert_eq!(spent, expected * 64, "and is charged what it asked for");
+    }
+
+    /// The test above on two threads at once, ten times each: the harnesses
+    /// take the software adapter in turn (`inplace::tests::warp`). Before,
+    /// they ran side by side and this process died in the adapter's thread
+    /// pool 8 times of 15.
+    #[test]
+    fn warp_two_harnesses_at_once_take_turns() {
+        let ten = || {
+            std::thread::spawn(|| {
+                for _ in 0..10 {
+                    warp_window_executions_read_their_records_with_no_barrier_between();
+                }
+            })
+        };
+        let (a, b) = (ten(), ten());
+        a.join().unwrap();
+        b.join().unwrap();
     }
 
     /// The windows above through a host list (`bound_ahead`, the list's
