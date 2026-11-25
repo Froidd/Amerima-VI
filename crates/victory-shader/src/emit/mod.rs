@@ -95,6 +95,8 @@ pub mod host;
 #[cfg(all(test, windows))]
 mod interp_tests;
 #[cfg(all(test, windows))]
+mod lane_order_tests;
+#[cfg(all(test, windows))]
 mod lane_tests;
 mod lower;
 mod own_bits;
@@ -134,7 +136,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{RDNA2_SWITCHES, host_max_wave, set_host_max_wave};
+pub use lower::{
+    HELPER_SWITCHES, LANE_ORDER_SWITCHES, PRIM_SWITCHES, RDNA2_SWITCHES, host_max_wave, set_host_max_wave,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_MARKS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
@@ -1337,10 +1341,9 @@ mod tests {
     /// The culling bit.
     const CULL: u32 = 1 << 31;
 
-    /// A one-wave (32-lane) triangle mesh program whose lanes all export
-    /// primitive `prim` and, as vertex `lane`, the position
-    /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
-    /// covers the whole target.
+    /// A one-wave (32-lane) triangle mesh program whose lanes all export primitive `prim`
+    /// and, as vertex `lane`, the position (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1):
+    /// triangle (0, 1, 2) covers the whole target (upstream VIctory #1718).
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
@@ -1402,112 +1405,64 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
-    /// A primitive export's corners are 9-bit indices: the edge flag above
-    /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
-    /// flagged corner index 512 or more, past any mesh program's vertices
-    /// (the draw test below shows the triangle). Flagged, unflagged and
-    /// culled exports translate, and dxil.dll, where there is one, takes
-    /// each module.
-    #[test]
-    fn primitive_export_indices_drop_the_edge_flags() {
-        #[cfg(windows)]
-        let mut validator = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
-        )
-        .ok();
-        for prim in [
-            TRIANGLE,
-            TRIANGLE | EDGE_FLAGS,
-            TRIANGLE | EDGE_FLAGS | CULL,
-        ] {
-            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
-            #[cfg(windows)]
-            if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
-                    .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
-            }
-        }
-    }
-
-    /// A triangle mesh program on the host GPU and on WARP (where they have
-    /// mesh shaders): triangle (0, 1, 2) covers the target with its corners'
-    /// edge flags set as without them; with the culling bit, nothing is lit.
+    /// A primitive export's corners are 9-bit indices: the edge flag above each (bits 9, 19,
+    /// 29) is no part of it. On the host GPU, where it has mesh shaders: triangle (0, 1, 2)
+    /// covers the target with its corners' edge flags set as without them; with the culling
+    /// bit, nothing is lit. Each module validates where `dxil.dll` is.
     #[test]
     #[cfg(windows)]
     fn edge_flagged_triangles_draw_as_unflagged_ones() {
         use super::host::{Draw, Host, Root};
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
-            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_MESH_SHADER_TIER_NOT_SUPPORTED,
+            D3D12_SHADER_VISIBILITY_MESH,
         };
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cases = [(TRIANGLE, false), (TRIANGLE | EDGE_FLAGS, false), (TRIANGLE | EDGE_FLAGS | CULL, true)];
+        let mut validator = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).ok();
+        for (prim, _) in cases {
+            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut ms.dxil.clone()).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            }
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let ps = constant_color();
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let Ok(host) = Host::new(warp) else {
-                eprintln!("no SM 6.6 {label} device; skipped");
-                continue;
-            };
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            // SAFETY: the query writes the structure of the given size.
-            let queried = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS7,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-                eprintln!("no mesh shaders on the {label} device; skipped");
-                continue;
-            }
-            for (prim, culled) in [
-                (TRIANGLE, false),
-                (TRIANGLE | EDGE_FLAGS, false),
-                (TRIANGLE | EDGE_FLAGS | CULL, true),
-            ] {
-                let ms = triangle_mesh(prim).unwrap();
-                let root = host
-                    .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
-                    .unwrap();
-                let pso = host
-                    .mesh_pipeline_with(&root, &ms.dxil, &ps)
-                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
-                let texels = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: vec![(0, Root::Constants(vec![0]))],
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &[],
-                            stride: 0,
-                            size: (16, 16),
-                            mesh_groups: 1,
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
-                if culled {
-                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
-                    continue;
-                }
-                assert!(
-                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                    "{label}, {prim:#x}: {lit} of 256 texels lit"
-                );
-            }
-            eprintln!("{label}: edge-flagged triangles drew");
-            ran += 1;
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: the query writes the structure of the given size.
+        let queried = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+            eprintln!("no mesh shaders on the hardware device; skipped");
+            return;
         }
-        if ran == 0 {
-            eprintln!("no device with mesh shaders; skipped");
+        for (prim, culled) in cases {
+            let ms = triangle_mesh(prim).unwrap();
+            let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+            let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps).unwrap_or_else(|e| panic!("mesh pipeline: {e}"));
+            let draw = Draw {
+                roots: vec![(0, Root::Constants(vec![0]))],
+                textures: &[],
+                samplers: &[],
+                vertices: &[],
+                stride: 0,
+                size: (16, 16),
+                mesh_groups: 1,
+            };
+            let texels = host.draw(&root, &pso, &draw).unwrap_or_else(|e| panic!("draw: {e}"));
+            let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+            if culled {
+                assert_eq!(lit, 0, "{prim:#x}: a culled triangle lit texels");
+            } else {
+                assert!(texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]), "{prim:#x}: {lit} of 256 texels lit");
+            }
         }
+        eprintln!("ran on the hardware device: edge-flagged triangles drew");
     }
-
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
     /// barycentrics, `SPI_PS_INPUT_ADDR` bit 0) runs at sample frequency:

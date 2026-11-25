@@ -49,6 +49,15 @@ mod threads;
 mod groups;
 /// Pixel programs depth-tested before they run.
 pub(super) mod depth;
+/// A pixel shader's helper lanes in first-lane reads.
+pub(super) mod helpers;
+pub use helpers::HELPER_SWITCHES;
+/// Which console thread a host thread is where threads are relabelled.
+pub(super) mod lane_order;
+pub use lane_order::LANE_ORDER_SWITCHES;
+/// A mesh program's primitive corners.
+mod prims;
+pub use prims::PRIM_SWITCHES;
 
 type Why = &'static str;
 
@@ -308,6 +317,11 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// A program relabelling its threads in a group of more than one row: the LDS dword its
+    /// waves take their runs of ids from, and the id made in the entry block
+    /// ([`lane_order`]).
+    ticket: Option<u32>,
+    console_flat: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1602,6 +1616,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // relabelled threads in a group of several rows: the LDS dword of their ticket
+        let mut ticket: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1733,6 +1749,10 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if console_lanes && lane_order::needs_ticket(cs.threads) {
+                // relabelled threads of a group of several rows take their ids by ticket
+                ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -1884,6 +1904,8 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             wave_base: None,
+            ticket,
+            console_flat: None,
             flat: None,
             no_barrier,
             fence_only,
@@ -4068,19 +4090,14 @@ impl<'a> Lower<'a> {
     }
 
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
-    /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// (host waves of 32), else [`Self::console_flat`].
     fn console_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
+            let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
-        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-        let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
-        let wave = self.s.wave_size.unwrap_or(32);
-        let mask = self.s.m.i32(!(wave - 1));
-        let base = self.s.m.bin(e, Bin::And, first, mask);
-        self.s.m.bin(e, Bin::Add, base, lane)
+        self.console_flat()
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
@@ -4504,9 +4521,8 @@ impl<'a> Lower<'a> {
 
     /// Component `c` of the thread id in the group. With console lanes, the
     /// thread is relabelled so that its host lane is its console lane: the
-    /// flat id is the wave's first lane's, rounded down to the wave size,
-    /// plus the lane index. (A bijection while each host wave holds a
-    /// wave-aligned run of flat ids, as the console's waves do.)
+    /// flat id is its wave's run of ids plus the lane index
+    /// ([`Self::console_flat`], `lower/lane_order.rs`).
     fn thread_id(&mut self, c: u8) -> Val {
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
@@ -4527,27 +4543,8 @@ impl<'a> Lower<'a> {
                 _ => self.s.m.bin(e, Bin::UDiv, f, xy),
             });
         }
-        let flat = self.s.op(
-            e,
-            "flattenedThreadIdInGroup.i32",
-            Attr::ReadNone,
-            i32t,
-            96,
-            &[],
-        );
-        let first = self.s.op(
-            e,
-            "waveReadLaneFirst.i32",
-            Attr::NoUnwind,
-            i32t,
-            118,
-            &[flat],
-        );
-        let wave = self.s.wave_size.expect("set with console lanes");
-        let mask = self.s.m.i32(!(wave - 1));
-        let base = self.s.m.bin(e, Bin::And, first, mask);
-        let lane = self.lane_index();
-        let f = self.s.m.bin(e, Bin::Add, base, lane);
+        let _ = i32t;
+        let f = self.console_flat();
         self.s.flags |= flags::WAVE_OPS;
         let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
         Val::I32(match c {
@@ -8142,7 +8139,7 @@ impl<'a> Lower<'a> {
                         self.s.m.select(c, in_lo, lo, hi)
                     }
                 } else {
-                    mine
+                    self.helper_reads_own(a, mine)
                 };
                 int(self, r)
             }
@@ -11321,10 +11318,8 @@ impl<'a> Lower<'a> {
         });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            // A 9-bit index; bit 9 of the field is the corner's edge flag,
-            // which only the console's edge-flag rasterisation reads
-            // (fxceless/victory-fork#919).
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
+            // a 9-bit index under its corner's edge flag (`lower/prims.rs`)
+            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(prims::index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {

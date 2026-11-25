@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(windows)]
+mod back;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(test, windows))]
@@ -39,11 +41,15 @@ mod indirect;
 mod inplace;
 pub mod list;
 pub mod object;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod peek;
 pub mod pipeline;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod readtrap;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
