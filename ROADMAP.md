@@ -264,6 +264,15 @@ sinks when its physics wakes) and the view under water is mostly black; the
 water-height query's answers reach title memory in time and are not the
 cause.
 
+Water (2026-11-25, run `play-2`, played by the user from the save): with
+what the card writes into linear textures going back to title memory
+(`VICTORY_TEXTURE_BACK`, P-9) the user reports that it works: the character
+and the boat behave in the water. The run also carried the fork's relay
+re-fetch, the indirect record limit, the self-copy guard, the efficiency
+mode opt-out and upstream's input changes with `VICTORY_INPUT_LATCH=1`.
+Not checked: the view under water, the cost a frame of the textures
+brought back.
+
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
 (10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
