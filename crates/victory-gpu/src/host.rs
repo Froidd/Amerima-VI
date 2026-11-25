@@ -6049,9 +6049,16 @@ impl Meter {
                     "textures picked by index, the passes since the start: {passes} passes handed \
                      {handed} due slots and looked at {looked}; {empty} had no texture of the \
                      title to upload; stopped {bytes} times at the byte budget, {time} at the \
-                     time budget, {full} for want of room; {workers} handed to the workers,                      {pending} looks at slots a worker still had, {} out now; the workers                      prepared {prepared} ({prepared_empty} with nothing to fill) in {} ms",
+                     time budget, {full} for want of room; {workers} handed to the workers,                      {pending} looks at slots a worker still had, {} out now; the workers                      prepared {prepared} ({prepared_empty} with nothing to fill) in {} ms;                      {} slots found their texture as uploaded, {} not; staging buffers {} made, \
+                     {} taken from the pool, {} given back, {} released with it full",
                     crate::texture_prep::in_flight(),
-                    prepared_us / 1000
+                    prepared_us / 1000,
+                    crate::texture::UNCHANGED[0].load(Ordering::Relaxed),
+                    crate::texture::UNCHANGED[1].load(Ordering::Relaxed),
+                    crate::texture::POOL_COUNTS[0].load(Ordering::Relaxed),
+                    crate::texture::POOL_COUNTS[1].load(Ordering::Relaxed),
+                    crate::texture::POOL_COUNTS[2].load(Ordering::Relaxed),
+                    crate::texture::POOL_COUNTS[3].load(Ordering::Relaxed)
                 );
             }
             #[cfg(feature = "diagnostics")]

@@ -1701,6 +1701,18 @@ impl State {
                 crate::texture_prep::taken(index);
             }
             let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+            // A slot written again with a texture its host copy still holds
+            // (`texture::unchanged`): the host slot was made just now,
+            // nothing to stage or detile.
+            if !tabled
+                && partly.is_none()
+                && !workers
+                && crate::texture::known_on()
+                && crate::resource::host_resource(resource).is_some_and(|t| crate::texture::unchanged(resource, t))
+            {
+                host.texture_slot_done(index, write, None);
+                continue;
+            }
             if let Some(view) = &view {
                 readable(list, sampled.kind, view);
             }
