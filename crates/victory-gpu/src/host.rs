@@ -4876,6 +4876,9 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // A host occlusion query this list began and did not end (the title
+        // ended it in another list, or a cut part): ended here, unmeasured.
+        crate::query::close_open(self);
         self.twins_to_depth();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {

@@ -1399,19 +1399,50 @@ fn note_dispatch_x(this: This, counts: [u32; 3], flags: u32) {
     }
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(this: This, heap: This, kind: u32, index: u32) {
-    // Listed (diagnostics): which draws a title measures, should what it
-    // sees ever depend on a count we make up.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!("QUERY begins or ends: heap {heap:?} kind {kind} index {index}")
+/// `BeginQuery(heap, type, index)`: an occlusion query of a measured heap
+/// (`crate::query`, `VICTORY_OCCLUSION=1`) begins on the host too; others
+/// are answered when resolved.
+pub(crate) extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    query_mark(this, heap, kind, index, true);
+}
+
+/// `EndQuery(heap, type, index)`: as [`query_begin`].
+pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
+    query_mark(this, heap, kind, index, false);
+}
+
+fn query_mark(this: This, heap: This, kind: u32, index: u32, begin: bool) {
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        // Listed (diagnostics): which draws a title measures.
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+            let what = if begin { "begins" } else { "ends" };
+            format!("QUERY {what}: heap {heap:?} kind {kind} index {index}")
         });
+        let at = std::ptr::from_ref(list) as usize;
+        // Occlusion queries run on direct lists only.
+        // SAFETY: a plain query of a live list.
+        let direct = unsafe { list.list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if direct
+            && let Some(host) = crate::query::mark(heap, kind, index, at, crate::draw::dropped_here(), begin)
+        {
+            use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE;
+            // SAFETY: an open direct list and a live host heap holding
+            // `index` (checked against the title's count); an end only
+            // where this list began the query.
+            unsafe {
+                if begin {
+                    list.list.BeginQuery(&host, D3D12_QUERY_TYPE(kind as i32), index);
+                } else {
+                    list.list.EndQuery(&host, D3D12_QUERY_TYPE(kind as i32), index);
+                }
+            }
+            list.keep(&host);
+        }
     }
-    #[cfg(not(all(windows, feature = "diagnostics")))]
-    let _ = (this, heap, kind, index);
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index, begin);
 }
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
@@ -1419,17 +1450,26 @@ extern "system" fn query_mark(this: This, heap: This, kind: u32, index: u32) {
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
 /// samples passed and binary occlusion (1) visible, so nothing is culled
 /// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
-extern "system" fn resolve_queries(
+/// With `VICTORY_OCCLUSION=1`, occlusion and binary occlusion queries that
+/// ran on the host are its measured counts instead ([`resolve_measured`],
+/// `crate::query`).
+/// shortcut: other queries do not run on the host GPU; their results are
+/// plausible values, not measured ones (time spans come out as the
+/// submission's length).
+pub(crate) extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    if resolve_measured(this, heap, kind, first, count, buffer, offset) {
+        return;
+    }
+    let _ = (heap, first);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1440,7 +1480,7 @@ extern "system" fn resolve_queries(
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!("QUERIES RESOLVED: kind {kind} first {_first} count {count} into {:#x}", data as u64 + offset)
+            format!("QUERIES RESOLVED: kind {kind} first {first} count {count} into {:#x}", data as u64 + offset)
         });
     }
     let (what, bytes) = match kind {
@@ -1462,6 +1502,56 @@ extern "system" fn resolve_queries(
             defer_write(this, at as u64, what, 8);
         }
     }
+}
+
+/// `ResolveQueryData` of occlusion or binary occlusion queries that ran on
+/// the host (`crate::query`, `VICTORY_OCCLUSION=1`): resolved on the host
+/// into a read-back buffer, whose values go into the title's buffer when
+/// the list has run, before its bottom-of-pipe writes; a query whose list
+/// dropped a draw while it was open is answered "visible" there instead, as
+/// without the switch. Whether it did; if not, the caller answers as before.
+#[cfg(windows)]
+fn resolve_measured(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_QUERY_TYPE,
+    };
+    let Some(list) = host_list(this) else {
+        return false;
+    };
+    let Some((queries, whole)) = crate::query::resolvable(heap, kind, first, count) else {
+        return false;
+    };
+    // SAFETY: a plain query of a live list.
+    let t = unsafe { list.list.GetType() };
+    if t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return false;
+    }
+    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+        return false;
+    };
+    let bytes = u64::from(count) * 8;
+    if offset.checked_add(bytes).is_none_or(|end| end > size) {
+        return false;
+    }
+    let Some(back) = crate::host::host().and_then(|h| h.read_back_buffer(bytes)) else {
+        return false;
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!(count, "occlusion queries measured on the host GPU (VICTORY_OCCLUSION=1)"));
+    // SAFETY: an open list; the heap holds the queries (checked), each ended
+    // as `kind`; the read-back buffer, in the copy destination state, holds
+    // `count` results.
+    unsafe { list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE(kind as i32), first, count, &back, 0) };
+    list.keep(&queries);
+    // SAFETY: inside the title's buffer, checked above.
+    let at = unsafe { data.add(offset as usize) };
+    list.defer_read_back(back, at, [bytes as usize, 1, bytes as usize]);
+    let visible = if kind == crate::query::BINARY { 1 } else { 1 << 20 };
+    for (i, _) in whole.iter().enumerate().filter(|(_, w)| !**w) {
+        // After the read back: the made-up answer stands for this one.
+        defer_write(this, at as u64 + i as u64 * 8, Written::Value(visible), 8);
+    }
+    true
 }
 
 /// IUnknown 3, object 4, device child 1, allocator 2.
@@ -2236,8 +2326,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_begin as *const ()),            // 0xe0 BeginQuery
+    (29, query_end as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

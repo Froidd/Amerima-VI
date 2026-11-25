@@ -399,6 +399,25 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Draws and dispatches this thread did not record (`DROPPED`'s share
+    /// of this thread): a list is recorded on one thread at a time, so an
+    /// occlusion query sees whether a draw of its own was dropped
+    /// (`crate::query`).
+    static DROPPED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A draw or dispatch is not recorded on the host.
+pub(crate) fn drop_draw() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    DROPPED_HERE.set(DROPPED_HERE.get() + 1);
+}
+
+/// Draws and dispatches this thread has not recorded since it started.
+pub(crate) fn dropped_here() -> u64 {
+    DROPPED_HERE.get()
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -1900,14 +1919,14 @@ impl State {
         self.window = None;
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -1920,7 +1939,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -1952,7 +1971,7 @@ impl State {
         let bound = self.bind(list, p, true);
         self.dispatch_threads = [0; 3];
         if !bound {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -2078,7 +2097,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -2430,7 +2449,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -2515,7 +2534,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
