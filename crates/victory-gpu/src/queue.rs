@@ -816,6 +816,7 @@ extern "system" fn present(
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
+            crate::capture::dump_args(frame);
             crate::capture::dump_targets(frame);
         }
     }

@@ -1639,9 +1639,30 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Title memory by address (`crate::memory`): how many of the numbered
+    /// copies the list has brought up to date since its last step that
+    /// writes title memory, and how many it has declared written.
+    memory_read: usize,
+    memory_written: usize,
 }
 
 impl Deferred {
+    /// The numbered copies (`numbered` of them now) a dispatch of the list
+    /// has still to bring up to date, and (`writes`) to declare written:
+    /// the first of each. Copies another list numbered since this list's
+    /// last dispatch are among them (after fxceless/victory-fork#205).
+    fn memory_range(&mut self, numbered: usize, writes: bool) -> (usize, usize) {
+        let read = self.memory_read.min(numbered);
+        self.memory_read = numbered;
+        let written = if writes {
+            let from = self.memory_written.min(numbered);
+            self.memory_written = numbered;
+            from
+        } else {
+            numbered
+        };
+        (read, written)
+    }
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -1865,6 +1886,29 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 #[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
+
+    /// Two lists recorded side by side while copies of title memory are
+    /// numbered: each brings up to date (and, when it writes, declares
+    /// written) every copy once, those the other list numbered too, and
+    /// brings them up to date again after a step that writes title memory.
+    #[test]
+    fn each_list_covers_every_numbered_copy_once() {
+        let (mut a, mut b) = (super::Deferred::default(), super::Deferred::default());
+        // A reads and writes copies 0..10.
+        assert_eq!(a.memory_range(10, true), (0, 0));
+        // B numbers 10..15 and only reads.
+        assert_eq!(b.memory_range(15, false), (0, 15));
+        // A's next dispatch covers 10..15, which B numbered.
+        assert_eq!(a.memory_range(15, true), (10, 10));
+        // A read-only dispatch of A declares nothing written.
+        assert_eq!(a.memory_range(16, false), (15, 16));
+        // B's first writer declares all, and reads only what is new to it.
+        assert_eq!(b.memory_range(17, true), (15, 0));
+        // A step of A that writes title memory: every copy is read again,
+        // none declared written again.
+        a.memory_read = 0;
+        assert_eq!(a.memory_range(17, true), (0, 15));
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -4911,6 +4955,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
+        deferred.memory_read = 0;
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -5093,8 +5138,15 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.refreshed.clear();
+        deferred.memory_read = 0;
+    }
+
+    /// See `Deferred::memory_range`.
+    pub(crate) fn memory_range(&self, numbered: usize, writes: bool) -> (usize, usize) {
+        self.deferred().memory_range(numbered, writes)
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -5229,11 +5281,21 @@ struct Batch {
     index: std::collections::HashMap<usize, usize>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// With `VICTORY_STALE_CHECK=1`, on a listed frame: the ranges asked
+    /// for, each as asked (`refreshes` holds one span per copy, which
+    /// covers memory nothing asked for too), compared with title memory
+    /// once their copy is up to date (`crate::capture::stale_check`).
+    #[cfg(feature = "diagnostics")]
+    asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::stale_check_now() {
+            self.asked.push((shadow.clone(), address, end));
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         match self.index.get(&key) {
             Some(&at) => {
@@ -5259,6 +5321,15 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         Self::update(&shadow, from, to);
+        #[cfg(feature = "diagnostics")]
+        {
+            let of = std::sync::Arc::as_ptr(&shadow);
+            let (same, rest) = std::mem::take(&mut self.asked)
+                .into_iter()
+                .partition(|a| std::sync::Arc::as_ptr(&a.0) == of);
+            self.asked = rest;
+            crate::capture::stale_check(same);
+        }
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -5323,6 +5394,8 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        crate::capture::stale_check(std::mem::take(&mut self.asked));
     }
 }
 

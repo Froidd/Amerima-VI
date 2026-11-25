@@ -114,6 +114,8 @@ mod wave64_tests;
 mod wave_group_tests;
 #[cfg(all(test, windows))]
 mod wave_local_tests;
+#[cfg(all(test, windows))]
+mod wave_wide_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -125,7 +127,8 @@ pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_KIND_UAV,
+    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
+    SLOT_KIND_UAV,
     SLOT_KINDS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_RECORDS, set_view_heap_limit, slot_kind,
 };
@@ -458,20 +461,38 @@ pub fn emit(
             }
         }
         // The wave-wide form, for a console wave run as two host waves (`VICTORY_WAVE_WIDE=0`
-        // turns it off). It puts group barriers inside branches and loops, and was off from
-        // 2026-11-24 to 2026-11-25: runs 121-124 had lost the card in a submission of two
+        // turns it off), tried after the exact forms without it and before anything
+        // approximate. It puts group barriers inside branches and loops, and was off or last
+        // from 2026-11-24 to 2026-11-25: runs 121-124 had lost the card in a submission of two
         // programs that had just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`).
         // What stood then (found in `2cc4c197ee29e291`, one of the two 64-thread programs
-        // this form gives 32-lane waves): the block that closes a loop each lane leaves on its
-        // own counted as one every lane runs (`lower::branch_regions` left the branch's own
-        // block out of its region), so the barriers before its LDS accesses stood inside that
-        // loop while the lanes that had left it waited at the next barrier after it. Such a
-        // block is now behind its branch, and the form takes that loop's exit wave-wide too.
+        // this form gives 32-lane waves, and found again behind the wave sums of doubles):
+        // the block that closes a loop each lane leaves on its own counted as one every lane
+        // runs (`lower::branch_regions` left the branch's own block out of its region), so the
+        // barriers before its LDS accesses stood inside that loop while the lanes that had
+        // left it waited at the next barrier after it. Such a block is now behind its branch,
+        // and the form takes that loop's exit wave-wide too. Its group barriers stand only in
+        // blocks every thread of the group runs as often as every other: a group of one
+        // console wave, whose two host waves exchange the decision of every branch around a
+        // meeting ([`widen`] takes no group of several).
         // With the fix the per-lane forms no longer put barriers in such loops either, and
         // without this form 25 more programs of the world's compute containers took an
         // approximate form; with it 13 fewer than before. A 7-minute world run with it
         // (`wave64-wide-1`, 2026-11-25) lost no card.
+        // shortcut: a thread the iteration limit takes out of a loop closed by a plain jump
+        // leaves the program there, before barriers the others may still meet at (as in every
+        // form that exchanges). The console cuts no loop short.
         let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
+        let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let deep_form = std::cell::OnceCell::new();
+        let deep = || deep_form.get_or_init(|| if deep_on { form(ir::without_skips(p, true, &dead)) } else { None });
+        // the program the wave-wide form starts from: the one with the fewest branches left
+        let wide_base = || {
+            [deep().as_ref().map(|f| &f.0), forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)]
+                .into_iter()
+                .flatten()
+                .next()
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -481,9 +502,7 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true, &dead)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                if let Some((p, st, io, res)) = deep() {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -493,19 +512,11 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
-                        report("wave-wide branches", &again);
-                        if done(&again) {
-                            return won("wave-wide branches", None, again);
-                        }
+                if wide_on && let Some(base) = wide_base() {
+                    let again = widen(c, native, base, why);
+                    report("wave-wide branches", &again);
+                    if done(&again) {
+                        return won("wave-wide branches", None, again);
                     }
                 }
                 if strict {

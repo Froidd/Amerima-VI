@@ -24,6 +24,22 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// A 64 KiB page of a copy that is not title memory's bytes
+/// ([`Shadow::stale_pages`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) struct StalePage {
+    /// The first differing address (rounded down to a word).
+    pub(crate) at: usize,
+    /// Bytes of the page that differ; of them zero in the copy, and zero
+    /// in title memory.
+    pub(crate) differing: usize,
+    pub(crate) copy_zero: usize,
+    pub(crate) title_zero: usize,
+    /// The word at `at` in the copy and in title memory.
+    pub(crate) copy: u32,
+    pub(crate) title: u32,
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -1644,6 +1660,11 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Whether it is a window of memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)
@@ -2381,6 +2402,68 @@ impl Shadow {
             return bytes;
         }
         self.update_free(from, to)
+    }
+
+    /// Diagnostics (`VICTORY_STALE_CHECK=1`, on the frames a capture
+    /// lists): after [`Shadow::update`] of the range, the 64 KiB pages of it
+    /// whose copy is not title memory's bytes, outside the ranges shaders
+    /// are writing: for each its first differing address, how many of its
+    /// bytes differ, of them how many are zero in the copy and how many
+    /// zero in title memory, and the word there in the copy and in title
+    /// memory. A page the title writes while it is compared shows too,
+    /// once; a page that shows frame after frame with the same words is a
+    /// copy that missed a write (or one a shader wrote through a view not
+    /// declared as written).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn stale_pages(&self, address: usize, len: usize) -> Vec<StalePage> {
+        let mut found = Vec::new();
+        if self.place.is_some() {
+            return found;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return found;
+        }
+        let busy: Vec<(usize, usize)> = self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut title = vec![0u8; PAGE];
+        let mut at = from;
+        while at < to {
+            let stop = ((at / PAGE + 1) * PAGE).min(to);
+            let n = stop - at;
+            if !busy.iter().any(|&(a, e)| a < stop && e > at) && crate::host::read_into(at as *const u8, &mut title[..n]) {
+                // SAFETY: inside the mapping (`at..stop` is within the buffer).
+                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start), n) };
+                let (mut differing, mut copy_zero, mut title_zero) = (0, 0, 0);
+                for (c, t) in copy.iter().zip(&title[..n]).filter(|(c, t)| c != t) {
+                    differing += 1;
+                    copy_zero += usize::from(*c == 0);
+                    title_zero += usize::from(*t == 0);
+                }
+                if differing > 0 {
+                    let first = first_difference(copy, &title[..n]).unwrap_or(0) & !3;
+                    let word = |b: &[u8]| b.get(first..first + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                    found.push(StalePage {
+                        at: at + first,
+                        differing,
+                        copy_zero,
+                        title_zero,
+                        copy: word(copy),
+                        title: word(&title[..n]),
+                    });
+                }
+            }
+            at = stop;
+        }
+        found
+    }
+
+    /// For the stale report: whether the copy is a window of title memory
+    /// outside buffers, and what is known of its memory's watching (0 not
+    /// asked yet, 1 watched, 2 not watched).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn kind(&self) -> (bool, u8, bool) {
+        (self.window, self.watched.load(Ordering::Relaxed), self.card.is_some())
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
