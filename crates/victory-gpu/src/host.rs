@@ -3743,7 +3743,22 @@ impl Host {
                     }
                     landed.push((flight.lists, flight.order));
                 }
-                Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+                Late::Write(at, what, bytes) => {
+                    // Out of the writes in hand before the title can see it
+                    // (after fxceless/victory-fork#785): a title that sees
+                    // the value, writes the address again and puts a queue
+                    // at a wait for it before this landing ends would else
+                    // find the old write still in hand, `late_met` would take
+                    // the wait as met, and what the queue holds would run
+                    // ahead of the write that really meets it.
+                    {
+                        let mut line = line();
+                        if let Some(i) = line.in_hand.iter().position(|&(a, _, n)| a == at && n == bytes) {
+                            line.in_hand.remove(i);
+                        }
+                    }
+                    what.write(at as *mut u8, bytes);
+                }
                 Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
             }
         }
