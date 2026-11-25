@@ -107,7 +107,6 @@ shaders and emulates the one instruction.
 - In world frames 13 trace programs (`image_bvh`) are dispatched, 22
   indirect dispatches a frame, and they read title memory by address (they
   are the only programs outside the builder that do).
-- Five shadow-mask trace programs do not translate yet.
 - One trace program does not translate yet (`dbdbf36298727135`, `a lane
   mask holding lanes elsewhere read as data`); it and the four made to
   translate on 2026-11-25 are bound in no run on record (see the map
