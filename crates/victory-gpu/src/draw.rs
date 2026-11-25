@@ -2078,6 +2078,23 @@ impl State {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
+                    // Memory a flight in the air may write: filled on the
+                    // card, behind it (`HostList::card_constants`).
+                    Some(View::Constant(address, size))
+                        if address != 0
+                            && size != 0
+                            && crate::host::fill_on_card()
+                            && crate::host::late()
+                            && let bytes = crate::descriptor::constant_staging_bytes(size)
+                            && crate::host::flights_write(address as usize, address as usize + bytes as usize)
+                            && let Some(shadow) = crate::shadow::find(address, u64::from(bytes))
+                            && let Some(gpu) = {
+                                shadow.refresh(list, address, u64::from(bytes));
+                                list.card_constants(&shadow, address, u64::from(bytes))
+                            } =>
+                    {
+                        host.constant_at(index, gpu, bytes);
+                    }
                     Some(View::Constant(address, size)) => {
                         if address == 0 || size == 0 {
                             host.constant_at(index, 0, 0);
