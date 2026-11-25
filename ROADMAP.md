@@ -291,6 +291,17 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | T-5 | Lints this fork lets through in `Cargo.toml` (`undocumented_unsafe_blocks` and style lints) | the allows are gone | doing: `undocumented_unsafe_blocks` and five style lints are on (fork PRs #30, #43); `type_complexity`, `needless_range_loop` and `collapsible_match` still allowed (#100 left out: newer code, tests mostly, trips them) |
 | T-6 | `victory-gpu`'s tests died now and then with `STATUS_ACCESS_VIOLATION` under `cargo test --workspace`, and two guard tests of `watch.rs` failed about 1 run in 8 | 200 runs of the test binary, six at once, clean | done (2026-11-25): both were the tests' own. The crash was the software adapter (`d3d10warp.dll`, its thread pool) reading freed memory when one test released its objects while another's queue ran on the one WARP device: the WARP tests now take the device in turn (`inplace::tests::warp`). The guard tests forgot their views after unmapping them, so another test's view mapped at the freed address lost its guards: forgotten first now. Six copies of the binary at once: 11 of 240 runs crashed before, 0 of 240 after; the `watch` tests alone 24 of 240 failed before, 0 of 240 after. The test binary prints the faulting address, thread and backtrace of an unhandled exception (`crash_tests.rs`). Not the title's: its clamp and device live as long as the host, and it uses WARP only with `VICTORY_D3D12_WARP` |
 
+### From upstream VIctory (triage of 2026-11-25)
+
+Upstream's main (ffe310e + 319 commits) and its 1,121 open pull requests,
+triaged against this tree: `C:\Users\connor\victory-data\upstream-pr-triage.tsv`
+outside the repository (verdict per PR). Carried on branch `upstream-prs`,
+one commit per PR, each re-derived with a test:
+
+| ID | Task | Done when | Status |
+|---|---|---|---|
+| U-1 | **Input at a few frames a second.** The title reads pad and keyboard once a frame with `GetCurrentReading`; a tap between two frames was lost, and a walk over a frame's readings ran past the 32 kept. Carried: 256 readings kept (upstream #2218), held keys in press order (#927), taps latched until a current read has seen them (#2230, opt-in `VICTORY_INPUT_LATCH=1`; measured by its author in the world on an RTX 5080 at 306 ms a frame, 39 taps kept in 40 s) | taps register in play at the world's frame rate | code done, tests only; not run in the title here |
+
 ### Later
 
 Character control and the HUD over the real picture, audio in the world,
