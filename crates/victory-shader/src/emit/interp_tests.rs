@@ -171,3 +171,61 @@ fn a_first_half_read_as_a_number_is_p0_plus_i_p10() {
     }
     eprintln!("ran on the hardware device");
 }
+
+/// A first-lane read in a pixel program (upstream VIctory #1733): a helper lane takes its
+/// own value (`lower/helpers.rs`), the pixels drawn the first drawn lane's as before. With
+/// `VICTORY_HELPER_FIRST_LANE=0` no helper test is made. Translated, validated where
+/// `dxil.dll` is, drawn on the hardware adapter: every texel holds the i of a texel drawn.
+#[test]
+fn a_helper_lane_reads_its_own_first_lane() {
+    use super::lower::helpers::{HELPER_READS, TEST_HELPER_OWN};
+    let words = [
+        0x7E00_0500, // v_readfirstlane_b32 s0, v0 (i)
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0300, // v_mov_b32 v3, v0
+        0xF800_180F,
+        0x0100_0302, // exp mrt0, v2, v3, v0, v1 done vm
+        0xBF81_0000,
+    ];
+    TEST_HELPER_OWN.set(Some(false));
+    HELPER_READS.set(0);
+    let before = pixel_shader(&words);
+    assert_eq!(HELPER_READS.get(), 0, "switched off: no helper test");
+    TEST_HELPER_OWN.set(Some(true));
+    let ps = pixel_shader(&words);
+    TEST_HELPER_OWN.set(None);
+    assert_eq!(HELPER_READS.get(), 1, "the read takes a helper lane's own value");
+    assert_ne!(before.dxil, ps.dxil);
+    let vs = vertex_shader();
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut ps.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let (root, pso) = host.pipeline(&vs, &ps).unwrap_or_else(|e| panic!("pipeline: {e}"));
+    // A triangle over part of the target: quads along its edge have helper lanes.
+    let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0)];
+    let vertices: Vec<f32> = corners
+        .iter()
+        .flat_map(|&(x, y)| [x, y, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0])
+        .collect();
+    let d = Draw {
+        roots: Vec::new(),
+        textures: &[],
+        samplers: &[],
+        vertices: &vertices,
+        stride: 32,
+        size: (8, 8),
+        mesh_groups: 0,
+    };
+    let texels = host.draw(&root, &pso, &d).unwrap();
+    let drawn: Vec<f32> = texels.iter().filter(|t| t[1] > 0.0).map(|t| t[1]).collect();
+    assert!(!drawn.is_empty() && drawn.len() < texels.len(), "the triangle covers part of the target");
+    for (n, t) in texels.iter().enumerate().filter(|(_, t)| t[1] > 0.0) {
+        assert!(drawn.contains(&t[0]), "texel {n}: first lane's i {} is no drawn texel's", t[0]);
+    }
+    eprintln!("ran on the hardware device");
+}

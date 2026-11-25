@@ -5900,6 +5900,12 @@ impl HostList {
         self.window_check.get_or_init(crate::indirect::WindowCheck::new).as_ref()
     }
 
+    /// How many objects the list keeps until it is reset ([`HostList::keep`]).
+    #[cfg(test)]
+    pub(crate) fn kept_count(&self) -> usize {
+        self.deferred().kept.len()
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {

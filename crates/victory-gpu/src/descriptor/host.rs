@@ -1662,9 +1662,34 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 /// The `SLOT_ADDRESSES` entry of a slot holding `view`
 /// (`victory_shader::emit::SLOT_ADDRESSES`): the title address the console's
 /// descriptor of a buffer view holds in dwords 0 and 1, where the view's first
-/// element is ([`buffer_range`]); 0 for a texture view and anything else.
+/// element is ([`buffer_range`]), or a ray-tracing acceleration structure's
+/// location ([`view_address`]); 0 for a texture view and anything else.
 fn slot_address(view: &View) -> u64 {
-    buffer_range(view).map_or(0, |range| range.0)
+    view_address(view)
+}
+
+/// The title address a program reads as a view's address (dwords 0 and 1 of
+/// its console descriptor). A ray-tracing acceleration structure's shader
+/// view has no resource: its description holds the structure's address
+/// (`Location`, dwords 4 and 5), the structure the program walks with
+/// `image_bvh64_intersect_ray` from that address; it read as 0, and the
+/// traces walked memory at address 0 (our runs log "a shader takes the
+/// address of a buffer view that is not there"; upstream VIctory pull
+/// request #2098 by moe-miau, for the world's traced pass f607780aa8e502d0).
+/// Any other view: its buffer's first byte ([`buffer_range`]), or 0.
+/// `VICTORY_AS_ADDRESS=0` gives 0 for the structure, as before.
+pub(crate) fn view_address(view: &View) -> u64 {
+    const ACCELERATION_STRUCTURE: u32 = 11;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match view {
+        View::Shader(_, Some(desc))
+            if desc[1] == ACCELERATION_STRUCTURE
+                && *ON.get_or_init(|| std::env::var_os("VICTORY_AS_ADDRESS").is_none_or(|v| v != "0")) =>
+        {
+            u64::from(desc[4]) | u64::from(desc[5]) << 32
+        }
+        _ => buffer_range(view).map_or(0, |range| range.0),
+    }
 }
 
 /// The title memory a buffer shader or unordered access view reads: its
@@ -2768,6 +2793,29 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ray-tracing acceleration structure's view has no resource: its view
+    /// address is the description's location, not 0 (upstream #2098). A
+    /// buffer view placed in memory keeps its first element's address.
+    #[test]
+    fn an_acceleration_structures_view_address_is_its_location() {
+        // Format 0, dimension 11, the default component mapping, then the
+        // location 0xd_5f1c_0000.
+        let mut words = [0u32; 10];
+        (words[1], words[2], words[4], words[5]) = (11, 0x1688, 0x5f1c_0000, 0xd);
+        assert_eq!(view_address(&View::Shader(0, Some(words))), 0xd_5f1c_0000);
+        assert_eq!(slot_address(&View::Shader(0, Some(words))), 0xd_5f1c_0000);
+        // A placed buffer view: dimension 1, 64 elements of R32 from element
+        // 2, its memory at 0x1_2345_6700 (description dwords 10 and 11).
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[4], desc[6], desc[10], desc[11]) = (41, 1, 0x1688, 2, 64, 0x2345_6700, 1);
+        assert_eq!(view_address(&View::Placed(false, resource, desc)), 0x1_2345_6708);
+        // A texture view (dimension 4): 0.
+        words[1] = 4;
+        assert_eq!(view_address(&View::Shader(0, Some(words))), 0);
+    }
 
     /// A shader view in the sRGB twin of a linear texture's format, or the
     /// linear twin of an sRGB one, reads with its own conversion where the
