@@ -110,6 +110,12 @@ section 2). Things that have cost time:
 - **Do not run code fetched from elsewhere without the user's say-so.**
 - **Leave other sessions' worktrees and branches alone** unless the user
   tells you they are done.
+- **Work only in your own worktree.** A shell command that ends outside it
+  can leave your next command in the main folder: twice an agent's
+  `git checkout` there moved the shared folder onto another branch, and the
+  next merge landed on that branch. Give git its folder (`git -C <your
+  worktree> ...`) or `cd` into it in the same command, and never switch
+  branches, commit or reset in the main folder.
 - Keep the user's paths, name and e-mail out of files and out of requests
   to outside services.
 

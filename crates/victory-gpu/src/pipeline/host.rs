@@ -208,6 +208,43 @@ impl GraphicsState {
         )
     }
 
+    /// The blend state the host pipeline is made with: the title's, with
+    /// blending off for the targets whose format the host cannot blend
+    /// ([`without_unblendable`]).
+    fn host_blend(&self) -> D3D12_BLEND_DESC {
+        without_unblendable(self.blend, &self.targets, blendable)
+    }
+
+    /// The depth, stencil, cull and blend state in short, for the frame
+    /// listing.
+    fn short(&self) -> String {
+        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend.RenderTarget[0]);
+        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            format!(
+                "fail {} depth-fail {} pass {} func {}",
+                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+            )
+        };
+        format!(
+            "depth {} write {} func {}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+            d.DepthEnable.as_bool(),
+            d.DepthWriteMask.0,
+            d.DepthFunc.0,
+            d.StencilEnable.as_bool(),
+            d.StencilReadMask,
+            d.StencilWriteMask,
+            face(&d.FrontFace),
+            face(&d.BackFace),
+            r.CullMode.0,
+            r.FrontCounterClockwise.as_bool(),
+            b.BlendEnable.as_bool(),
+            b.SrcBlend.0,
+            b.DestBlend.0,
+            b.BlendOp.0,
+            b.RenderTargetWriteMask
+        )
+    }
+
     /// The vertex buffer slots the input layout reads.
     fn slots(&self) -> u32 {
         self.inputs
@@ -239,6 +276,81 @@ impl GraphicsState {
             })
             .collect()
     }
+}
+
+/// `blend` with blending switched off for the targets of `targets` whose
+/// format is not `blendable`; unchanged if every target it blends is.
+///
+/// The title blends into integer targets: its pipeline of a mesh and a
+/// pixel shader that draws into R32_FLOAT, R8G8B8A8_UNORM and R8_UINT
+/// keeps the larger value (`BLEND_OP_MAX`) in all three. Direct3D 12 on
+/// the PC refuses a pipeline that blends an integer target (`E_INVALIDARG`
+/// from `CreatePipelineState`, so the pipeline's two draws a frame were
+/// dropped); the console's GPU has no blending for integer formats and
+/// passes what the shader writes (the colour buffer's blend bypass, which
+/// its open driver sets for every pure-integer format).
+/// shortcut: that the console's runtime sets the bypass for these targets
+/// is taken from the open driver for the same GPU family, not measured.
+///
+/// One target blended differently from the others needs independent
+/// blending: without it target 0's description stands for all of them, so
+/// it is copied to each first.
+fn without_unblendable(
+    blend: D3D12_BLEND_DESC,
+    targets: &D3D12_RT_FORMAT_ARRAY,
+    blendable: impl Fn(DXGI_FORMAT) -> bool,
+) -> D3D12_BLEND_DESC {
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let of = |i: usize| blend.RenderTarget[if independent { i } else { 0 }];
+    let count = (targets.NumRenderTargets as usize).min(blend.RenderTarget.len());
+    let refused = |i: usize| {
+        let format = targets.RTFormats[i];
+        of(i).BlendEnable.as_bool() && format != DXGI_FORMAT_UNKNOWN && !blendable(format)
+    };
+    if !(0..count).any(refused) {
+        return blend;
+    }
+    let mut host = blend;
+    host.IndependentBlendEnable = true.into();
+    for i in 0..host.RenderTarget.len() {
+        host.RenderTarget[i] = of(i);
+        if i < count && refused(i) {
+            host.RenderTarget[i].BlendEnable = false.into();
+        }
+    }
+    host
+}
+
+/// Whether the host blends into render targets of `format`
+/// (`D3D12_FORMAT_SUPPORT1_BLENDABLE`), asked once per format. Without a
+/// host, or if the question fails, yes: the state stays the title's.
+fn blendable(format: DXGI_FORMAT) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(i32, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, yes)) = known.iter().find(|k| k.0 == format.0) {
+        return yes;
+    }
+    let Some(host) = host() else {
+        return true;
+    };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    // SAFETY: a plain query into our own structure.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    };
+    let yes = asked.is_err() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_BLENDABLE.0 != 0;
+    if !yes {
+        tracing::info!(format = format.0, "the host does not blend into this format: pipelines that blend such a target write it unblended");
+    }
+    known.push((format.0, yes));
+    yes
 }
 
 /// One input element: vertex buffer slot, byte offset, format.
@@ -561,7 +673,11 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    // With the state: the same two shaders make a pipeline
+                    // under another state (`victory translate --pipelines`
+                    // with `VICTORY_PAIRS`), so the state is what the host
+                    // refuses.
+                    tracing::warn!(error = %e, ?shaders, state = %state, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
                 }
@@ -578,7 +694,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
-                state: String::new(),
+                state: g.short(),
             });
         }
 
@@ -606,7 +722,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -690,33 +806,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                format!(
-                    "depth {} write {} func {}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            state: g.short(),
         })
     }
 }
@@ -762,7 +852,7 @@ fn mesh_pipeline(
         root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
         mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
         raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
@@ -862,6 +952,107 @@ mod tests {
             t[0] = uint3(0, 1, 2);
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
+
+    /// As [`PS`], with an integer second target.
+    const PS_INT: &str = "struct O { float4 a : SV_Target0; uint b : SV_Target1; };
+        O main() { O o; o.a = 1; o.b = 3; return o; }";
+
+    /// A blend description that keeps the larger value in every target.
+    fn max_blend(independent: bool) -> D3D12_BLEND_DESC {
+        let mut blend = GraphicsState::default().blend;
+        blend.IndependentBlendEnable = independent.into();
+        for (i, rt) in blend.RenderTarget.iter_mut().enumerate() {
+            rt.BlendEnable = (independent || i == 0).into();
+            rt.SrcBlend = D3D12_BLEND_ONE;
+            rt.DestBlend = D3D12_BLEND_ONE;
+            rt.BlendOp = D3D12_BLEND_OP_MAX;
+            rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+            rt.DestBlendAlpha = D3D12_BLEND_ONE;
+            rt.BlendOpAlpha = D3D12_BLEND_OP_MAX;
+        }
+        blend
+    }
+
+    fn formats(list: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: list.len() as u32,
+            ..Default::default()
+        };
+        targets.RTFormats[..list.len()].copy_from_slice(list);
+        targets
+    }
+
+    /// Blending goes off for the targets the host cannot blend and stays
+    /// as the title set it for the others, whether the title described
+    /// each target or one for all; a state that blends only what the host
+    /// blends is not touched.
+    #[test]
+    fn blending_goes_off_for_targets_the_host_cannot_blend() {
+        let integer = |f: DXGI_FORMAT| f != DXGI_FORMAT_R8_UINT;
+        let targets = formats(&[DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        for independent in [true, false] {
+            let title = max_blend(independent);
+            let host = without_unblendable(title, &targets, integer);
+            assert!(host.IndependentBlendEnable.as_bool());
+            let on: Vec<bool> = host.RenderTarget[..3].iter().map(|rt| rt.BlendEnable.as_bool()).collect();
+            assert_eq!(on, [true, true, false], "independent {independent}");
+            // What the blended targets do is the title's.
+            for rt in &host.RenderTarget[..2] {
+                assert_eq!(rt.BlendOp, D3D12_BLEND_OP_MAX);
+                assert_eq!(rt.DestBlend, D3D12_BLEND_ONE);
+            }
+            // The write mask of the unblended target too.
+            assert_eq!(host.RenderTarget[2].RenderTargetWriteMask, title.RenderTarget[2].RenderTargetWriteMask);
+        }
+        // One description for all targets, none of them refused: as given.
+        let plain = formats(&[DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        let host = without_unblendable(max_blend(false), &plain, integer);
+        assert!(!host.IndependentBlendEnable.as_bool());
+        // A refused format the state does not blend: as given.
+        let mut off = max_blend(true);
+        off.RenderTarget[2].BlendEnable = false.into();
+        assert!(without_unblendable(off, &targets, integer).RenderTarget[1].BlendEnable.as_bool());
+        assert_eq!(
+            format!("{:?}", without_unblendable(off, &targets, integer)),
+            format!("{off:?}")
+        );
+        // A slot past the bound targets is no target.
+        let two = formats(&[DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert_eq!(
+            format!("{:?}", without_unblendable(max_blend(true), &two, integer)),
+            format!("{:?}", max_blend(true))
+        );
+    }
+
+    /// The title's state that the host refused: a mesh pipeline that keeps
+    /// the larger value in a float and in an integer target is made (it
+    /// was `E_INVALIDARG`: Direct3D 12 blends no integer target).
+    #[test]
+    fn a_mesh_pipeline_that_blends_an_integer_target_is_made() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
+        let ps = compile(&dxc, dir.path(), PS_INT, "ps_6_5");
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.blend = max_blend(true);
+        g.targets = formats(&[DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8_UINT]);
+        assert!(!blendable(DXGI_FORMAT_R8_UINT), "the host blends R8_UINT");
+        assert!(blendable(DXGI_FORMAT_R32_FLOAT));
+        let name = super::super::library::name("mesh blend test", &root_blob, &[&ms, &ps], &g.describe());
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, &name).expect("made");
+    }
 
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
