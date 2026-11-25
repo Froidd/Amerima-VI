@@ -167,7 +167,9 @@ default with a switch back: `VICTORY_CARD_BUFFERS=0` (title buffer copies
 of `VICTORY_CARD_BUFFERS_MIN_MB`, 1, or more on the card, up to
 `VICTORY_CARD_BUFFERS_MB`, 1024), `VICTORY_MAPPING_RANGES=0` (texture
 reads and remappings wait for each other only where their bytes meet),
-`VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
+`VICTORY_INDIRECT_WINDOW=0` (indirect draws that walk an argument buffer
+read records clamped a window at a time, S-8), `VICTORY_INDIRECT_CARD_BUDGET=0`
+(the clamp's budget in the card's memory, S-8), `VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
 2026-11-25 where `emit/bitcode/converge.rs` proves its barriers, as the
 other wave64 forms that add barriers; `=1` the unproved forms).
 `VICTORY_SHADER_OPT=0` turns the shader clean-up passes off.
@@ -208,7 +210,7 @@ putting your name on it.
 
 | ID | Task | Done when | Status |
 |---|---|---|---|
-| P-1 | **Light in shadow.** The title's ray-traced bounce light and its ray-traced lamp and sun shadows do not run, so what the sun does not hit is black. `docs/fork-ray-tracing.md` says what the title does and what is built (`VICTORY_BVH_BUILDER`, off by default: 59 of 64 trace programs translate, nothing is lit by them yet). Since 2026-11-25 all 53 builder programs have host pipelines and the builder runs (quarantined, no device removal). Title memory by address no longer runs out of copies (8,191; the world numbers 3,000-3,800, 13-15 GB of host memory) and readers no longer declare every copy written (frames 4.7-6.2 s to 0.8-1.2 s with the builder on), but what the builder first reaches through pointers in memory still reads zeros in its first frames (`memory.rs`, `docs/fork-ray-tracing.md`); the cure is title memory read in place | shadowed ground and interiors are lit in a capture | todo |
+| P-1 | **Light in shadow.** The title's ray-traced bounce light and its ray-traced lamp and sun shadows do not run, so what the sun does not hit is black. `docs/fork-ray-tracing.md` says what the title does and what is built (`VICTORY_BVH_BUILDER`, off by default: 59 of 64 trace programs translate, nothing is lit by them yet). Since 2026-11-25 all 53 builder programs have host pipelines and the builder runs (quarantined, no device removal). Title memory by address no longer runs out of copies (8,191; the world numbers 3,000-3,800, 13-15 GB of host memory) and readers no longer declare every copy written (frames 4.7-6.2 s to 0.8-1.2 s with the builder on), Since the evening of 2026-11-25 every page a shader can reach by address has its entry before a shader runs (`memory.rs`, "Every page ahead": a view's page through the long view's copy of the same bytes, every page of every view as it is mapped, every committed window of a private GPU block): quarantined run `rtl-b1` found 1 title page empty in the first frame, 1-5 in six later frames (covered since by following views at submission), 0 in the others, against 764-819, 110-386, 0-46 before; 13.8 GB of copies as before, but in the first world frame. Stores mark their page (`emit/store_marks.rs`, after fxceless/victory-fork#346); unquarantined the page pool is read in place (its section made committed, opened as a heap: no copies of the 6.2 GB long view). Cost on correct memory: 1.5-3.4 s a frame (0.3-1.3 s GPU, 0.8-1.6 s copies). Open: the title's code stops 40 s to 6.5 minutes into the quarantined runs (worker threads also seen asserting without the builder); the first run without quarantine (`rtl-c2`) stopped the title 10 s after the builder started, reading pointers of -1 at the addresses fxceless/victory-fork#346 reports (so not the zeros: something the builder writes back); the big pool section was refused as a heap there; no traced light seen yet (a texel census of dumped textures now says what each holds) | shadowed ground and interiors are lit in a capture | doing |
 | P-2 | Programs still refused. Offline census (`VICTORY_HOST_WAVE=32`, 19,108 containers): 72 refused before, 14 after (2026-11-24). Done: `a descriptor read only as data` (35 heap textures read for their sizes: the host's table of view kinds by slot, `SLOT_KINDS`), `v_permlanex16_b32`/`v_permlane16_b32`, `v_cvt_f32_f64` and wave sums of doubles (bit for bit), `the first half of an interpolation` (8), a table buffer's record count (`USER_VIEW_RECORDS`, ceb5eb68cd99cb07); the 10 lane-mask programs translate since the merge of 90228a7. The 5 `a wave sum of doubles where not every lane runs` (lane counts in lane branches and in a loop the lanes leave apart, 8x8 groups) translate exactly since 2026-11-25 in the wave-wide form (on by default, before the approximate forms). Left (6 refused offline): 5 compute programs that read a heap buffer view's address and walk memory by it (`a descriptor's address or format read as data`: needs view addresses by heap slot), and `f133e35efed2a48a` (`a lane mask exchanged where not every lane runs`: a WaveActiveAllTrue inside five lane branches in groups of two console waves, which the wave-wide form cannot take; one of the five is a bounds early-out by `s_cbranch_execnz` over a far jump, which `without_early_outs` does not take yet). None of it run in the title yet | each reason fixed or shown not to matter for the picture | doing |
 | P-4 | **Wave64 compute programs in an approximate form.** On a host of 32-lane waves a console wave64 program whose cross-lane code cannot be given a group barrier runs with each host wave taking its own wave-wide results. Offline (`VICTORY_HOST_WAVE=32 victory translate --list`): 203 programs get another form, 19 of them approximate (30 on the morning of 2026-11-25, 39 before); 9 of the 16 bound in a 7-minute world run are left. Made exact: slots of several dwords in the allocation idiom, a register written again under the idiom's own condition, a wave's result combined into group memory by one lane; then (evening of 2026-11-25) the form with the lane branches taken wave-wide (`emit::widen`), on by default wherever the module as written is proved to bring every thread of the group to each group barrier alike (`emit/bitcode/converge.rs`; `VICTORY_WAVE_WIDE=1` the old unproved form, `=0` off) and built from the program as it is: 25 programs use it, among them 4 of the 7 bound light loops in which every lane takes every light of the wave's OR (ce2378e5e8711aad, 136986812880cead, the light-atlas c06aa62112ffba4c and 2561af9577c47289), the wave-minimum test 0a5d4f9047b3dce4, the first-lane reads 0a5ecfee6b79e13b and c4183d3cbee28e8e, the compaction 8dd8d739047fe557, and 5 that still needed 64-lane waves (369cbe906ea72764 and 2cc4c197ee29e291 of the LDS programs). Runs 121-124's lost card in the light-atlas programs was most likely the old form's base (without skips): a wave with no lane left walked a wave-wide loop whose exit asks the lanes, to the iteration limit, two barriers a round. Also fixed: a lane loop's exit block was taken as one every lane runs (two exact forms that exchanged there are approximate now: c1eee35dbc50a9ef, da903250b26c2b55); `lane_uniform` reads every operand (fxceless/victory-fork#354). Left, bound: 3 light loops (be14e72d86362031, a53a7977fe762268, b7953a05b189dfc1) and d3e5b737ea7cc150, whose wave-wide form the proof refuses only for a lane loop before the first exchange that the iteration limit closes by the program's end (a thread held there leaves, the next barrier waits for it: an exit to the loop's end instead would lift it); 3 tests that pick a path in groups of several console waves (fa0bd10a35bfef3c, ce79e9eba7ae0348, 20b78ee12ecdb57d: no wave-wide form there); e4a9f58e3acfcf7b (a waterfall loop the wave-wide form refuses). One title run with it (2026-11-25, 420 s planned): the title's own code faulted 35 s into the world, as the run before it on this machine did (the saved-game pitfall of section 2?); no device removal until then, with ce2378e5e8711aad, 136986812880cead, 369cbe906ea72764 and 8dd8d739047fe557 in the wave-wide form bound and given host pipelines; the light-atlas pair was bound but had no pipeline yet, so the form is not confirmed in a run for them. Open leads: the forms without skips walk lane loops with EXEC clear, which a `vccz` exit keeps going to the iteration limit in those lanes (not measured); a `v_readfirstlane_b32` that is a program's only cross-lane step is taken per host wave without being counted (#354's other half) | every bound program exact, or shown to give each thread the console's result | doing: 20 made exact, 19 left and counted |
 | P-3 | The first gameplay room is sometimes not drawn after the cutscene (README, known problems) | reproduced and explained | done on the branch of 2026-11-25: every run through the whole opening lost the room's walls, floor and ceiling (and in some a body's torso), a boot from the opening's own save never did. Host copies of the title's physical pages missed what was written through another view of the same pages (the title maps all 6 GiB once and the same pages again in some 130,000 small views; a copy guards one address) and what DirectStorage reads into pages already mapped (all 96,256 requests of a run). With the guards on every view and the runtime's writes told, the room is whole in a run through the whole opening, and the copies that differ from title memory in what a room frame's lists ask for fall from 520-580 MB to 45-150 KB; cost about 15 ms of copies a frame (guard faults 195 to 406 a frame). `VICTORY_GUARD_ALIASES=0`, `VICTORY_PAGE_WRITES=0` go back |
@@ -216,6 +218,13 @@ putting your name on it.
 | P-6 | **Black faces, black posters: textures picked by index that are not made yet.** The faces of the opening's characters are black with glowing eyes (G-buffer albedo exactly 0 at the face; magenta and lit with `VICTORY_MISSING_TEXTURES=magenta`): their programs (and decals, many materials) pick textures from the view heap by an index they compute, and such a slot reads zeros until the queue of `State::heap_textures` makes it. Runs `skin4`/`skin5` (2026-11-25): 11,000-26,000 due slots for 500 frames and more, every pass stopped at its 250 ms budget after some 200 slots (1.2 ms a slot). Since then the budgets grow with the backlog (to 1 s and 768 MB at 8,192 due): run `skin7` (merged main, alone on the card, 600 s) looked at 411 slots a pass and held 60-4,300 due slots after its first frames, and the same cutscene shot whose face was black (`skin1`, frame 1605) or magenta (`skin4`, 1822) shows the face textured and lit (`skin7`, 1918); the characters behind her are still magenta in that frame, their textures not made yet; world frames averaged 771 ms there (not a comparison: main had moved). Not black for this reason: the far shot's ground (not magenta: lighting), the 16x16 dark squares on skin in the lighting buffer (tile-shaped, albedo smooth: the ray-traced shadow mask, P-1). Worker threads for the making and detiling (`texture_prep.rs`, `VICTORY_TEXTURE_WORKERS=1`, off by default): `speed-tex-base` 585 ms a frame (235 in the pass), `speed-tex-prep` 404 ms (67) but the backlog stalled and faces went black, `speed-tex-prep2` 726 ms (160): slots the title writes again are prepared again whole (228,000 preparations); needs preparation once per texture content, the taking budgeted apart. Open: a pass in the order of what is drawn (the queue serves slots no draw reads first as often as the ones on screen); the frame time a backlog costs now; whether the room's posters are the same cause (no run reached the room) | the opening's faces and the room's posters are textured in a capture | doing (skin): faces done in the opening; the room not reached in a run since |
 
 ### Speed
+
+Run `speed-main-m10` (2026-11-25, main with the texture budget, S-8 and
+the by-address work merged; alone on the card, 1,200 s, default switches):
+through the opening into the first room, no device removal, faces textured
+in every shot; the room 290-315 ms a frame at 4,720 draws (preparing 80,
+of it copies 53 ms / 207 MB; GPU 160; copying back 38 ms / 80 MB), the 5k
+shots 308 ms.
 
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
@@ -230,8 +239,8 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | S-4 | The slowest compute passes at half resolution or cheaper forms, once S-1 names them | GPU time per frame down, same picture | todo; with S-5 the slowest left are `5cf00dc39042edaf` (lights per tile, 94 samples per light) and `14264103296aa43a`, 6-10 ms each |
 | S-5 | Title buffer copies of 1 MiB or more on the card (`VICTORY_CARD_BUFFERS_MIN_MB` 16 to 1, `VICTORY_CARD_BUFFERS_MB` 512 to 1024) | the 5k shots faster, same picture | done (2026-11-25): section 5 |
 | S-6 | Texture refreshes no longer wait for every remapping (the lock over all of title memory, fork #95) | no "waiting for title memory to hold still" at scene changes | done (2026-11-25): 0 ms; the scene change's textures 67 to 13 ms median |
-| S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | todo |
-| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | todo |
+| S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | measured (2026-11-25), stays off: with 4,096 MB allowed 2.2 GB of windows went to the card (3,109 MB of copies there in all), the card stood at 12.6 of a 14.3 GB budget, 240 MB a frame went up to it (130 before), and the 5k shots were no faster on the card (GPU 167 ms against 154 in the run before it; frame 310 against 325, under a fifth). Section 5 |
+| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone |
 
 ### Stability and tooling
 
@@ -444,3 +453,62 @@ was 1-9 ms a frame, a hundred-odd textures. Detiling on worker threads
 (fork pull requests #92, #271) would win those few ms; the fix is the
 lock by range (fork #95, carried over): a read in place and a change of
 mapping wait for each other only where their bytes meet.
+
+### The card's time on 2026-11-25 (S-7, S-8)
+
+Diagnostics builds of `0837d71` (base) and of it with S-8 (fork #220
+carried over, windows on), one shader cache for both
+(`VICTORY_SHADER_CACHE_TAG`; the translator is the same), each run 600 s
+from a fresh copy of a data folder with a profile and no world save. The
+runs went one at a time through the script's lock (after its fixes of
+that night: earlier pairs, with two or three titles at once, were thrown
+away), the titles and builds on the machine sampled every 20 s: the 5k
+shots of every run below ran with no other title and no build.
+
+| Run | 5k shots: ms (prep / GPU / back) | Clamps a frame | Notes |
+|---|---|---|---|
+| base (`speed-card-r1-base`) | 353 (88 / 200 / 44) | 4,672 | another title ran in its first 80 s (menus), not in the shots |
+| S-8 (`speed-card-r1-s8`), right after | 325 (91 / 154 / 41) | 2,542 | |
+| S-8 and `VICTORY_CARD_WINDOWS_MB=4096` (`speed-card-r1-s8-win`) | 310 (84 / 167 / 41) | | 525-621 copies on the card, 2.7-3.1 GB (941 MB before); the card at 12.6 of a 14.3 GB budget; 240 MB a frame sent up (130); another title ran during the opening's first shots, not the 5k shots |
+| S-8, clamps wait only after writes (`speed-card-r2-s8b`, an hour later) | 319 (86 / 160 / 39) | 2,559, 887 of them waiting | left out: no gain |
+
+S-8: what the clamp of an indirect execution cost was its waits, not its
+work. Every execution was clamped alone, between a wait for every earlier
+shader write and another, and followed by a move of the clamped records
+back to the common state: the card drained around each of some 4,700 a
+frame. Now (fork #220, read line by line and carried over in
+`indirect.rs`, `host.rs`, `draw.rs`): the clamped records stay readable
+as arguments until the next clamp (one state change per list, at its
+end), a clamp's group charges the budget once instead of 64 threads
+racing for it, the budget lives in the card's memory
+(`VICTORY_INDIRECT_CARD_BUDGET=0` puts it back in mapped memory), and
+windows (`draw.rs`, `windows`; before behind `VICTORY_INDIRECT_WINDOW=1`)
+clamp up to 64 records a draw walks to in one pass. The clamps fell from
+4,672 to 2,542 a frame and the card's time in the 5k shots from 200 to
+154 ms. Picture: the captures of both runs show whole shots with nothing
+missing (frames 150, 250 and 400 of the world; the runs reached
+different shots at those frames, so no frame-by-frame comparison).
+`VICTORY_INDIRECT_WINDOW_CHECK=1` (fork #220, diagnostics) clamps every
+record a window serves again just before its draw and compares; it was
+not run in the title. What can write a record between a window's clamp
+and its draw ends the window (a dispatch, a draw whose shaders can store,
+an indirect dispatch), and the title's copies into buffers are made on
+the CPU at submission, before any of the list runs.
+
+What is left of the clamps, from a captured frame's listing replayed
+against the window rules (frame 1,404 of `speed-card-r1-s8`): 1,566
+indirect dispatches, each clamped alone (a dispatch may write what the
+next one reads), and 1,184 of 2,161 mesh draws, whose records lie
+scattered over a buffer (one list reads them backwards, another 480
+bytes apart; a wider step limit gains nothing). A clamp that waits only
+where shader work that may write was recorded since the list's last wait
+(887 of 2,559 clamps a frame waited) gave no gain (`speed-card-r2-s8b`,
+GPU 160 ms against 154): the state changes of the scratch buffer around
+each clamp seem to cost what the waits did. Kept on a local branch
+(`card-s8b-wip`), not merged.
+
+S-7: windows outside buffers on the card gave no gain on the card in the
+5k shots (167 ms against 154) and cost memory the textures need (12.6 of
+14.3 GB in use; the textures' own rule stops at nine tenths of the
+budget). The passes that collapsed with S-5 read title buffers; the
+windows hold vertices and constants. Off; not worth more runs.

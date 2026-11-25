@@ -91,6 +91,13 @@ section 2). Things that have cost time:
 - Every new `victory.exe` has a cold shader cache: the first run translates
   while the title waits. Run `victory precompile` first, or do not read
   speed off a first run.
+- Several sessions share the machine: a build, `precompile` or test run
+  during another session's measured run spoils it (a run read 950 ms a frame
+  where a quiet machine reads 290). Put the build and the precompile of a
+  run into `VICTORY_BEFORE` (run once the lock is held), name measured runs
+  `speed-*`, and start nothing heavy while another session's `speed-*.raw`
+  exists in the runs folder. The lock is first come, first served; keep at
+  most two runs queued.
 - Windows will not replace a running `victory.exe`: a build during a run
   fails, and it disturbs the measurement anyway.
 - The automatic captures are frames whose number is a power of two; the
