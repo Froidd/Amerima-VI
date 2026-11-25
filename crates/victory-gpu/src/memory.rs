@@ -585,7 +585,8 @@ pub(crate) fn ready(
             m.stats.refreshed += len;
         }
         if n >= written {
-            shadow.gpu_writes(list, start, len);
+            // Stores by address are not marked (`victory_shader::emit`).
+            shadow.gpu_writes(list, start, len, false);
             m.stats.written += len;
         }
     }

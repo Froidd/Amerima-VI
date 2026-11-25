@@ -53,6 +53,23 @@
 //! * **Texture atomics** use a scalar integer UAV. The host binds R32_UINT
 //!   for 32-bit operations and R32G32_UINT for 64-bit operations. The latter
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
+//! * **Write marks** (added 2026-11-25, from upstream; only inside
+//!   [`with_view_marks`]): every store or atomic through an unordered buffer
+//!   view of the view heap also sets bits in the root UAV
+//!   `u`[`SLOT_VIEW_WRITES`] in [`ROOT_CBV_SPACE`], a bitmap of
+//!   [`VIEW_WRITE_BITS`] bits, so that the host compares after a submission
+//!   only the 64 KiB title pages shaders wrote, not every byte the views
+//!   reach. The root SRV `t`[`SLOT_VIEW_MARKS`] there holds two dwords per
+//!   heap slot: a base bit, and the offset of the view's first byte in its
+//!   page (bits 0-15) with the bytes per element of a typed view (bits
+//!   16-31). A write of byte `x` of the view (an element times the stride
+//!   plus the offset; a typed element times its size) sets bit
+//!   `base + ((offset + x) >> 16)` for the write's first and last byte, at
+//!   most [`VIEW_WRITE_BITS`] − 1. Base [`VIEW_MARK_NONE`]: nothing is
+//!   marked. A shader marks its writes when its root SRVs hold
+//!   [`SLOT_VIEW_MARKS`]; a program with a write through a heap buffer view
+//!   the lowering cannot mark is translated without marks. Writes through
+//!   root views and to title memory by address are not marked.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
 //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
@@ -97,6 +114,8 @@ mod lane_tests;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
+mod memory_tests;
+#[cfg(all(test, windows))]
 mod prefix_tests;
 mod rect;
 mod sampler;
@@ -133,7 +152,9 @@ pub use shader::{
     SLOT_KIND_UAV,
     SLOT_KINDS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_RECORDS, set_view_heap_limit, slot_kind, view_heap_limit,
+    SLOT_VIEW_MARKS, SLOT_VIEW_WRITES, VIEW_MARK_NONE, VIEW_WRITE_BITS,
 };
+pub use lower::with_view_marks;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -215,6 +236,15 @@ pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = env!("VICTORY_SHADER_SOURCE_HASH").as_bytes().to_vec();
     out.extend_from_slice(&translation_settings());
     out
+}
+
+/// Whether translations for a run mark the pages their shaders write
+/// through buffer views ([`with_view_marks`]), and the host compares only
+/// those pages after a submission: on unless `VICTORY_MARKED_PAGES=0`. The
+/// switch joins the shader cache's key, as every switch read here does.
+pub fn marked_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MARKED_PAGES").is_none_or(|v| v != "0"))
 }
 
 /// [`translation_fingerprint`] without the translator's source: the build

@@ -830,6 +830,12 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Write marks (`victory_shader::emit::SLOT_VIEW_WRITES`): the bitmap its
+    /// shaders set a bit in for each title page they write through views, and
+    /// its mapping; made when a draw first binds it, read after the list ran
+    /// ([`compared`]) and cleared when it is reset. One per list, so that
+    /// submissions in the air at once ([`relay`]) keep their marks apart.
+    marks: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -1922,8 +1928,10 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
-    /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shaders write a range (address, bytes) of a buffer's host copy, and
+    /// whether every write there marks its page (`victory_shader::emit`,
+    /// "Write marks"; [`compared`]).
+    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool),
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
@@ -3097,7 +3105,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
+            if let Step::GpuWrite(shadow, address, len, _) = step {
                 let range = (*address, *address + *len);
                 match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                     Some((_, ranges)) => {
@@ -3111,6 +3119,50 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         }
     }
     back
+}
+
+/// Write marks (`victory_shader::emit`, "Write marks"): of the ranges `back`
+/// that the shaders of `runs` declared, what to compare after they ran. A
+/// range only shaders that mark their writes through views declared is
+/// compared on the pages they marked (`crate::shadow::Shadow::marked_parts`;
+/// the world declared 2.8-4.5 GB a frame for a few MB written, upstream
+/// measured); any other range whole. In `back`'s order. With
+/// `VICTORY_MARKED_PAGES=0` nothing is marked and this is `back`.
+fn compared(back: &[Declared], runs: &[&HostList]) -> Vec<Declared> {
+    let mut whole = std::collections::HashSet::new();
+    let mut any = false;
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::GpuWrite(shadow, address, len, marked) = step {
+                if *marked {
+                    any = true;
+                } else {
+                    whole.insert((std::sync::Arc::as_ptr(shadow) as usize, *address, *address + *len));
+                }
+            }
+        }
+    }
+    if !any {
+        return back.to_vec();
+    }
+    let mut bits = Vec::new();
+    for list in runs {
+        list.marked_into(&mut bits);
+    }
+    back.iter()
+        .map(|(shadow, ranges)| {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let mut out = Vec::new();
+            for &(from, to) in ranges {
+                if whole.contains(&(key, from, to)) {
+                    out.push((from, to));
+                } else {
+                    out.extend(shadow.marked_parts(from, to, &bits));
+                }
+            }
+            (shadow.clone(), out)
+        })
+        .collect()
 }
 
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
@@ -3166,13 +3218,14 @@ fn read_backs(list: &HostList) {
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
-/// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
+/// into title memory, and the ranges are done with. `compare`: the parts
+/// of `back` to compare ([`compared`]), in its order.
+fn hand_back(back: &[Declared], compare: &[Declared]) {
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for (shadow, declared) in back {
+        for (shadow, declared) in compare {
             if shadow.carded() {
                 continue;
             }
@@ -3203,7 +3256,7 @@ fn hand_back(back: &[Declared]) {
         }
         return;
     }
-    for (shadow, declared) in back {
+    for ((shadow, declared), (_, parts)) in back.iter().zip(compare) {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
@@ -3215,7 +3268,7 @@ fn hand_back(back: &[Declared]) {
         // MB shaders wrote. Only ranges that overlap or touch are
         // joined: what lies between two was not given to shaders (the
         // snapshot does not hold it).
-        let mut sorted = declared.clone();
+        let mut sorted = parts.clone();
         sorted.sort_unstable();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for (from, to) in sorted {
@@ -3362,6 +3415,7 @@ impl Host {
                 prelude,
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
+                marks: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
@@ -3561,7 +3615,7 @@ impl Host {
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
         for list in runs {
             for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
+                if let Step::GpuWrite(shadow, address, len, _) = step
                     && shadow.carded()
                 {
                     let range = (*address, *address + *len);
@@ -4364,7 +4418,8 @@ impl Host {
                         }
                     }
                 }
-                relay_hand_back(&back);
+                let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                relay_hand_back(&compared(&back, &runs));
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -4778,7 +4833,15 @@ impl Host {
                         }
                     }
                 }
-                hand_back(&back);
+                let runs: Vec<&HostList> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Late::Run(f) => Some(f),
+                        _ => None,
+                    })
+                    .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                    .collect();
+                hand_back(&back, &compared(&back, &runs));
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -5084,7 +5147,7 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = declared_writes(runs);
-        hand_back(&back);
+        hand_back(&back, &compared(&back, runs));
         if let Some(card) = card {
             self.card_done(card);
         }
@@ -5407,6 +5470,16 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(Some((_, data))) = self.marks.get() {
+            // The bits handed out so far, and the last one, where marks off
+            // every copy land.
+            let last = (victory_shader::emit::VIEW_WRITE_BITS / 32) as usize - 1;
+            // SAFETY: the list's own mapped bitmap; it is not executing.
+            unsafe {
+                std::ptr::write_bytes(*data as *mut u32, 0, crate::shadow::marked_words().min(last));
+                (*data as *mut u32).add(last).write_volatile(0);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -5890,10 +5963,11 @@ impl HostList {
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        marked: bool,
     ) {
         self.deferred()
             .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+            .push(Step::GpuWrite(shadow.clone(), address, len, marked));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -5960,6 +6034,43 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Write marks: the host address of the list's written-pages bitmap
+    /// (`victory_shader::emit::SLOT_VIEW_WRITES`), made zeroed on first use.
+    /// `None` if it cannot be made.
+    pub(crate) fn view_writes(&self) -> Option<u64> {
+        let (buffer, _) = self
+            .marks
+            .get_or_init(|| {
+                let bytes = u64::from(victory_shader::emit::VIEW_WRITE_BITS / 8);
+                let (b, d) = host()?.shared_buffer(bytes)?;
+                name(&b, || "pages written through views".into());
+                // SAFETY: our mapped buffer of `bytes` bytes.
+                unsafe { std::ptr::write_bytes(d, 0, bytes as usize) };
+                Some((b, d as usize))
+            })
+            .as_ref()?;
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer.GetGPUVirtualAddress() })
+    }
+
+    /// Write marks: joins the bits the list's shaders set (it has run) into
+    /// `bits`, over the dwords bits were handed out in.
+    fn marked_into(&self, bits: &mut Vec<u32>) {
+        let Some(Some((_, data))) = self.marks.get() else {
+            return;
+        };
+        let words = crate::shadow::marked_words();
+        if bits.len() < words {
+            bits.resize(words, 0);
+        }
+        // SAFETY: the mapped bitmap, `VIEW_WRITE_BITS / 32` dwords, of which
+        // `words` are in use; the card is done with the list.
+        let marks = unsafe { std::slice::from_raw_parts(*data as *const u32, words) };
+        for (b, m) in bits.iter_mut().zip(marks) {
+            *b |= *m;
+        }
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -6120,7 +6231,7 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::GpuWrite(shadow, address, len) => {
+                Step::GpuWrite(shadow, address, len, _) => {
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every

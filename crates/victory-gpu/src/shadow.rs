@@ -93,6 +93,11 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Write marks (`victory_shader::emit`, "Write marks"): the copy's first
+    /// bit in the lists' written-pages bitmaps, one per 64 KiB title page it
+    /// touches, taken when a view of it is first made ([`Shadow::mark_entry`]);
+    /// `None` inside if no bits were left.
+    marks: std::sync::OnceLock<Option<u32>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1942,6 +1947,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(&Some(base)) = self.marks.get() {
+            marks().give_back(base, pages(self.start, self.len));
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -1963,6 +1971,128 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// [`Shadow::marked_parts`] of a copy whose first page is `first_page` and
+/// whose bits start at `base`. A page before the copy's first counts as
+/// marked.
+fn parts_marked(first_page: usize, base: usize, from: usize, to: usize, bits: &[u32]) -> Vec<(usize, usize)> {
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for page in from / PAGE..to.div_ceil(PAGE) {
+        let bit = page.checked_sub(first_page).map(|k| base + k);
+        if bit.is_some_and(|n| bits.get(n / 32).is_some_and(|w| w >> (n % 32) & 1 == 0)) {
+            continue;
+        }
+        let (a, e) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+        match parts.last_mut() {
+            Some(last) if last.1 == a => last.1 = e,
+            _ => parts.push((a, e)),
+        }
+    }
+    parts
+}
+
+/// The 64 KiB title pages `[start, start + len)` touches.
+fn pages(start: u64, len: u64) -> u32 {
+    ((start + len.max(1) - 1) >> 16).saturating_sub(start >> 16) as u32 + 1
+}
+
+/// The bits of the lists' written-pages bitmaps (`victory_shader::emit`,
+/// "Write marks"): a run per copy that takes marks, a bit per title page it
+/// touches, for as long as it lives.
+#[derive(Default)]
+struct Marks {
+    /// Free runs below `end`, by first bit: their length.
+    free: BTreeMap<u32, u32>,
+    /// Bits handed out at some time: those past it are never set but by a
+    /// mark off every copy, which lands in the last bit.
+    end: u32,
+}
+
+static MARKS: Mutex<Marks> = Mutex::new(Marks {
+    free: BTreeMap::new(),
+    end: 0,
+});
+
+fn marks() -> std::sync::MutexGuard<'static, Marks> {
+    MARKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Dwords of a written-pages bitmap that bits were ever handed out in: what
+/// a list reads after it ran and clears before it is recorded again.
+pub(crate) fn marked_words() -> usize {
+    (marks().end as usize).div_ceil(32)
+}
+
+impl Marks {
+    /// A run of `n` bits: its first. None when the bitmap is full (the last
+    /// bit takes the marks past it, so it is never handed out).
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if let Some((&at, &len)) = self.free.iter().find(|&(_, &len)| len >= n) {
+            self.free.remove(&at);
+            if len > n {
+                self.free.insert(at + n, len - n);
+            }
+            return Some(at);
+        }
+        if self.end + n < victory_shader::emit::VIEW_WRITE_BITS {
+            self.end += n;
+            return Some(self.end - n);
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("no bits left in the written-pages bitmaps: copies made now are compared whole after shaders write them"));
+        None
+    }
+
+    /// The run of `n` bits at `at` is free again (joined to its neighbours).
+    fn give_back(&mut self, mut at: u32, mut n: u32) {
+        if let Some((&before, &len)) = self.free.range(..at).next_back()
+            && before + len == at
+        {
+            self.free.remove(&before);
+            (at, n) = (before, n + len);
+        }
+        if let Some(len) = self.free.remove(&(at + n)) {
+            n += len;
+        }
+        self.free.insert(at, n);
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// Mark bits are handed out in runs and come back joined.
+    #[test]
+    fn mark_runs_are_reused_and_joined() {
+        let mut m = Marks::default();
+        assert_eq!((m.take(3), m.take(2)), (Some(0), Some(3)));
+        m.give_back(0, 3);
+        assert_eq!(m.take(1), Some(0), "first fit");
+        m.give_back(3, 2);
+        assert_eq!(m.free.iter().collect::<Vec<_>>(), [(&1, &4)], "3-4 joins the free 1-2");
+        m.give_back(0, 1);
+        assert_eq!(m.free.iter().collect::<Vec<_>>(), [(&0, &5)], "and 0 joins them");
+        assert_eq!(m.take(5), Some(0));
+        assert_eq!(pages(0x1_fff0, 0x20), 2, "a range across a page boundary");
+        assert_eq!(pages(0x2_0000, 0x1_0000), 1);
+    }
+
+    /// A range declared by shaders that mark their writes is compared only on
+    /// its marked pages, cut to the range and joined where they touch; pages
+    /// past the bitmap count as marked.
+    #[test]
+    fn only_marked_pages_of_a_range_are_compared() {
+        let p = PAGE;
+        // The copy's first page is page 10, its bits start at 33 (a second
+        // dword): pages 11 and 12 (bits 34, 35) and 14 (bit 37) are marked.
+        let bits = [0, 1 << 2 | 1 << 3 | 1 << 5];
+        let parts = parts_marked(10, 33, 10 * p + 100, 15 * p - 7, &bits);
+        assert_eq!(parts, [(11 * p, 13 * p), (14 * p, 15 * p - 7)]);
+        assert!(parts_marked(10, 33, 10 * p + 100, 11 * p, &bits).is_empty(), "nothing marked");
+        assert_eq!(parts_marked(10, 64, 10 * p, 11 * p, &bits), [(10 * p, 11 * p)], "past the bitmap");
     }
 }
 
@@ -2327,6 +2457,34 @@ impl Shadow {
             card: None,
             window: false,
             place: None,
+            marks: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Write marks (`victory_shader::emit`, "Write marks"): the view-mark
+    /// entry of an unordered view of this copy whose first byte is at title
+    /// address `at`, with elements of `element` bytes: the bit of that byte's
+    /// page, and in the second dword the byte's offset in its page and the
+    /// element size. `None` where writes through it are not marked: with
+    /// `VICTORY_MARKED_PAGES=0`, for title memory in place or a copy in the
+    /// card's memory (compared there), off the copy, or with no bits left.
+    pub(crate) fn mark_entry(&self, at: u64, element: u64) -> Option<(u32, u32)> {
+        if !victory_shader::emit::marked_pages() || self.place.is_some() || self.card.is_some() || at >= self.start + self.len {
+            return None;
+        }
+        let page = u32::try_from((at >> 16).checked_sub(self.start >> 16)?).ok()?;
+        let base = (*self.marks.get_or_init(|| marks().take(pages(self.start, self.len))))?;
+        Some((base + page, (at & 0xFFFF) as u32 | (element.min(0xFFFF) as u32) << 16))
+    }
+
+    /// Write marks: the parts of `[from, to)` (title addresses, a range shaders
+    /// that mark their writes declared) on whose pages a bit is set in `bits`
+    /// (the lists' bitmaps joined), in order and joined; all of it if the copy
+    /// takes no marks. Pages past `bits` count as marked.
+    pub(crate) fn marked_parts(&self, from: usize, to: usize, bits: &[u32]) -> Vec<(usize, usize)> {
+        match self.marks.get() {
+            Some(&Some(base)) => parts_marked(self.start as usize / PAGE, base as usize, from, to, bits),
+            _ => vec![(from, to)],
         }
     }
 
@@ -2344,9 +2502,16 @@ impl Shadow {
     /// [`Shadow::refresh`] that gives the shaders the title's data.
     ///
     /// shortcut: what shaders wrote is found by keeping the range's bytes
-    /// before the submission (a copy per declared range and submission);
-    /// a GPU-side dirty mask would save that if big ranges make it slow.
-    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    /// before the submission (a copy per declared range and submission).
+    ///
+    /// `marked`: the shaders mark the pages they write through views of this
+    /// copy (`victory_shader::emit`, "Write marks"; the view's slot holds the
+    /// copy's [`Shadow::mark_entry`]): after the submission only the pages
+    /// they marked are compared (`crate::host`, `compared`). The snapshot is
+    /// still taken whole: upstream drops it for marked ranges and saves a page
+    /// on the title's first write instead, which needs the read-only guards
+    /// write watching here does not have.
+    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -2356,7 +2521,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write(self, address as usize, len as usize, marked);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders

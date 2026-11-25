@@ -128,6 +128,12 @@ pub(crate) struct HostHeap {
     /// upload buffer of two dwords (low, then high) per slot, its GPU
     /// address and its mapping.
     addresses: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps: the view-mark entry of each slot (`victory_shader::emit::
+    /// SLOT_VIEW_MARKS`), for shaders that mark the pages they write through
+    /// buffer views: an upload buffer of two dwords per slot, its GPU address
+    /// and its mapping. Every slot unmarked until an unordered buffer view on a
+    /// copy that takes marks is made there ([`HostHeap::keep`]).
+    marks: Option<(ID3D12Resource, u64, usize)>,
     pub(crate) buffers: BufferViews<std::sync::Arc<crate::shadow::Shadow>>,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
@@ -1067,6 +1073,12 @@ impl HostHeap {
         let strides = table("element strides by view heap slot", 1);
         let kinds = table("texture view kinds by view heap slot", 1);
         let addresses = table("buffer view addresses by view heap slot", 2);
+        let marks = table("view-mark entries by view heap slot", 2);
+        if let Some((_, _, data)) = &marks {
+            let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
+            // SAFETY: the table's whole mapping. All ones: `VIEW_MARK_NONE`.
+            unsafe { std::ptr::write_bytes(*data as *mut u8, 0xFF, bytes as usize) };
+        }
         let h = HostHeap {
             heap,
             cpu,
@@ -1083,6 +1095,7 @@ impl HostHeap {
             strides,
             kinds,
             addresses,
+            marks,
             buffers: BufferViews::new(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
@@ -1261,6 +1274,12 @@ impl HostHeap {
     /// heaps), and its buffer for a list to hold.
     pub(crate) fn addresses(&self) -> Option<(u64, &ID3D12Resource)> {
         self.addresses.as_ref().map(|s| (s.1, &s.0))
+    }
+
+    /// The GPU address of the table of view-mark entries by slot (view heaps),
+    /// and its buffer for a list to hold.
+    pub(crate) fn marks(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.marks.as_ref().map(|s| (s.1, &s.0))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1817,8 +1836,25 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Slot `index` now views `resource` (or nothing of the host's).
+    /// Slot `index` now views `resource` (or nothing of the host's), and its
+    /// view-mark entry is the one [`make`] left for it on this thread, if it
+    /// just made an unordered buffer view whose writes are marked; unmarked
+    /// for anything else.
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        let mark = MARK.take();
+        if let Some((_, _, data)) = &self.marks
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let (base, second) = mark.unwrap_or((victory_shader::emit::VIEW_MARK_NONE, 0));
+            // SAFETY: two dwords inside the mapping. A running shader reading
+            // the slot while it is rewritten may see one half new; the title
+            // does not rewrite a slot a running dispatch reads.
+            unsafe {
+                let at = (*data as *mut u32).add(2 * index as usize);
+                at.write_volatile(base);
+                at.add(1).write_volatile(second);
+            }
+        }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             // A running submission may still read the old resource through
@@ -2594,6 +2630,8 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    // The view's first byte and bytes per element, for its marks.
+    let first_byte;
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
     let (shadow, own) = {
@@ -2606,6 +2644,7 @@ fn buffer_uav(
         } else {
             crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
         };
+        first_byte = (address + b.FirstElement * element, element);
         let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
         match own_bytes(shadow.offset(address), address, b.FirstElement, b.NumElements, element, b.StructureByteStride, unknown)
             .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
@@ -2678,6 +2717,7 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    MARK.set(shadow.mark_entry(first_byte.0, first_byte.1));
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -2820,9 +2860,28 @@ fn constant_bytes(size: u32) -> u32 {
     crate::descriptor::constant_staging_bytes(size).next_multiple_of(256)
 }
 
+thread_local! {
+    /// The view-mark entry of the unordered buffer view [`make`] last made on
+    /// this thread, for [`HostHeap::keep`] (`victory_shader::emit::
+    /// SLOT_VIEW_MARKS`).
+    static MARK: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Write marks: the view-mark entry a slot holding unordered buffer view
+/// `view` gets when the view is made on `copy` (`crate::shadow::Shadow::
+/// mark_entry`), from the view's first byte and bytes per element; `None`
+/// if writes through it are not marked. What [`buffer_uav`] enters, for
+/// the declaration of what shaders write (`crate::draw`).
+pub(crate) fn view_mark(view: &View, copy: &crate::shadow::Shadow) -> Option<(u32, u32)> {
+    let (start, _) = buffer_range(view)?;
+    let (_, _, element, _, _) = buffer_fields(view)?;
+    copy.mark_entry(start, element)
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    MARK.set(None);
     let host = host()?;
     let device = &host.device;
     match view {
