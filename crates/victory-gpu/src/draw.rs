@@ -454,6 +454,12 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// The title's pipeline set last (diagnostics: what a `DispatchX` runs).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pipeline(&self) -> This {
+        self.pipeline as This
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {

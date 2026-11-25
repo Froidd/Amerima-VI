@@ -37,6 +37,10 @@ pub(super) use regions::group_blocks;
 use regions::{branch_regions, meeting_blocks};
 /// Where a loop closed by jumps is stopped at the iteration limit.
 mod limit;
+/// LDS atomics DXIL has no operation for.
+mod lds;
+/// `ds_bpermute_b32` and `ds_permute_b32`.
+mod permute;
 
 type Why = &'static str;
 
@@ -1551,10 +1555,11 @@ impl<'a> Lower<'a> {
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there, and
+            // `ds_(b)permute` (the hardware, `lower/permute.rs`) – runs exactly in waves of 32:
+            // the thread relabelling makes each host wave one half of a console wave (lanes
+            // 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
+            // `v_readlane`, `v_writelane`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
@@ -1562,8 +1567,6 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1623,8 +1626,6 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -4725,41 +4726,9 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if name == "ds_bpermute_b32" {
-            // Backward permute: no LDS is touched. Each lane takes the data
-            // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
-            self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
-            let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
-            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
-            let o = self.s.m.i32(offset);
-            let at = self.s.m.bin(c, Bin::Add, at, o);
-            let two = self.s.m.i32(2);
-            let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
-            let x = match guard {
-                Some(g) => {
-                    let z = self.s.m.i32(0);
-                    self.s.m.select(c, g, x, z)
-                }
-                None => x,
-            };
-            let r = self.read_lane(x, src);
-            let reg = dst_reg.ok_or("a permute result")?;
-            self.write(inst, Reg::V(reg), r, guard);
-            return Ok(());
+        if matches!(name, "ds_bpermute_b32" | "ds_permute_b32") {
+            let (forward, at) = (name == "ds_permute_b32", addr.as_ref());
+            return self.lane_permute(inst, forward, at, data.first(), offset, dst_reg, guard);
         }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
@@ -4918,7 +4887,6 @@ impl<'a> Lower<'a> {
         use super::bitcode::Rmw;
         let rmw = match op.as_str() {
             "add_u32" => Some(Rmw::Add),
-            "sub_u32" => Some(Rmw::Sub),
             "and_b32" => Some(Rmw::And),
             "or_b32" => Some(Rmw::Or),
             "xor_b32" => Some(Rmw::Xor),
@@ -4927,7 +4895,7 @@ impl<'a> Lower<'a> {
             "min_u32" => Some(Rmw::UMin),
             "max_u32" => Some(Rmw::UMax),
             "wrxchg_b32" => Some(Rmw::Xchg),
-            "cmpst_b32" | "max_f32" | "min_f32" => None,
+            "cmpst_b32" | "max_f32" | "min_f32" | "sub_u32" => None,
             _ => return Err("an LDS operation"),
         };
         let v0 = self.vgprs(inst, data.first().ok_or("an LDS atomic")?, 1)?[0];
@@ -4941,13 +4909,9 @@ impl<'a> Lower<'a> {
             None => self.s.m.i32(0),
         };
         let p = dword(self, offset);
-        if let Some(max) = match op.as_str() {
-            "max_f32" => Some(true),
-            "min_f32" => Some(false),
-            _ => None,
-        } {
+        if let Some(how) = lds::Exchanged::of(&op) {
             let at = self.begin_guarded(guard);
-            let r = self.lds_float_min_max(p, v0, max);
+            let r = self.lds_exchanged(p, v0, how);
             let r = self.end_guarded(at, &[(r, outside)])[0];
             if let Some(reg) = dst_reg {
                 self.write(inst, Reg::V(reg), r, None);
@@ -4968,88 +4932,6 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
-    }
-
-    /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
-    /// the float bits `data`; the old bits return.
-    ///
-    /// DXIL has no float atomics on group-shared memory, so this is a
-    /// compare-exchange loop around [`Lower::lds_float_pick`], which gives
-    /// what RDNA2 writes (measured on gfx1036, reported on the pull
-    /// request): an sNaN, data first, then memory, is written quieted;
-    /// otherwise a NaN loses to a number (two quiet NaNs give the data);
-    /// numbers compare as floats with -0 below +0.
-    // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ±0 first (MODE is not modelled).
-    fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
-        let pre = self.cur;
-        let init = self.s.m.load(pre, p);
-        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(pre, Term::Br(lp));
-        let i32t = self.s.t.i32;
-        let old = self.s.m.phi(lp, i32t);
-        self.cur = lp;
-        let new = self.lds_float_pick(old, data, max);
-        let prev = self.s.m.cmpxchg(lp, p, old, new);
-        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
-        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
-        self.cur = exit;
-        old
-    }
-
-    /// What `ds_max_f32` (`max`) or `ds_min_f32` writes over the dword
-    /// `mem` with `data` (float bits; see [`Lower::lds_float_min_max`]).
-    fn lds_float_pick(&mut self, mem: V, data: V, max: bool) -> V {
-        let c = self.cur;
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (abs_mask, inf, quiet, zero) = (
-            k(self, 0x7FFF_FFFF),
-            k(self, 0x7F80_0000),
-            k(self, 0x40_0000),
-            k(self, 0),
-        );
-        let nan = |l: &mut Self, x: V| {
-            let m = l.s.m.bin(c, Bin::And, x, abs_mask);
-            l.s.m.cmp(c, pred::IUGT, m, inf)
-        };
-        let snan = |l: &mut Self, x: V| {
-            let n = nan(l, x);
-            let q = l.s.m.bin(c, Bin::And, x, quiet);
-            let sig = l.s.m.cmp(c, pred::EQ, q, zero);
-            l.s.m.bin(c, Bin::And, n, sig)
-        };
-        // A total order of the numbers as signed integers, -0 below +0:
-        // negative floats' magnitude bits reversed.
-        let key = |l: &mut Self, x: V| {
-            let k31 = l.s.m.i32(31);
-            let sign = l.s.m.bin(c, Bin::AShr, x, k31);
-            let flip = l.s.m.bin(c, Bin::And, sign, abs_mask);
-            l.s.m.bin(c, Bin::Xor, x, flip)
-        };
-        let (dk, mk) = (key(self, data), key(self, mem));
-        let take = self
-            .s
-            .m
-            .cmp(c, if max { pred::SGT } else { pred::SLT }, dk, mk);
-        let r = self.s.m.select(c, take, data, mem);
-        let (dn, mn) = (nan(self, data), nan(self, mem));
-        // One NaN: the number; two quiet NaNs: the data.
-        let r = self.s.m.select(c, mn, data, r);
-        let both = self.s.m.bin(c, Bin::And, dn, mn);
-        let only_data = {
-            let t = self.s.m.bool(true);
-            let not_both = self.s.m.bin(c, Bin::Xor, both, t);
-            self.s.m.bin(c, Bin::And, dn, not_both)
-        };
-        let r = self.s.m.select(c, only_data, mem, r);
-        // Signalling NaNs win, quieted: the data's first.
-        let qm = self.s.m.bin(c, Bin::Or, mem, quiet);
-        let sm = snan(self, mem);
-        let r = self.s.m.select(c, sm, qm, r);
-        let qd = self.s.m.bin(c, Bin::Or, data, quiet);
-        let sd = snan(self, data);
-        self.s.m.select(c, sd, qd, r)
     }
 
     // ---- instructions ----
@@ -5656,6 +5538,20 @@ impl<'a> Lower<'a> {
                     _ => Bin::AShr,
                 };
                 (self.s.m.bin(c, op, a, b), None)
+            }
+            // a half of each source, s0's low (`ll`, `lh`) or high (`hh`) in bits 0-15,
+            // s1's low (`ll`) or high in 16-31 (fxceless/victory-fork#799)
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low, high) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(!0xFFFF));
+                let a = if name == "s_pack_hh_b32_b16" { self.s.m.bin(c, Bin::LShr, a, k16) } else { a };
+                let a = self.s.m.bin(c, Bin::And, a, low);
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);

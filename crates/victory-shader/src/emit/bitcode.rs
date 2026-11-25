@@ -85,12 +85,12 @@ pub(crate) enum Bin {
     Xor = 12,
 }
 
-/// `atomicrmw` operations.
+/// `atomicrmw` operations, those DXC emits for group-shared memory (not
+/// LLVM's sub, 2, or nand, 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    Sub = 2,
     And = 3,
     Or = 5,
     Xor = 6,
@@ -614,7 +614,12 @@ impl Module {
                 preds[s].push(b);
             }
         }
+        // One latch at most per predecessor: two empty latches of one branch
+        // folded into it gave it two edges to the header, and the header's
+        // phis two entries from it with different values (invalid bitcode;
+        // fxceless/victory-fork#576). Nor into a latch folded itself.
         let mut fold = vec![None; self.blocks.len()];
+        let mut taken = vec![false; self.blocks.len()];
         for &b in &post {
             let blk = &self.blocks[b];
             if let (Some(Term::Br(h)), true, [p]) = (
@@ -623,8 +628,12 @@ impl Module {
                 &preds[b][..],
             ) && pos[h] < pos[b]
                 && !succs(*p).contains(&h)
+                && !taken[*p]
+                && fold[*p].is_none()
+                && !taken[b]
             {
                 fold[b] = Some((*p, h));
+                taken[*p] = true;
             }
         }
         let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
@@ -1151,6 +1160,49 @@ mod tests {
         let _ = m.call(exit, f, vec![acc, cur[0]]);
         m.terminate(exit, Term::Ret);
         m
+    }
+
+    /// A loop whose body ends in a branch to two empty latches, each feeding the header's
+    /// phi its own value: one latch is folded into the body, not both (which gave the body two
+    /// edges to the header and the phi two entries from it); the module validates.
+    #[cfg(windows)]
+    #[test]
+    fn two_empty_latches_of_one_branch_fold_one() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let entry = s.entry;
+        let uav = s.root_uav_handle(0);
+        let i32t = s.t.i32;
+        let (zero, one, two, three) = (s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(3));
+        let [head, body, odd, even, exit] = [(); 5].map(|()| s.m.new_block());
+        s.m.terminate(entry, Term::Br(head));
+        let (count, sum) = (s.m.phi(head, i32t), s.m.phi(head, i32t));
+        let more = s.m.cmp(head, pred::IULT, count, three);
+        s.m.terminate(head, Term::CondBr(more, body, exit));
+        let next = s.m.bin(body, Bin::Add, count, one);
+        let low = s.m.bin(body, Bin::And, count, one);
+        let is_odd = s.m.cmp(body, pred::NE, low, zero);
+        let (plus1, plus2) = (s.m.bin(body, Bin::Add, sum, one), s.m.bin(body, Bin::Add, sum, two));
+        s.m.terminate(body, Term::CondBr(is_odd, odd, even));
+        s.m.terminate(odd, Term::Br(head));
+        s.m.terminate(even, Term::Br(head));
+        s.m.set_phi(count, vec![(zero, entry), (next, odd), (next, even)]);
+        s.m.set_phi(sum, vec![(zero, entry), (plus1, odd), (plus2, even)]);
+        let (fold, folded) = {
+            let (_, fold) = s.m.layout();
+            (fold[odd].is_some() as u32 + fold[even].is_some() as u32, fold[odd].or(fold[even]))
+        };
+        assert_eq!((fold, folded), (1, Some((body, head))));
+        let u = s.m.undef(i32t);
+        let (mask, align) = (s.m.i8(1), s.m.i32(4));
+        let args = [uav, zero, u, sum, u, u, u, mask, align];
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args);
+        s.m.terminate(exit, Term::Ret);
+        let mut dxil = s.finish();
+        let validator = crate::emit::validator::Validator::default_path();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(validator.as_deref()) {
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
     }
 
     /// FNV-1a, to pin a written module's exact bytes.

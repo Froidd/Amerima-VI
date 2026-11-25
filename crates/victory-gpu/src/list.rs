@@ -1335,12 +1335,44 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
 /// host has no use for (the ray-tracing builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    note_dispatch_x(this, [x, y, z], _flags);
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
     #[cfg(not(windows))]
     {
         let _ = (this, x, y, z);
         count_dispatch();
+    }
+}
+
+/// Counts `DispatchX` calls by their flags and by whether the pipeline is one
+/// of the ray-tracing structure builder's (diagnostics), and says so at the
+/// 1st, 100th, 10,000th and 1,000,000th of each with the pipeline and the
+/// counts. The flags are taken as group counts throughout; fork #646 reads
+/// bit 0x20 as "x, y, z are thread counts", which would make those
+/// dispatches up to a group's size too large on each axis: this shows
+/// whether the title sets it outside the builder.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_dispatch_x(this: This, groups: [u32; 3], flags: u32) {
+    use std::collections::HashMap;
+    static SEEN: std::sync::Mutex<Option<HashMap<(u32, bool), u64>>> = std::sync::Mutex::new(None);
+    let mut pipeline: This = std::ptr::null();
+    with_state(this, |_, s| pipeline = s.pipeline());
+    let builder = crate::pipeline::is_builder(pipeline);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = seen.get_or_insert_with(HashMap::new).entry((flags, builder)).or_default();
+    *n += 1;
+    if matches!(*n, 1 | 100 | 10_000 | 1_000_000) {
+        let name = crate::pipeline::host_pipeline(pipeline).map(|p| p.name.clone());
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            builder,
+            calls = *n,
+            ?groups,
+            pipeline = ?name,
+            "DispatchX by flags"
+        );
     }
 }
 

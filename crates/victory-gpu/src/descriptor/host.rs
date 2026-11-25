@@ -1753,12 +1753,36 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .is_some_and(|end| end <= width)
 }
 
+/// The format the host makes a typed buffer view in. Translated shaders
+/// declare every typed buffer load and store as 32-bit floats
+/// (`victory_shader` `emit/lower.rs`, `bufferLoad.f32`), where the console
+/// moves a 32-bit channel's bits whatever its number format. Over a view of a
+/// 32-bit integer format that is a format class the shader does not declare,
+/// which D3D12 leaves undefined (its debug layer reports each such dispatch);
+/// the float format of the same width moves the bits, NaNs and denormals too
+/// (`victory_shader` `emit/typed_tests.rs`, on the card). After
+/// fxceless/victory-fork#684. (NVIDIA's driver moved the bits through the
+/// integer views as well, RTX 5080, 2026-11-25.) Narrower integer formats
+/// have no float format that keeps their bits; they stay the title's.
+fn bit_exact_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R32G32B32A32_UINT | DXGI_FORMAT_R32G32B32A32_SINT => {
+            DXGI_FORMAT_R32G32B32A32_FLOAT
+        }
+        DXGI_FORMAT_R32G32B32_UINT | DXGI_FORMAT_R32G32B32_SINT => DXGI_FORMAT_R32G32B32_FLOAT,
+        DXGI_FORMAT_R32G32_UINT | DXGI_FORMAT_R32G32_SINT => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT => DXGI_FORMAT_R32_FLOAT,
+        other => other,
+    }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    desc.Format = bit_exact_format(desc.Format);
     let shadow = crate::shadow::find(address, len)?;
     let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
@@ -1831,6 +1855,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    desc.Format = bit_exact_format(desc.Format);
     let shadow = crate::shadow::find(address, len)?;
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -1901,9 +1926,10 @@ fn buffer_uav(
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
 /// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong.
+/// family takes the texture's format, except a shader view in the sRGB or
+/// the linear twin of the texture's format, which keeps it where the host
+/// casts fully typed formats ([`gamma_cast`]).
+/// shortcut: other such views read without their conversion.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -1954,10 +1980,51 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if let Some(format) = format
         && !typeless
+        && !gamma_cast(own, view, unordered)
     {
         *format = d.Format;
     }
     true
+}
+
+/// Whether a shader view in format `view` of a typed texture in format
+/// `own` keeps its format: `view` is the sRGB or the linear twin of `own`
+/// (RGBA8, BGRA8, BGRX8, BC1-3, BC7) and the host casts fully typed
+/// formats (`CastingFullyTypedFormatSupported`, D3D12 Options3). Giving
+/// such a view the texture's format dropped the conversion: an sRGB view
+/// of a UNORM texture read its texels as linear, brighter than the
+/// console's (fxceless/victory-fork#644 for RGBA8). Unordered access
+/// views have no sRGB on the host and stay as they were.
+fn gamma_cast(own: u32, view: u32, unordered: bool) -> bool {
+    // (sRGB, linear)
+    const TWINS: [(u32, u32); 7] = [(29, 28), (91, 87), (93, 88), (72, 71), (75, 74), (78, 77), (99, 98)];
+    let twins = TWINS.iter().any(|&(s, l)| (own, view) == (s, l) || (own, view) == (l, s));
+    if unordered || !twins {
+        return false;
+    }
+    static CASTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let casts = *CASTS.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: writes `options`, of the size given.
+        let ok = host().is_some_and(|h| unsafe {
+            h.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .is_ok()
+        });
+        let casts = ok && options.CastingFullyTypedFormatSupported.as_bool();
+        tracing::info!(casts, "host casts fully typed formats (sRGB views of linear textures)");
+        casts
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(own, view)) {
+            seen.push((own, view));
+            tracing::info!(texture = own, view, kept = casts, "a shader view in the sRGB or linear twin of its texture's format");
+        }
+    }
+    casts
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -2523,6 +2590,230 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shader view in the sRGB twin of a linear texture's format, or the
+    /// linear twin of an sRGB one, reads with its own conversion where the
+    /// host casts fully typed formats (RGBA8 and BC1 here; this machine's
+    /// does): sRGB 0x80 reads 0.2158 where linear reads 0.502. Without the
+    /// cast the view keeps the texture's format, as before.
+    #[test]
+    fn a_gamma_twin_view_reads_with_its_own_conversion() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        // A texel of 0x80 in every channel; a BC1 block of one colour,
+        // 0x8410 (red 16 of 31: 132 of 255 after the hardware's expansion).
+        let rgba8 = [0x80u8; 4];
+        let bc1 = [0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0];
+        let srgb = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        let casts = gamma_cast(28, 29, false);
+        for (linear, srgb_format, texel, size) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &rgba8[..], 1),
+            (DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, &bc1[..], 4),
+        ] {
+            let read = |texture, view| {
+                red_through(&host.device, texture, view, texel, size).expect("the sample ran")
+            };
+            let plain = read(linear, linear);
+            for (texture, view) in [(linear, srgb_format), (srgb_format, linear), (srgb_format, srgb_format)] {
+                let read_as = if casts { view } else { texture };
+                let want = if read_as == srgb_format { srgb(plain) } else { plain };
+                let got = read(texture, view);
+                assert!(
+                    (got - want).abs() < 0.003,
+                    "texture {} viewed as {}: red {got}, want {want} (casts: {casts})",
+                    texture.0,
+                    view.0
+                );
+            }
+        }
+    }
+
+    /// The red channel a compute shader reads at texel (0, 0) of a
+    /// `size`x`size` texture in `texture_format` whose first block or texel
+    /// is `bytes`, through a shader view in `view_format` made as the
+    /// title's are ([`fits`]).
+    fn red_through(
+        device: &ID3D12Device,
+        texture_format: DXGI_FORMAT,
+        view_format: DXGI_FORMAT,
+        bytes: &[u8],
+        size: u32,
+    ) -> windows::core::Result<f32> {
+        const SHADER: &str = "#define RS \"DescriptorTable(SRV(t0)), UAV(u0)\"\n\
+            Texture2D<float4> texel : register(t0);\n\
+            RWByteAddressBuffer result : register(u0);\n\
+            [RootSignature(RS)]\n\
+            [numthreads(1, 1, 1)]\n\
+            void main() { result.Store(0, asuint(texel.Load(int3(0, 0, 0)).r)); }\n";
+        let mut rig = crate::inplace::Rig::new(device)?;
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = |format, width, height, dimension, flags, layout| D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: layout,
+            Flags: flags,
+            ..Default::default()
+        };
+        let texture_desc = desc(
+            texture_format,
+            u64::from(size),
+            size,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        );
+        let result_desc = desc(
+            DXGI_FORMAT_UNKNOWN,
+            4,
+            1,
+            D3D12_RESOURCE_DIMENSION_BUFFER,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        );
+        let (mut texture, mut result): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creation of resources of our own.
+        unsafe {
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &texture_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut texture,
+            )?;
+            device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &result_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut result,
+            )?;
+        }
+        let texture = texture.ok_or_else(windows::core::Error::empty)?;
+        let result = result.ok_or_else(windows::core::Error::empty)?;
+        let upload = rig.committed(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the mapping holds the buffer's 256 bytes until unmapped.
+        unsafe {
+            upload.Map(0, None, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            upload.Unmap(0, None);
+        }
+        let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: view_format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        assert!(fits(&texture, Some(&mut view.Format), false), "the host allows the view");
+        // SAFETY: plain creation; the view names a live texture.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            device.CreateShaderResourceView(&texture, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+            heap
+        };
+        let code = crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+        // SAFETY: the compiled bytes carry the root signature.
+        let (root, pipeline) = unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })?;
+            (root, pipeline)
+        };
+        // SAFETY: an open list of ours; every resource named is alive.
+        rig.run(|list| unsafe {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: texture_format,
+                            Width: size,
+                            Height: size,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(1, result.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+        })?;
+        let red = rig.fetch(&result, 0, 4)?;
+        Ok(f32::from_le_bytes([red[0], red[1], red[2], red[3]]))
+    }
+
+    /// Typed buffer views of 32-bit integer formats are made in the float
+    /// format of the same width and element size; every other format is the
+    /// title's.
+    #[test]
+    fn typed_buffer_views_of_32_bit_integers_take_the_float_format() {
+        for (title, host) in [
+            (DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32_FLOAT),
+            (DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_FLOAT),
+            (DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32_FLOAT),
+            (DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT),
+        ] {
+            assert_eq!(bit_exact_format(title), host);
+            assert_eq!(
+                crate::resource::element(title.0 as u32),
+                crate::resource::element(host.0 as u32)
+            );
+        }
+        for kept in [
+            DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_R16G16_UINT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        ] {
+            assert_eq!(bit_exact_format(kept), kept);
+        }
+    }
 
     #[test]
     fn directly_indexed_buffer_ranges_follow_the_heap_lifetime() {
