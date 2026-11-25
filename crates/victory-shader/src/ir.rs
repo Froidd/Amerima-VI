@@ -585,7 +585,8 @@ pub(crate) fn thread_edges(
 /// most compute programs) is left out, so the lanes that would have left
 /// walk the body with EXEC clear. Vector instructions and every effect are
 /// masked by EXEC already, as on the console, where the branch is taken
-/// only when no lane of the wave is left; scalar code has no effects. The
+/// only when no lane of the wave is left; scalar code has no effects. Not
+/// where the body could make an empty EXEC full again ([`keeps_exec_empty`]). The
 /// body is then code every lane runs, which a console wave run as two host
 /// waves needs for the barriers of its exchanges and LDS accesses.
 /// `dead` names the blocks whose `s_cbranch_execz` no lane that reaches them takes (EXEC is
@@ -602,17 +603,20 @@ pub(crate) fn without_early_outs(p: &Program, dead: &std::collections::HashSet<u
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
-    for block in &mut blocks {
+    for (b, block) in blocks.iter_mut().enumerate() {
         let Exit::Branch { taken, not_taken } = block.exit else {
             continue;
         };
-        if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+        if ends(taken)
+            && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+            && keeps_exec_empty(p, b, not_taken, taken)
+        {
             block.insts.pop();
             block.exit = Exit::Jump(not_taken);
             any = true;
         }
     }
-    any |= without_dead(&mut blocks, dead);
+    any |= without_dead(p, &mut blocks, dead);
     if !any {
         return None;
     }
@@ -763,13 +767,13 @@ pub(crate) fn without_skips(p: &Program, deep: bool, dead: &std::collections::Ha
         if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        if (ends(taken) || skipped(b, taken, not_taken).is_some()) && keeps_exec_empty(p, b, not_taken, taken) {
             blocks[b].insts.pop();
             blocks[b].exit = Exit::Jump(not_taken);
             any = true;
         }
     }
-    any |= without_dead(&mut blocks, dead);
+    any |= without_dead(p, &mut blocks, dead);
     if !any {
         return None;
     }
@@ -781,14 +785,108 @@ pub(crate) fn without_skips(p: &Program, deep: bool, dead: &std::collections::Ha
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// Whether a wave that enters the code an `s_cbranch_execz` closing block `branch` skips (from
+/// `first` up to `target`, which it jumps to) with EXEC empty keeps it empty there: with the
+/// branch left out, such a wave walks that code, and a restore of a mask saved before the
+/// branch would let lanes the console never ran there do what the code does (an LDS store).
+/// Every EXEC write in the code must keep an empty EXEC empty: a compare-and-mask
+/// (`v_cmpx`), an `s_and_saveexec`, or an operation on masks that are empty when EXEC is –
+/// EXEC itself, zero, and what the code saved of EXEC or made of such masks (greatest
+/// fixpoint, for masks carried around a loop: the waterfall's `s_andn2_wrexec`). False when
+/// the code is entered other than through the branch or leads back to it. (The rule and the
+/// case are those of fxceless/victory-fork pull request #83.)
+fn keeps_exec_empty(p: &Program, branch: usize, first: usize, target: usize) -> bool {
+    use std::collections::HashSet;
+    let n = p.blocks.len();
+    let mut inside = vec![false; n];
+    let mut stack = vec![first];
+    while let Some(x) = stack.pop() {
+        if x == target || inside[x] {
+            continue;
+        }
+        if x == branch {
+            return false;
+        }
+        inside[x] = true;
+        stack.extend(p.blocks[x].exit.successors());
+    }
+    if (0..n).any(|x| inside[x] && p.blocks[x].preds.iter().any(|&q| q != branch && !inside[q])) {
+        return false;
+    }
+    let exec = |r: Reg| matches!(r, Reg::S(126 | 127));
+    // what an operand of `inst` is, given the masks known empty
+    let empty_op = |inst: &Inst, op: &Operand, empty: &HashSet<Value>| match *op {
+        Operand::Const(128) | Operand::Literal(0) => true,
+        Operand::Scalar { code: 126 | 127, .. } => true,
+        Operand::Scalar { code, dwords } => {
+            (0..dwords).all(|i| inst.read(Reg::S(code + i)).is_some_and(|v| empty.contains(&v)))
+        }
+        _ => false,
+    };
+    // whether what `inst` writes is empty when its operands are as `empty` says
+    let stays = |inst: &Inst, empty: &HashSet<Value>| -> bool {
+        let name = inst.name();
+        if name.starts_with("v_cmpx") || name.starts_with("s_and_saveexec") {
+            return true;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else { return false };
+        let e = |op: &Operand| empty_op(inst, op, empty);
+        match name {
+            "s_and_b32" | "s_and_b64" => src.iter().any(e),
+            "s_or_b32" | "s_or_b64" | "s_xor_b32" | "s_xor_b64" => src.iter().all(e),
+            "s_mov_b32" | "s_mov_b64" | "s_andn2_b32" | "s_andn2_b64" | "s_or_saveexec_b32" | "s_or_saveexec_b64"
+            | "s_xor_saveexec_b32" | "s_xor_saveexec_b64" | "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64"
+            | "s_andn2_wrexec_b32" | "s_andn2_wrexec_b64" => src.first().is_some_and(e),
+            _ => false,
+        }
+    };
+    // masks empty when EXEC is: start from every scalar the code writes, keep what holds
+    let mut empty: HashSet<Value> = HashSet::new();
+    for x in (0..n).filter(|&x| inside[x]) {
+        empty.extend(p.blocks[x].phis.iter().filter(|f| matches!(f.reg, Reg::S(_))).map(|f| f.value));
+        for inst in &p.blocks[x].insts {
+            empty.extend(inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| w.1));
+        }
+    }
+    loop {
+        let before = empty.len();
+        for x in (0..n).filter(|&x| inside[x]) {
+            let block = &p.blocks[x];
+            for f in &block.phis {
+                if empty.contains(&f.value) && !f.args.iter().all(|a| empty.contains(a)) {
+                    empty.remove(&f.value);
+                }
+            }
+            for inst in &block.insts {
+                // a saveexec's scalar result is the EXEC it found: empty
+                let saves = inst.name().contains("saveexec") || inst.name().contains("wrexec");
+                let ok = if saves && !inst.name().contains("wrexec") { true } else { stays(inst, &empty) };
+                if !ok {
+                    for w in &inst.writes {
+                        empty.remove(&w.1);
+                    }
+                }
+            }
+        }
+        if empty.len() == before {
+            break;
+        }
+    }
+    (0..n).filter(|&x| inside[x]).all(|x| {
+        p.blocks[x].insts.iter().all(|inst| !inst.writes.iter().any(|w| exec(w.0)) || stays(inst, &empty))
+    })
+}
+
 /// The `s_cbranch_execz` closing the blocks of `dead` left out (the block goes on to its
-/// fall-through), where it is still there; whether one was.
-fn without_dead(blocks: &mut [Block], dead: &std::collections::HashSet<usize>) -> bool {
+/// fall-through), where it is still there and the code it skips keeps an empty EXEC empty
+/// ([`keeps_exec_empty`]); whether one was.
+fn without_dead(p: &Program, blocks: &mut [Block], dead: &std::collections::HashSet<usize>) -> bool {
     let mut any = false;
     for &b in dead {
         let Some(block) = blocks.get_mut(b) else { continue };
-        if let Exit::Branch { not_taken, .. } = block.exit
+        if let Exit::Branch { taken, not_taken } = block.exit
             && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+            && keeps_exec_empty(p, b, not_taken, taken)
         {
             block.insts.pop();
             block.exit = Exit::Jump(not_taken);
@@ -1604,6 +1702,36 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    /// A wave whose compare left no lane takes the skip; without it, a restore of the EXEC
+    /// saved before the branch would run the store behind it in lanes the console never ran
+    /// there (the case of fxceless/victory-fork pull request #83). A waterfall loop over the
+    /// lanes still there keeps an empty EXEC empty, and its skip can go.
+    #[test]
+    fn a_skip_stays_where_the_code_behind_it_could_fill_an_empty_exec() {
+        const RESTORE: u32 = 0xBEFE_040C; // s_mov_b64 exec, s[12:13]
+        const STORE: [u32; 2] = [0xD834_0000, 0x0000_0C00]; // ds_write_b32 v0, v12
+        let kept = skip(&[RESTORE, STORE[0], STORE[1]], &[]);
+        assert!(without_skips(&kept, false, &Default::default()).is_none());
+        assert!(without_skips(&kept, true, &Default::default()).is_none());
+        let early = build_words(&[0x7D88_0000, 0xBE8C_246A, 0xBF88_0003, RESTORE, STORE[0], STORE[1], S_ENDPGM], true);
+        assert!(without_early_outs(&early, &Default::default()).is_none());
+        // no restore: the store stays masked and the skip goes
+        assert_eq!(skips(&without_skips(&skip(&STORE, &[]), true, &Default::default()).unwrap()), 0);
+        // a waterfall: s[14:15] = exec; loop { v_readfirstlane s3, v1; v_cmpx_eq exec, s3, v1;
+        // s_andn2_wrexec_b64 s[14:15], s[14:15]; s_cbranch_execnz loop }; exec = s[14:15]
+        // keeps no lane
+        let waterfall = [
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0x7E06_0501, // v_readfirstlane_b32 s3, v1
+            0x7DA4_0203, // v_cmpx_eq_u32 exec, s3, v1
+            0xBE8E_3A0E, // s_andn2_wrexec_b64 s[14:15], s[14:15]
+            0xBF89_FFFC, // s_cbranch_execnz back to the read
+        ];
+        let p = skip(&waterfall, &[]);
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_andn2_wrexec_b64"));
+        assert_eq!(skips(&without_skips(&p, true, &Default::default()).unwrap()), 0);
     }
 
     #[test]
