@@ -634,3 +634,37 @@ fn the_block_that_tests_a_lane_loops_exit_is_not_one_every_lane_runs() {
         .expect("the block after the loop");
     assert!(all[0] && all[after], "the blocks before and after the loop");
 }
+
+/// What [`super::lane_uniform`] takes to be the same in every lane: a value made from
+/// scalars, not one an instruction also makes from a register it reads without naming it as
+/// a source (the accumulator of `v_fmac`, VCC of a VOP2 `v_cndmask`).
+#[test]
+fn a_value_made_onto_a_lanes_own_is_not_alike_in_every_lane() {
+    let words = [
+        0x7E0C_0201, // v_mov_b32 v6, s1
+        0x7E0A_0300, // v_mov_b32 v5, v0
+        0x560A_0C02, // v_fmac_f32 v5, s2, v6
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0x020E_0C80, // v_cndmask_b32 v7, 0, v6, vcc
+        0x7E10_0206, // v_mov_b32 v8, s6
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let all = super::all_lane_blocks(&st).unwrap();
+    let (same, _) = super::lane_uniform(&p, &st, &all);
+    let made = |name: &str, reg: u8| {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == name)
+            .and_then(|i| i.write(crate::ir::Reg::V(reg)))
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let names: Vec<&str> = p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).collect();
+    assert!(names.contains(&"v_fmac_f32") && names.contains(&"v_cndmask_b32"), "{names:?}");
+    assert!(same.contains(&made("v_mov_b32", 6)), "a scalar moved in");
+    assert!(!same.contains(&made("v_fmac_f32", 5)), "onto the lane's own index");
+    assert!(!same.contains(&made("v_cndmask_b32", 7)), "by the lane's own compare");
+}

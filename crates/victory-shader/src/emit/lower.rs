@@ -501,39 +501,36 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> (HashSet<Value>, 
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
+            match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.clone()
-                }
+                        && !name.contains("lane")
+                        && !name.contains("movrel") => {}
                 // an LDS read whose address is alike (not one that adds the lane's number)
-                Fields::Ds { addr: Some(a), gds: false, .. }
-                    if name.starts_with("ds_read") && !name.contains("addtid") =>
-                {
-                    vec![*a]
-                }
+                Fields::Ds { addr: Some(_), gds: false, .. }
+                    if name.starts_with("ds_read") && !name.contains("addtid") => {}
                 _ => continue,
-            };
+            }
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| alike_at(&same, x, b))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || alike_at(&same, &x, b))
-                }
-                _ => true,
+            // Every register it reads, the implicit ones too (VCC of a VOP2 `v_cndmask` or
+            // carry; the destination's old value where an accumulating or 16-bit operation
+            // keeps part of it, taken broadly by name): EXEC aside (the instruction is
+            // unguarded), a scalar is one value; a lane mask is not, unless a compare of such
+            // values made it. (As fxceless/victory-fork#354 proposes: the sources alone took a
+            // `v_fmac` onto a lane's own value as alike.)
+            let mut regs = crate::ir::operand_reads(p, inst);
+            if name.contains("mac") || name.contains("dot") || name.contains("16") {
+                regs.extend(inst.writes.iter().map(|w| w.0).filter(|r| matches!(r, Reg::V(_))));
+            }
+            let alike = regs.iter().all(|&r| match (r, inst.read(r)) {
+                (Reg::S(c), _) if c == EXEC || c == EXEC + 1 => true,
+                (Reg::V(_), x) => x.is_some_and(|x| alike_at(&same, &x, b)),
+                (_, x) => x.is_none_or(|x| !is_mask(x) || alike_at(&same, &x, b)),
             });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
