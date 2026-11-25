@@ -1000,26 +1000,66 @@ fn into_destination(
         return fill(out).map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
-    // SAFETY: the title passes a page number per 64 KiB of destination,
-    // which holds at least `len` bytes from `offset`.
-    let pages = unsafe {
-        std::slice::from_raw_parts(
-            request.destination.cast::<usize>(),
-            (offset + len).div_ceil(PAGE),
-        )
+    let count = (offset + len).div_ceil(PAGE);
+    // The page numbers as the title has them now: it may still be writing
+    // them (read each time, not kept).
+    let read_pages = || -> Vec<usize> {
+        (0..count)
+            // SAFETY: the title passes a page number per 64 KiB of
+            // destination, which holds at least `len` bytes from `offset`.
+            .map(|i| unsafe { std::ptr::read_volatile(request.destination.cast::<usize>().add(i)) })
+            .collect()
     };
+    let mut pages = read_pages();
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = super::xmem::page_window(&pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
         drop(window);
         // Whatever it produced: a request that fails part-way wrote too.
-        super::xmem::pages_written(pages, offset, len);
+        super::xmem::pages_written(&pages, offset, len);
         return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    if let Err(error) = super::xmem::write_physical(pages, offset, &data[..n]) {
+    let mut written = super::xmem::write_physical(&pages, offset, &data[..n]);
+    // A page number not known yet: the title may fill the array after it
+    // enqueued the request, and a queue submits on its own once half full,
+    // so a worker can come to it first. The numbers are read again for up
+    // to 250 ms (`VICTORY_DSTORAGE_PAGE_WAIT=0`: failed at once, as before).
+    // After fxceless/victory-fork#855 (PiloteCode, RTX 5090: 302 requests
+    // of one burst at the opening's loading failed this way in one run, 44
+    // and 9 in two others, none with the wait; one number was known 17 us
+    // after the worker first read it).
+    static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if matches!(written, Err(super::xmem::PhysicalWriteError::UnknownPage(_)))
+        && *WAIT.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_PAGE_WAIT").is_none_or(|v| v != "0"))
+    {
+        let waiting = std::time::Instant::now();
+        let mut tries = 0u32;
+        while matches!(written, Err(super::xmem::PhysicalWriteError::UnknownPage(_)))
+            && waiting.elapsed() < std::time::Duration::from_millis(250)
+        {
+            tries += 1;
+            if tries < 16 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            pages = read_pages();
+            written = super::xmem::write_physical(&pages, offset, &data[..n]);
+        }
+        let n = DESTINATION_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if written.is_ok() && (n == 1 || n.is_power_of_two() && n >= 64) {
+            tracing::info!(
+                tries,
+                us = waiting.elapsed().as_micros() as u64,
+                waits = n,
+                "dstorage: a destination's page numbers were known only after the request was taken (read again until they were)"
+            );
+        }
+    }
+    if let Err(error) = written {
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
         // is a model or texture that silently holds whatever its pages
@@ -1033,9 +1073,13 @@ fn into_destination(
         );
         return Err(E_INVALIDARG);
     }
-    super::xmem::pages_written(pages, offset, n);
+    super::xmem::pages_written(&pages, offset, n);
     Ok(())
 }
+
+/// Requests whose destination page numbers were read again because one was
+/// not known when a worker took the request ([`into_destination`]).
+static DESTINATION_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
@@ -1562,6 +1606,64 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
     }
+
+    /// A request whose page numbers the title writes only after a worker
+    /// has taken it lands once they are there (the numbers are read again,
+    /// after fxceless/victory-fork#855), where it failed at once before.
+    #[test]
+    fn page_numbers_written_after_the_request_was_taken() {
+        use crate::modules::xmem;
+        let mut real = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, real.as_mut_ptr()), 1);
+        // Two allocations' pages (no window in place: the copy path), not
+        // known yet: numbers no allocation has.
+        let mut other = [0usize; 1];
+        let mut one = 1;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut one, other.as_mut_ptr()), 1);
+        let wanted = [real[0], other[0]];
+        let pages: &'static mut [usize; 2] = Box::leak(Box::new([usize::MAX - 2, usize::MAX - 1]));
+        let at = pages.as_mut_ptr() as usize;
+        let plain = pattern(100);
+        let (queue, array) = (new_queue(1), status_array(1));
+        let mut r = request(
+            PAGE_DESTINATION | MEMORY_SOURCE,
+            at as *mut c_void,
+            plain.len(),
+            plain.as_ptr().cast(),
+            0,
+            plain.len(),
+        );
+        r.page_offset = (PAGE - 40) as u64; // across the page boundary
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        // The title fills the numbers 20 ms after the queue is submitted.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            for (i, page) in wanted.into_iter().enumerate() {
+                // SAFETY: the leaked array of two numbers.
+                unsafe { std::ptr::write_volatile((at as *mut usize).add(i), page) };
+            }
+        });
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK, "the request failed before its page numbers were there");
+        writer.join().unwrap();
+        // Where the title would see them: each page mapped in a reservation.
+        let mapped = |page: usize| {
+            let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+            assert!(!at.is_null());
+            assert_eq!(xmem::XMemMapPhysicalPages(at, 1, &page), at);
+            at.cast::<u8>()
+        };
+        let (first, second) = (mapped(wanted[0]), mapped(wanted[1]));
+        // SAFETY: both pages are mapped read-write.
+        let (a, b) = unsafe {
+            (std::slice::from_raw_parts(first.add(PAGE - 40), 40), std::slice::from_raw_parts(second, 60))
+        };
+        assert_eq!(a, &plain[..40]);
+        assert_eq!(b, &plain[40..]);
+    }
+
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
         use crate::modules::xmem;
