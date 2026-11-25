@@ -287,6 +287,15 @@ arms are skin, and the faces do not animate: open. Occlusion queries
 measured on the host (`VICTORY_OCCLUSION=1`, off) change neither draws nor
 frame time in this scene: 237 against 249 ms.
 
+Release against diagnostics build (2026-11-25, runs `speed-s1-diag` and
+`speed-s1-rel`: main `4e92cc6` built both ways, each after a warm-up run
+of its own, 240 s from the save at the railing, 6,500 draws, no captures,
+the title alone on the machine): 201 ms a frame median (preparing 101, the
+card 83, copying back 44) against 206 (97 / 90 / 43). The diagnostics
+feature costs nothing that shows in the frame; `precompile` of the 19,110
+containers took 245 s in the diagnostics build and 67 s in the release
+build.
+
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
 (10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
