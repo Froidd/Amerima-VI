@@ -582,6 +582,15 @@ impl<'a> Tracer<'a> {
         })
     }
 
+    /// Whether root parameter `param` holds an address (a table's, a heap's or
+    /// a root descriptor's) rather than numbers.
+    fn holds_address(&self, param: usize) -> bool {
+        matches!(
+            self.layout[param].root,
+            RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap | RootType::Descriptor
+        )
+    }
+
     /// The SOP2 operands of `v` if an instruction with one of `names` wrote it.
     fn sop2(&self, v: Value, names: &[&str]) -> Option<(&'a Inst, [Term; 2])> {
         let inst = self.def(v)?;
@@ -653,8 +662,12 @@ impl<'a> Tracer<'a> {
             dynamic: Some(v),
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
+            // Dword 0 of a parameter that holds an address is a base; a root
+            // constant is a number, an offset like any other computed term
+            // (fxceless/victory-fork#806: one added to a root descriptor gave
+            // the sum two bases).
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((param, 0)) if self.holds_address(param) => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -1061,8 +1074,11 @@ impl<'a> Tracer<'a> {
         let Some(v) = dynamic else {
             return "a constant address";
         };
-        if self.inputs[v.0 as usize].is_some() {
-            return "an address in an SGPR that is no root parameter";
+        if let Some(reg) = self.inputs[v.0 as usize] {
+            return match self.param_of(reg) {
+                Some(_) => "an address from a root parameter that is no address",
+                None => "an address in an SGPR that is no root parameter",
+            };
         }
         if self
             .leaves(v)
@@ -2532,6 +2548,53 @@ pub(crate) mod tests {
         );
         let nonconstant = track_words(&code, &[param(Table, 6, 1), table], HwStage::Ms);
         assert!(nonconstant.root_indexed_views.is_empty());
+    }
+
+    /// Dword 0 of root constants is a number: added to a root descriptor's
+    /// address it is the computed offset into that buffer, and as the offset
+    /// register of a load from a table it indexes the table unshifted (both
+    /// took it as a second base before, fxceless/victory-fork#806).
+    #[test]
+    fn a_root_constant_is_an_offset_not_a_base() {
+        let code = [
+            0x8004_0200, // s_add_u32 s4, s0, s2
+            0x8205_8001, // s_addc_u32 s5, s1, 0
+            0xF400_0182,
+            0xFA00_0000, // s_load_dword s6, s[4:5], 0
+            S_ENDPGM,
+        ];
+        let r = track_words(
+            &code,
+            &[param(Descriptor, 0, 2), param(Constants, 2, 1)],
+            HwStage::Cs,
+        );
+        let constant = r.params.iter().find(|p| p.1 == 1 && p.2 == 0).unwrap().0;
+        assert_eq!(r.scalar[0].1.param, 0, "{:?}", r.scalar[0].1);
+        assert_eq!(r.scalar[0].1.dynamic, Some(constant));
+        // s14 (the constant) as the offset register, not shifted.
+        let code = [
+            0xBE93_0380, // s_mov_b32 s19, 0
+            0xF408_0209,
+            0x1C00_0000, // s_load_dwordx4 s[8:11], s[18:19], s14
+            0xE000_2000,
+            0x8002_0400, // buffer_load_format_x v4, v0, s[8:11], 0 idxen
+            S_ENDPGM,
+        ];
+        let table = RootParam {
+            slot: 7,
+            ..param(Table, 10, 1)
+        };
+        let indexed = track_words(&code, &[param(Constants, 6, 1), table], HwStage::Ms);
+        assert_eq!(
+            indexed.root_indexed_views,
+            [RootIndexedView {
+                table_slot: 7,
+                constant_slot: 0,
+                constant_dword: 0,
+                byte_offset: 0,
+                shift: 0,
+            }]
+        );
     }
 
     #[test]
