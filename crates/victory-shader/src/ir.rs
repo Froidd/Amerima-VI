@@ -792,7 +792,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool, dead: &std::collections::Ha
 /// Every EXEC write in the code must keep an empty EXEC empty: a compare-and-mask
 /// (`v_cmpx`), an `s_and_saveexec`, or an operation on masks that are empty when EXEC is –
 /// EXEC itself, zero, and what the code saved of EXEC or made of such masks (greatest
-/// fixpoint, for masks carried around a loop: the waterfall's `s_andn2_wrexec`). False when
+/// fixpoint, for masks carried around a loop: the waterfall's `s_andn2_wrexec`); or a
+/// whole-wave section without an effect, which restores the EXEC it saved. False when
 /// the code is entered other than through the branch or leads back to it. (The rule and the
 /// case are those of fxceless/victory-fork pull request #83.)
 fn keeps_exec_empty(p: &Program, branch: usize, first: usize, target: usize) -> bool {
@@ -872,8 +873,47 @@ fn keeps_exec_empty(p: &Program, branch: usize, first: usize, target: usize) -> 
             break;
         }
     }
+    // A whole-wave section (`s_or_saveexec sX, -1` ... `s_mov exec, sX`, a wave reduction)
+    // fills EXEC only until it restores the EXEC it saved, which was empty: harmless when
+    // nothing in between has an effect.
+    let section = |insts: &[Inst], at: usize| -> Option<usize> {
+        let open = &insts[at];
+        if !open.name().starts_with("s_or_saveexec") {
+            return None;
+        }
+        let saved: Vec<Value> = open.writes.iter().filter(|w| !exec(w.0)).map(|w| w.1).collect();
+        for (k, inst) in insts.iter().enumerate().skip(at + 1) {
+            let name = inst.name();
+            let effect = name.contains("store")
+                || name.contains("atomic")
+                || name.starts_with("exp")
+                || matches!(inst.fields, Fields::Ds { .. }) && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"));
+            if effect {
+                return None;
+            }
+            if inst.writes.iter().any(|w| exec(w.0)) {
+                let restores = matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && !inst.reads.is_empty()
+                    && inst.reads.iter().all(|r| saved.contains(&r.1));
+                return restores.then_some(k);
+            }
+        }
+        None
+    };
     (0..n).filter(|&x| inside[x]).all(|x| {
-        p.blocks[x].insts.iter().all(|inst| !inst.writes.iter().any(|w| exec(w.0)) || stays(inst, &empty))
+        let insts = &p.blocks[x].insts;
+        let mut k = 0;
+        while k < insts.len() {
+            let inst = &insts[k];
+            if inst.writes.iter().any(|w| exec(w.0)) && !stays(inst, &empty) {
+                match section(insts, k) {
+                    Some(end) => k = end,
+                    None => return false,
+                }
+            }
+            k += 1;
+        }
+        true
     })
 }
 
@@ -1732,6 +1772,14 @@ mod tests {
         let p = skip(&waterfall, &[]);
         assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_andn2_wrexec_b64"));
         assert_eq!(skips(&without_skips(&p, true, &Default::default()).unwrap()), 0);
+        // a whole-wave section fills EXEC until it restores the empty EXEC it saved: harmless
+        // without an effect inside, not with a store there
+        const OPEN: u32 = 0xBE90_25C1; // s_or_saveexec_b64 s[16:17], -1
+        const CLOSE: u32 = 0xBEFE_0410; // s_mov_b64 exec, s[16:17]
+        let section = skip(&[OPEN, 0x7E02_0281, CLOSE], &[]); // v_mov_b32 v1, 1 inside
+        assert_eq!(skips(&without_skips(&section, true, &Default::default()).unwrap()), 0);
+        let storing = skip(&[OPEN, STORE[0], STORE[1], CLOSE], &[]);
+        assert!(without_skips(&storing, true, &Default::default()).is_none());
     }
 
     #[test]
