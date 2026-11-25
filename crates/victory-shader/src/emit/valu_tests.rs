@@ -2861,3 +2861,87 @@ fn v_cmp_class_f32_matches_rdna2() {
         );
     });
 }
+
+/// `x` as the nearest 16-bit float, ties to even (IEEE; f16 denormals kept), for the tests.
+fn f16_nearest_even(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    let a = x.abs();
+    if a.is_nan() {
+        return sign | 0x7e00 | (bits >> 13 & 0x1ff) as u16;
+    }
+    // 65520 and up round to infinity.
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    // Scaled so that one unit in the last place of the half is 1.0: halves below 2^-14
+    // are denormals with a fixed unit of 2^-24.
+    let e = if a < f32::from_bits(0x3880_0000) { -24 } else { (a.log2().floor() as i32) - 10 };
+    let unit = 2f64.powi(e);
+    let q = f64::from(a) / unit;
+    let floor = q.floor();
+    let rest = q - floor;
+    let mut m = floor as u32;
+    if rest > 0.5 || rest == 0.5 && m & 1 == 1 {
+        m += 1;
+    }
+    // m units of 2^e: rebuild the half (a carry into the next binade is fine).
+    let value = f64::from(m) * unit;
+    let h = if value == 0.0 {
+        0
+    } else if value < 2f64.powi(-14) {
+        (value / 2f64.powi(-24)) as u16
+    } else {
+        let exp = value.log2().floor() as i32;
+        let mant = (value / 2f64.powi(exp) - 1.0) * 1024.0;
+        ((exp + 15) as u16) << 10 | mant as u16
+    };
+    sign | h
+}
+
+/// `v_cvt_f16_f32` rounds to nearest, ties to even, whatever the host's own
+/// conversion does (NVIDIA's rounds toward zero): with `VICTORY_F16_NEAREST`
+/// on by default the translation gives the console's half for ties, values
+/// between halves, halves' denormals, overflow and NaN.
+#[test]
+fn cvt_f16_f32_rounds_to_nearest_even() {
+    let mut inputs: Vec<f32> = vec![
+        1.0, -1.0, 0.0, -0.0, 65504.0, 65519.0, 65520.0, -65536.0, 1e9, f32::INFINITY,
+        f32::NEG_INFINITY, 6.1035156e-5, 5.9604645e-8, 2.9802322e-8, 2.9802326e-8, 8.940697e-8,
+        1e-10, -3.0e-6,
+    ];
+    // Ties and values just beside them, at several binades.
+    for e in [-20i32, -14, -10, 0, 3, 10, 15] {
+        for m in [0u32, 1, 2, 3, 1022, 1023] {
+            let base = (1.0 + m as f64 / 1024.0) * 2f64.powi(e);
+            let half_unit = 2f64.powi(e - 11);
+            for k in [-1.0f64, 0.0, 1.0] {
+                let tie = base + half_unit;
+                let x = (tie + k * tie * 2f64.powi(-23)) as f32;
+                inputs.push(x);
+                inputs.push(-x);
+            }
+        }
+    }
+    let shader = build_valu_cs(&[vop1(0x00A, 0, vgpr(1))]); // v_cvt_f16_f32 v0, v1
+    let cases: Vec<[u32; 4]> = inputs.iter().map(|x| [x.to_bits(), 0, 0, 0]).collect();
+    run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+        let x = f32::from_bits(inp[0]);
+        let want = f16_nearest_even(x);
+        assert_eq!(got as u16, want, "{backend}: v_cvt_f16_f32({x:e} = {:#x}) = {:#06x}, want {want:#06x}", inp[0], got as u16);
+    });
+}
+
+/// `v_fma_mixlo_f16` rounds its sum to the nearest half (measured on RDNA2 by Leonida:
+/// once, to f16): 1 * (1 + 3 * 2^-12) + 0 is 1 + 0.75 of a half's last place, 0x3c01, where
+/// the host's own conversion gives 0x3c00 toward zero.
+#[test]
+fn fma_mixlo_f16_rounds_to_the_nearest_half() {
+    // v_fma_mixlo_f16 v0, v1, v2, v3 (f32 sources)
+    let shader = build_valu_cs(&[0xCC21_0000, 0x040E_0501]);
+    let b = 1.0f32 + 3.0 * 2f32.powi(-12);
+    let cases = [[1f32.to_bits(), b.to_bits(), 0, 0]];
+    run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, _, got| {
+        assert_eq!(got & 0xFFFF, 0x3C01, "{backend}: {got:#x}");
+    });
+}

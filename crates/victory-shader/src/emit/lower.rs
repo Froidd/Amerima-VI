@@ -1276,19 +1276,22 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
-/// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
-/// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
-/// the last place of a result that is not exact is then one lower than the console's).
-/// Off by default: it is exact but untried in a game run, and adds instructions to every
-/// such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// The results of 16-bit float operations (`v_add_f16`, `v_mul_f16`, `v_cvt_f16_f32`,
+/// `v_fma_mixlo_f16` ...) are rounded to nearest, ties to even, as the console rounds them
+/// ([`Lower::f16_nearest`]), not as the host's `f32tof16` does (toward zero on NVIDIA: the
+/// last place of a result that is not exact was then one lower than the console's). On by
+/// default since 2026-11-25 (`VICTORY_F16_NEAREST=0` goes back), after tests on the card
+/// (`cvt_f16_f32_rounds_to_nearest_even`, `fma_mixlo_f16_rounds_to_the_nearest_half`) and
+/// Leonida's RDNA2 measurements (ubiquitarianism/leonida: nearest even for every narrowing).
+/// It adds a dozen instructions to every such result. The wave sum of 16-bit floats
+/// ([`Lower::half_sum`]) is always exact.
 fn f16_nearest_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -7676,9 +7679,15 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                // Rounded to nearest as the console's (once, measured on RDNA2 by Leonida:
+                // ubiquitarianism/leonida docs/shader_validation.md); the fused f32 sum is
+                // rounded again to 16 bits. shortcut: an f32 sum exactly half-way between two
+                // halves that the exact sum was not rounds by its tie.
+                let h = if f16_nearest_on() {
+                    self.f16_nearest(r)
+                } else {
+                    self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r])
+                };
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -8288,8 +8297,8 @@ impl<'a> Lower<'a> {
             }
             // The console rounds to nearest; the host's conversion may round toward zero
             // (NVIDIA's does), one step of the last place lower where the two differ.
-            // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
+            // Rounded to nearest by default ([`f16_nearest_on`], a dozen instructions per
+            // result); `VICTORY_F16_NEAREST=0` takes the host's conversion.
             let h = if f16_nearest_on() {
                 l.f16_nearest(f)
             } else {
