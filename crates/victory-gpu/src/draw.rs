@@ -2623,25 +2623,6 @@ fn texture_pass_budget(due: u64) -> (std::time::Duration, u64) {
     )
 }
 
-#[cfg(test)]
-mod texture_budget_tests {
-    use super::texture_pass_budget;
-
-    /// The budget is the old one for a small backlog, grows with it, and
-    /// stops at four times the old one.
-    #[test]
-    fn the_texture_pass_budget_grows_with_the_backlog() {
-        let ms = |due| texture_pass_budget(due).0.as_millis() as u64;
-        let mb = |due| texture_pass_budget(due).1 >> 20;
-        assert_eq!((ms(0), mb(0)), (250, 192));
-        assert_eq!((ms(1024), mb(1024)), (250, 192));
-        assert!(ms(2000) > 250 && ms(2000) < 1000);
-        assert!(ms(4608) > ms(2000) && mb(4608) > mb(2000));
-        assert_eq!((ms(8192), mb(8192)), (1000, 768));
-        assert_eq!((ms(25_000), mb(25_000)), (1000, 768));
-    }
-}
-
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
@@ -2860,4 +2841,23 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::texture_pass_budget;
+
+    /// The budget is the old one for a small backlog, grows with it, and
+    /// stops at four times the old one.
+    #[test]
+    fn the_texture_pass_budget_grows_with_the_backlog() {
+        let ms = |due| texture_pass_budget(due).0.as_millis() as u64;
+        let mb = |due| texture_pass_budget(due).1 >> 20;
+        assert_eq!((ms(0), mb(0)), (250, 192));
+        assert_eq!((ms(1024), mb(1024)), (250, 192));
+        assert!(ms(2000) > 250 && ms(2000) < 1000);
+        assert!(ms(4608) > ms(2000) && mb(4608) > mb(2000));
+        assert_eq!((ms(8192), mb(8192)), (1000, 768));
+        assert_eq!((ms(25_000), mb(25_000)), (1000, 768));
+    }
 }
