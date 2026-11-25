@@ -1324,17 +1324,30 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer(move || copy_title_memory(dst as usize, src as usize, len));
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
+}
+
+/// Copies title memory `[src, src + len)` over `[dst, dst + len)` at
+/// submission, as `memmove` would: the source is read through the kernel
+/// (nothing happens if it is not all readable, and the size is bounded by
+/// mapped memory before anything is allocated), the destination written
+/// through it with its guarded blocks opened, so a page that is committed
+/// but not writable is left alone instead of faulting on the submitting
+/// thread, and a guarded page is not refused silently (upstream VIctory
+/// pull request #2299 by denkencar-sketch; ours wrote with a raw copy).
+#[cfg(windows)]
+fn copy_title_memory(dst: usize, src: usize, len: usize) {
+    if len == 0 || !crate::texture::committed(src as *const u8, len) {
+        return;
+    }
+    let mut bytes = vec![0u8; len];
+    if !crate::host::read_into(src as *const u8, &mut bytes) {
+        return;
+    }
+    crate::watch::opened(dst, len, || crate::host::write_mapped(dst as *mut u8, bytes.as_ptr(), len));
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -2582,6 +2595,36 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// CopyMemoryToMemoryX at submission: overlapping ranges copy as
+    /// `memmove`, a read-only destination page is left alone without a
+    /// fault, and a size no memory has is no copy (and no allocation).
+    #[test]
+    fn memory_copies_do_not_fault_on_read_only_destinations() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: a fresh allocation of two pages, freed below.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!page.is_null());
+        // SAFETY: bytes of our allocation.
+        unsafe { (0..16).for_each(|i| page.add(i).write(i as u8)) };
+        let at = page as usize;
+        copy_title_memory(at + 4, at, 8);
+        // SAFETY: as above.
+        let moved: Vec<u8> = (0..16).map(|i| unsafe { page.add(i).read() }).collect();
+        assert_eq!(moved, [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15]);
+        let mut old = 0;
+        // SAFETY: the second page of our allocation.
+        assert!(unsafe { VirtualProtect(page.add(4096).cast(), 4096, PAGE_READONLY, &mut old) } != 0);
+        copy_title_memory(at + 4096, at, 8);
+        // SAFETY: a byte of the read-only page, read.
+        assert_eq!(unsafe { page.add(4096).read() }, 0, "the read-only page is unchanged");
+        copy_title_memory(at, at, usize::MAX / 4);
+        copy_title_memory(at, at, usize::MAX);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
     }
 
     /// A UAV or aliasing barrier names host resources the list keeps until
