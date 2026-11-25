@@ -1341,8 +1341,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 }
 
 /// The host copy of title texture `this` if it is made, without making it
-/// (for diagnostics, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (for diagnostics, and for a descriptor write that asks whether a
+/// texture's host copy is current: neither counts as a use).
+#[cfg(windows)]
 pub(crate) fn host_made<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -2057,6 +2058,13 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
+/// The texture object made for a view placed at `address` with
+/// description `desc` ([`texture_at`]), if one was made: none is made here.
+pub(crate) fn texture_found(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(address, *desc)).map(|&r| r as This)
+}
+
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {

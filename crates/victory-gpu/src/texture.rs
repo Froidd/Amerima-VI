@@ -56,6 +56,106 @@ pub(crate) struct Staging {
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
+    /// The buffer's bytes as made (at least `bytes`): what it goes back to
+    /// the pool as ([`POOL`]).
+    capacity: u64,
+    /// Whether the buffer came from the pool and has not been detiled into
+    /// yet: it holds another texture's texels, which a refresh that does
+    /// not detile (memory all zero, or not there yet) must not upload.
+    stale: std::sync::atomic::AtomicBool,
+    /// Let go of by the pass of textures picked by index right after the
+    /// one list that uploads it was recorded ([`unstage_uploaded`]).
+    once: std::sync::atomic::AtomicBool,
+    /// The title texture object, and its host copy's interface pointer:
+    /// what [`KNOWN`] keeps when the staging buffer goes.
+    resource: usize,
+    texture: usize,
+}
+
+/// What a title texture's host copy holds since its last upload, kept when
+/// its staging buffer is let go: the host copy (its interface pointer), and
+/// the write-watch asking or the hash of the memory that upload detiled.
+/// The pass of textures picked by index takes a slot whose texture is
+/// still what it uploaded as done ([`unchanged`]) instead of making a
+/// staging buffer and detiling it whole again: the title writes the
+/// slots of the view heap again and again with the same textures (169,724
+/// slots made stale by a newer view in run `skin4`; 228,000 preparations
+/// for 56,000 slots in `speed-tex-prep2`, 2026-11-25).
+struct Known {
+    texture: usize,
+    asked: u64,
+    hash: Option<blake3::Hash>,
+}
+
+static KNOWN: Mutex<Option<HashMap<usize, Known>>> = Mutex::new(None);
+
+/// Whether the pass of textures picked by index asks [`unchanged`];
+/// `VICTORY_TEXTURE_KNOWN=0` stages and detiles every due slot as before.
+pub(crate) fn known_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KNOWN").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: slots [`unchanged`] found up to date, and those it did
+/// not (for the frame line).
+pub(crate) static UNCHANGED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether anything is kept of title texture `resource`'s last upload by
+/// the pass of textures picked by index ([`KNOWN`]).
+pub(crate) fn is_known(resource: This) -> bool {
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|k| k.contains_key(&(resource as usize)))
+}
+
+/// Whether title texture `resource`'s host copy still holds what its last
+/// upload put there: the same host copy, and its memory unwritten since
+/// (write-watched memory) or of the same hash (memory mapped whole, not
+/// watched). False for a texture not uploaded before, one not all mapped,
+/// or one whose host copy was made again.
+pub(crate) fn unchanged(resource: This, texture: &ID3D12Resource) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    let same = unchanged_now(resource, texture.as_raw() as usize);
+    UNCHANGED[usize::from(!same)].fetch_add(1, Relaxed);
+    same
+}
+
+fn unchanged_now(resource: This, texture: usize) -> bool {
+    let (asked, hash) = {
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        match known.as_ref().and_then(|k| k.get(&(resource as usize))) {
+            Some(k) if k.texture == texture => (k.asked, k.hash),
+            _ => return false,
+        }
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    let Some(size) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.size as usize) else {
+        return false;
+    };
+    let start = memory as usize;
+    if asked != 0
+        && let Some((_, written)) = crate::watch::writes(start, start + size, false)
+    {
+        return written.iter().all(|&(_, w)| w <= asked);
+    }
+    let Some(hash) = hash else { return false };
+    if !committed(memory, size) {
+        return false;
+    }
+    let _mapped = crate::watch::title_memory_reading_now(start, size);
+    if _mapped.is_none() || !committed(memory, size) {
+        return false;
+    }
+    // SAFETY: committed memory of the texture's layout size, kept mapped
+    // while `_mapped` is held.
+    let tiled = unsafe { std::slice::from_raw_parts(memory, size) };
+    blake3::hash(tiled) == hash
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -394,7 +494,164 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // The lists that recorded a copy from it held it until they were
+        // reset, after the card ran them: the card is done with it.
+        give_back(self.buffer.clone(), self.data, self.capacity);
+        // What the host copy holds, if the pass of textures picked by
+        // index uploaded it from here in one list and let go of it
+        // ([`unstage_uploaded`]): that list's copy ran after the check at its
+        // submission detiled, so the host copy has what that check saw.
+        // (Asking also that nothing was detiled after the upload was
+        // recorded kept nothing: the check at submission always detiles a
+        // new staging buffer, and 222 of 112,050 looks found a texture as
+        // uploaded in run speed-tex-on, 2026-11-25.) A texture draws read
+        // through tables is checked by every list that samples it, without
+        // a copy where nothing changed before: not kept.
+        let last = self.last.get_mut().unwrap_or_else(|e| e.into_inner());
+        if self.uploaded.load(Relaxed)
+            && self.once.load(Relaxed)
+            && (last.asked != 0 || last.hash.is_some())
+            && last.partial.is_none()
+        {
+            let known = Known {
+                texture: self.texture,
+                asked: last.asked,
+                hash: last.hash,
+            };
+            KNOWN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(self.resource, known);
+        }
     }
+}
+
+/// An upload buffer of a staging buffer let go, mapped, kept for another.
+struct Pooled {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: a buffer no list holds and no thread writes while it is pooled.
+unsafe impl Send for Pooled {}
+
+/// Upload buffers of staging buffers let go, by size class, oldest first in
+/// each, and their bytes. Carried over from the fork's pull request #781
+/// (marquezinii): a staging buffer was an upload buffer made for its
+/// texture and released with it; making and mapping one costs some 1.9 ms
+/// a megabyte and releasing it 1.2 more (the system zeroes the pages),
+/// against 0.36 to write one already there (the PR's measurement, RTX 5070:
+/// 257 ms of a 392 ms pass over the heap's textures). Most staging buffers
+/// live a frame (the pass lets go of what it uploaded), so the buffers
+/// given back last are the likeliest to be asked for: with the pool full,
+/// the oldest of the class holding the most bytes goes.
+struct Pool {
+    free: std::collections::BTreeMap<u64, std::collections::VecDeque<Pooled>>,
+    bytes: u64,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    free: std::collections::BTreeMap::new(),
+    bytes: 0,
+});
+
+/// The bytes a staging buffer of `size` is made with, so that buffers of
+/// nearby sizes are one class: whole 64 KiB up to 1 MiB (the system gives
+/// no less), then eight steps per power of two (at most an eighth unused).
+fn class(size: u64) -> u64 {
+    const LINE: u64 = 64 << 10;
+    let size = size.max(1);
+    if size <= 1 << 20 {
+        return size.next_multiple_of(LINE);
+    }
+    let step = (1u64 << (63 - size.leading_zeros())) / 8;
+    size.next_multiple_of(step)
+}
+
+/// Since the start: staging buffers made anew, taken from the pool, given
+/// back to it, and released because the pool was full.
+pub(crate) static POOL_COUNTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The most bytes the pool keeps: `VICTORY_STAGING_POOL_MB` (1,024; 0
+/// keeps none, and every staging buffer is made and released as before).
+/// 512, the PR's default, was too few at the opening's cuts (run
+/// `speed-tex-known2`, 2026-11-25: in the 5 s after the first cut 1,608
+/// buffers made and 1,285 released with the pool full, the pass at
+/// 1,475 ms a frame), when the pass may stage up to 768 MB a frame
+/// (`draw::texture_pass_budget`).
+fn pool_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 20
+    })
+}
+
+/// An upload buffer of at least `size` bytes, its mapping, its bytes, and
+/// whether it was used before: from the pool, the last given back of the
+/// size's class, else made with the class's bytes.
+fn take(size: u64) -> Option<(ID3D12Resource, *mut u8, u64, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let capacity = class(size);
+    if pool_limit() > 0 {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = pool.free.get_mut(&capacity)
+            && let Some(p) = list.pop_back()
+        {
+            if list.is_empty() {
+                pool.free.remove(&capacity);
+            }
+            pool.bytes -= capacity;
+            POOL_COUNTS[1].fetch_add(1, Relaxed);
+            return Some((p.buffer, p.data, capacity, true));
+        }
+    }
+    let (buffer, data) = host()?.upload_buffer(capacity)?;
+    POOL_COUNTS[0].fetch_add(1, Relaxed);
+    Some((buffer, data, capacity, false))
+}
+
+/// A staging buffer's upload buffer, let go: kept in the pool, the oldest
+/// of the fullest class released while the pool is over its bytes. A
+/// buffer not of a class's size (or bigger than the whole pool) is released.
+fn give_back(buffer: ID3D12Resource, data: *mut u8, capacity: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let limit = pool_limit();
+    if capacity > limit || class(capacity) != capacity {
+        POOL_COUNTS[3].fetch_add(1, Relaxed);
+        return;
+    }
+    let mut released = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.bytes + capacity > limit {
+            let Some((&fullest, _)) =
+                pool.free.iter().max_by_key(|&(&class, list)| class * list.len() as u64)
+            else {
+                break;
+            };
+            if let Some(list) = pool.free.get_mut(&fullest) {
+                if let Some(oldest) = list.pop_front() {
+                    released.push(oldest);
+                }
+                if list.is_empty() {
+                    pool.free.remove(&fullest);
+                }
+            }
+            pool.bytes -= fullest;
+        }
+        pool.bytes += capacity;
+        pool.free.entry(capacity).or_default().push_back(Pooled { buffer, data });
+    }
+    POOL_COUNTS[2].fetch_add(1, Relaxed);
+    POOL_COUNTS[3].fetch_add(released.len() as u64, Relaxed);
+    // Released outside the lock: a release costs about 1.2 ms a megabyte.
+    drop(released);
 }
 
 /// For the memory line: staging buffers alive, their bytes, and how many
@@ -610,9 +867,20 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let read = self.refresh_now();
+        self.clear_stale();
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// A buffer from the pool that no refresh detiled into holds another
+    /// texture's texels: zeros instead, as a buffer made anew has.
+    fn clear_stale(&self) {
+        if self.stale.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: the mapped staging buffer, `bytes` long; written only
+            // here and in `detile`, at a refresh under no other use.
+            unsafe { self.data.write_bytes(0, self.bytes as usize) };
+        }
     }
 
     /// Returns the bytes of title memory read.
@@ -796,6 +1064,7 @@ impl Staging {
 
     fn detile_timed(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stale.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -824,6 +1093,22 @@ impl Staging {
     }
 }
 
+/// Makes `resource`'s staging buffer and detiles its memory into it now,
+/// off any list (`crate::texture_prep`'s workers): the list that uploads it
+/// later finds it detiled, and the check at its submission finds the
+/// memory unchanged. False if the texture has no staging (no console
+/// layout, an XOR mode, no host).
+pub(crate) fn prepare(resource: This, texture: &ID3D12Resource) -> bool {
+    let Some(staging) = staging(resource, texture) else {
+        return false;
+    };
+    // Not counted in the frame line's preparing time: it is off the frame
+    // (`texture_prep::PREPARED` counts it).
+    staging.refresh_now();
+    staging.clear_stale();
+    true
+}
+
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
@@ -831,6 +1116,24 @@ pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
+    }
+    // Its host copy may be let go with it (`resource::let_go_idle`): what
+    // was known of that copy goes too.
+    if let Some(known) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        known.remove(&(resource as usize));
+    }
+}
+
+/// [`unstage`] by the pass of textures picked by index, right after the
+/// one list that uploads the texture from it was recorded: when the
+/// staging buffer goes, what that upload put in the host copy is kept
+/// ([`KNOWN`]).
+pub(crate) fn unstage_uploaded(resource: This) {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = map.as_mut()
+        && let Some(staging) = map.remove(&(resource as usize))
+    {
+        staging.once.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1006,11 +1309,28 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize)) {
-        return Some(s.clone());
+    {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+            return Some(s.clone());
+        }
     }
+    // Made without the map's lock held: making the upload buffer is the
+    // slow part, and the workers of `crate::texture_prep` make several at
+    // once (recording threads looking up other textures waited for it).
+    // Two makers of the same texture: the first one inserted is kept.
+    let s = make_staging(resource, texture)?;
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    Some(
+        map.get_or_insert_with(HashMap::new)
+            .entry(resource as usize)
+            .or_insert(s)
+            .clone(),
+    )
+}
+
+/// A new staging state for [`staging`].
+fn make_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -1048,7 +1368,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
             Some(&mut total),
         );
     }
-    let (buffer, data) = host.upload_buffer(total)?;
+    let (buffer, data, capacity, reused) = take(total)?;
     crate::host::name(&buffer, || {
         format!(
             "staging of {resource:?} {}x{}x{} f{}",
@@ -1073,8 +1393,15 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+        capacity,
+        stale: std::sync::atomic::AtomicBool::new(reused),
+        once: std::sync::atomic::AtomicBool::new(false),
+        resource: resource as usize,
+        texture: {
+            use windows::core::Interface;
+            texture.as_raw() as usize
+        },
     });
-    map.insert(resource as usize, s.clone());
     Some(s)
 }
 
@@ -1186,5 +1513,95 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::class;
+
+    /// Classes are whole 64 KiB up to 1 MiB, then eighths of a power of
+    /// two, and hold the size asked (from the fork's pull request #781).
+    #[test]
+    fn classes_hold_the_size_with_at_most_an_eighth_unused_past_a_megabyte() {
+        assert_eq!(class(1), 64 << 10);
+        assert_eq!(class(64 << 10), 64 << 10);
+        assert_eq!(class((64 << 10) + 1), 128 << 10);
+        assert_eq!(class(1 << 20), 1 << 20);
+        assert_eq!(class((1 << 20) + 1), (1 << 20) + (128 << 10));
+        for size in [(3 << 20) + 7, 37 << 20, (100 << 20) - 1, 1 << 30] {
+            let c = class(size);
+            assert!(c >= size && c - size <= size / 8, "{size} -> {c}");
+            assert_eq!(class(c), c, "a class is its own class");
+        }
+    }
+
+    /// A buffer given back is taken again for a size of its class, mapped
+    /// as it was, and not for a size of another class (from #781).
+    #[test]
+    fn a_buffer_given_back_is_taken_again_for_its_class() {
+        use super::{give_back, pool_limit, take};
+        use windows::core::Interface;
+        if pool_limit() == 0 {
+            return;
+        }
+        // A size no other test asks for, so that none takes it meanwhile.
+        const SIZE: u64 = (37 << 20) + 12_345;
+        let Some((buffer, data, capacity, reused)) = take(SIZE) else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        assert!(!reused, "nothing of that size was given back");
+        assert_eq!(capacity, class(SIZE));
+        let raw = buffer.as_raw();
+        give_back(buffer, data, capacity);
+        let (other, data_o, cap_o, reused_o) = take(capacity + 1).expect("a device");
+        assert!(!reused_o && other.as_raw() != raw);
+        let (again, data_a, cap_a, reused_a) = take(capacity - 1).expect("a device");
+        assert!(reused_a);
+        assert_eq!((again.as_raw(), data_a, cap_a), (raw, data, capacity));
+        // SAFETY: the mapping of a buffer of `cap_a` bytes.
+        unsafe { data_a.write_bytes(0xa5, cap_a as usize) };
+        give_back(other, data_o, cap_o);
+        give_back(again, data_a, cap_a);
+    }
+
+    /// On the card: what making 200 staging buffers of 512 KiB costs, made
+    /// and released each time against taken from the pool (printed; the
+    /// pool must be at least five times as fast). The pass over textures
+    /// picked by index makes one per texture it uploads.
+    #[test]
+    fn staging_buffers_from_the_pool_cost_a_fraction_of_making_them() {
+        use super::{give_back, take};
+        const N: usize = 200;
+        const SIZE: u64 = 512 << 10;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        let made = std::time::Instant::now();
+        for _ in 0..N {
+            let Some((buffer, data)) = host.upload_buffer(SIZE) else {
+                eprintln!("no upload buffer; skipped");
+                return;
+            };
+            // SAFETY: the mapping of a buffer of `SIZE` bytes.
+            unsafe { data.write_bytes(1, SIZE as usize) };
+            drop(buffer);
+        }
+        let made = made.elapsed();
+        // Some 48 KiB more than a class size, so that only this test's
+        // buffers are in its class.
+        let size = SIZE + (48 << 10);
+        let pooled = std::time::Instant::now();
+        for _ in 0..N {
+            let (buffer, data, capacity, _) = take(size).expect("a device");
+            // SAFETY: the mapping of a buffer of `capacity` bytes.
+            unsafe { data.write_bytes(1, size as usize) };
+            give_back(buffer, data, capacity);
+        }
+        let pooled = pooled.elapsed();
+        eprintln!("{N} staging buffers of {} KiB: made and released {made:?}, from the pool {pooled:?}", SIZE >> 10);
+        assert!(pooled * 5 < made, "made {made:?}, pooled {pooled:?}");
     }
 }

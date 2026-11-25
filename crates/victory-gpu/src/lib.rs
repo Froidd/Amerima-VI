@@ -62,6 +62,8 @@ mod submits;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod texture_prep;
+#[cfg(windows)]
 mod watch;
 
 #[cfg(windows)]

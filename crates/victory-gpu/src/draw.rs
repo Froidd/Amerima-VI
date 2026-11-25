@@ -344,8 +344,41 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// What the passes of [`State::heap_textures`] did with the slots due, since
 /// the start: passes, slots handed to them, slots they looked at, slots
 /// with no texture of the title to upload (left as they were), and passes
-/// that stopped at the byte budget, at the time budget, or for want of room.
-pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// that stopped at the byte budget, at the time budget, or for want of room;
+/// then slots handed to the workers of `crate::texture_prep`, and looks at
+/// slots a worker still had.
+pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Looks after a whole upload that found the texture changed (uploaded
+/// again), since the start.
+pub(crate) static HEAP_TEXTURES_RECHANGED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds the pass of textures picked by index spent, since the
+/// start: making a slot's host slot and host copy (`mirror`, the placed
+/// texture, `host_resource`), asking whether a texture is as uploaded
+/// (`texture::unchanged`), and staging and recording an upload
+/// (`readable`: the staging buffer, the copies). Detiling is at submission
+/// (the frame line's textures).
+pub(crate) static HEAP_TEXTURE_STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds the time since `.1` to `.0` when dropped.
+struct Timed<'a>(&'a AtomicU64, std::time::Instant);
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Looks after an upload made before anything of that upload was kept
+/// (`texture::is_known`): looked again later, since the start.
+pub(crate) static HEAP_TEXTURES_RECHECK_EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// Whether textures picked by index are looked at again after their upload
+/// (`VICTORY_HEAP_RECHECK=0`: no; after the fork's a803c87).
+fn heap_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
+}
+
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1597,6 +1630,13 @@ impl State {
         let began = std::time::Instant::now();
         HEAP_TEXTURE_PASS[0].fetch_add(1, Ordering::Relaxed);
         HEAP_TEXTURE_PASS[1].fetch_add(due.len() as u64, Ordering::Relaxed);
+        // Slots the workers are done with first (`texture_prep::done`), then
+        // the due ones in the queue's order, each slot once.
+        let done = if crate::texture_prep::on() { crate::texture_prep::done() } else { Vec::new() };
+        let first: std::collections::HashSet<u32> = done.iter().map(|&(index, _)| index).collect();
+        let due = done
+            .into_iter()
+            .chain(due.into_iter().filter(|(index, _)| !first.contains(index)));
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= per_frame {
                 HEAP_TEXTURE_PASS[4].fetch_add(1, Ordering::Relaxed);
@@ -1664,28 +1704,104 @@ impl State {
                 }
                 continue;
             }
-            let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
-            let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
-                _ => {
+            // Making the host texture and its staging buffer and detiling
+            // the memory into it (some 1.2 ms a slot) is done on worker
+            // threads (`crate::texture_prep`): a slot not prepared yet is
+            // handed to them and stays due; a prepared one is taken here,
+            // and what is left is making its host slot and recording the
+            // copy. A texture that had a staging buffer already is one
+            // draws read through a table: they upload it, and check it at
+            // every submission that samples it.
+            use crate::texture_prep::State;
+            let workers = crate::texture_prep::on();
+            let state = if workers { crate::texture_prep::state(index, write) } else { State::Not };
+            let (resource, tabled) = match state {
+                State::Ready(resource, tabled) => (resource as This, tabled),
+                State::Empty => {
+                    // a render target, a depth or unordered access
+                    // texture (the host's own), or nothing to fill
+                    crate::texture_prep::taken(index);
                     HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
+                State::Pending => {
+                    HEAP_TEXTURE_PASS[8].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                State::Not if workers => {
+                    if let Some(view) = heap.handle(index).and_then(crate::descriptor::view)
+                        && crate::texture_prep::submit(index, write, view)
+                    {
+                        HEAP_TEXTURE_PASS[7].fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                State::Not => {
+                    // Made here, on the frame's thread (the default).
+                    let making = std::time::Instant::now();
+                    let _timed = Timed(&HEAP_TEXTURE_STEPS[0], making);
+                    let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+                    let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                    let resource = match placed.as_ref().or(view.as_ref()) {
+                        Some(&View::Shader(resource, _)) => resource as This,
+                        _ => {
+                            HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_done(index, write, None);
+                            continue;
+                        }
+                    };
+                    if !crate::resource::host_resource(resource).is_some_and(crate::texture::title_written) {
+                        // a render target, a depth or unordered access texture: the host's own
+                        HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_done(index, write, None);
+                        continue;
+                    }
+                    (resource, crate::texture::is_staged(resource))
+                }
             };
-            let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
-            if !title_fills {
-                // a render target, a depth or unordered access texture: the host's own
-                HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, None);
+            if workers {
+                crate::texture_prep::taken(index);
+            }
+            let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+            // A slot written again with a texture its host copy still holds
+            // (`texture::unchanged`): the host slot was made just now,
+            // nothing to stage or detile. A slot looked at again after its
+            // upload (`RECHECK_FRAMES`) and found so waits for its next
+            // look; found changed, it is uploaded again and the looks
+            // start over. `VICTORY_HEAP_RECHECK=0`: no looks after an
+            // upload.
+            let after = host.texture_slot_after(index);
+            let asking = Timed(&HEAP_TEXTURE_STEPS[1], std::time::Instant::now());
+            if !tabled
+                && partly.is_none()
+                && !workers
+                && crate::texture::known_on()
+                && crate::resource::host_resource(resource).is_some_and(|t| crate::texture::unchanged(resource, t))
+            {
+                if after == 0 || !host.texture_slot_recheck(index, write, frame, after) {
+                    host.texture_slot_done(index, write, None);
+                }
                 continue;
             }
-            // A texture that has a staging buffer now is one draws read
-            // through a table: they upload it, and check it at every
-            // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            drop(asking);
+            if after > 0 {
+                // Nothing kept of the upload yet (its staging buffer goes
+                // when the list that copied from it is reset, which can be
+                // later than the first look): the same look again later,
+                // not an upload. Run speed-tex-known2 (2026-11-25) counted
+                // 110,667 looks as changes, most of them this.
+                if crate::texture::known_on() && !crate::texture::is_known(resource) {
+                    HEAP_TEXTURES_RECHECK_EARLY.fetch_add(1, Ordering::Relaxed);
+                    if !host.texture_slot_recheck(index, write, frame, after - 1) {
+                        host.texture_slot_done(index, write, None);
+                    }
+                    continue;
+                }
+                HEAP_TEXTURES_RECHANGED.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(view) = &view {
+                let _staging = Timed(&HEAP_TEXTURE_STEPS[2], std::time::Instant::now());
                 readable(list, sampled.kind, view);
             }
             // A texture view the host refuses removes the device: name it.
@@ -1725,11 +1841,14 @@ impl State {
             // yet, makes it anew. (Kept for those until now: every partly
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
-            crate::texture::unstage(resource);
+            crate::texture::unstage_uploaded(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            host.texture_slot_done(index, write, again);
+            // Uploaded whole: looked at again a few times (see above).
+            if again.is_some() || !heap_recheck() || !host.texture_slot_recheck(index, write, frame, 0) {
+                host.texture_slot_done(index, write, again);
+            }
         }
     }
 
