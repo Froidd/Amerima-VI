@@ -797,6 +797,8 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    // `_g16`: the gradients are 16-bit, packed as with a16, the rest 32-bit.
+    let g16 = name.ends_with("_g16");
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -812,9 +814,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
-    }
+    // per direction, an odd last 16-bit gradient alone in its dword
+    let gradients = if a16 || g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    whole + gradients + if a16 { packed.div_ceil(2) } else { packed }
 }
