@@ -269,9 +269,50 @@ struct Views {
     views: BTreeMap<usize, (usize, usize, u64)>,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    /// The views by what they show: (size class, section, offset in it,
+    /// address) and their bytes, to find the other addresses that show a
+    /// page ([`aliases`]). A view of class c holds 2^c pages of 64 KiB or
+    /// more and fewer than 2^(c+1), so the views of a class that reach an
+    /// offset begin less than 2^(c+1) pages before it: the title maps
+    /// all of its 6 GiB of physical pages as one view and the same pages
+    /// again in some 130,000 small ones.
+    shown: BTreeMap<(u32, usize, u64, usize), usize>,
+    /// Views in each size class.
+    classes: [usize; CLASSES],
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), sections: Vec::new() });
+/// Size classes of views ([`Views::shown`]).
+const CLASSES: usize = 32;
+
+/// The size class of a view of `len` bytes.
+fn class(len: usize) -> u32 {
+    (len / K64).max(1).ilog2().min(CLASSES as u32 - 1)
+}
+
+impl Views {
+    /// Notes the view at `at` in the index by what it shows.
+    fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) {
+        let class = class(len);
+        if self.shown.insert((class, section, offset, at), len).is_none() {
+            self.classes[class as usize] += 1;
+        }
+    }
+
+    /// Takes the view at `at` out of the index by what it shows.
+    fn forget(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) {
+        let class = class(len);
+        if self.shown.remove(&(class, section, offset, at)).is_some() {
+            self.classes[class as usize] -= 1;
+        }
+    }
+}
+
+static VIEWS: Mutex<Views> = Mutex::new(Views {
+    views: BTreeMap::new(),
+    sections: Vec::new(),
+    shown: BTreeMap::new(),
+    classes: [0; CLASSES],
+});
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
@@ -288,7 +329,47 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    views().views.insert(at, (len, section, offset));
+    {
+        let mut v = views();
+        if let Some(before) = v.views.insert(at, (len, section, offset)) {
+            v.forget(at, before);
+        }
+        v.index(at, (len, section, offset));
+    }
+    // Not under the views' lock: the guards look the views up under theirs.
+    crate::watch::view_mapped(at, len);
+}
+
+/// The other title addresses that show the bytes `[at, at + len)` shows
+/// (cut to the view that holds `at`), each with its length: the same
+/// physical pages mapped a second time. None for memory that is no view
+/// the runtime told us of.
+pub(crate) fn aliases(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let v = views();
+    let Some((&base, &(size, section, offset))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)
+    else {
+        return Vec::new();
+    };
+    let from = offset + (at - base) as u64;
+    let to = from + len.min(base + size - at) as u64;
+    let mut found = Vec::new();
+    for (class, _) in v.classes.iter().enumerate().filter(|c| *c.1 > 0) {
+        // Views of this class begin less than this many bytes before a
+        // byte they hold.
+        let reach = (2u64 << class) * K64 as u64;
+        let first = (class as u32, section, from.saturating_sub(reach - 1), 0);
+        let last = (class as u32, section, to, 0);
+        for (&(_, _, start, address), &bytes) in v.shown.range(first..last) {
+            if address == base {
+                continue;
+            }
+            let (a, b) = (from.max(start), to.min(start + bytes as u64));
+            if a < b {
+                found.push((address + (a - start) as usize, (b - a) as usize));
+            }
+        }
+    }
+    found
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -303,7 +384,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
-        v.views.remove(&base);
+        if let Some(view) = v.views.remove(&base) {
+            v.forget(base, view);
+        }
     }
 }
 
@@ -1055,6 +1138,40 @@ mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::Run(77, 4 * K64 as u64));
         views_gone(at + 4 * K64, K64);
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
+    }
+
+    /// Pages mapped a second time are found from either address, cut to
+    /// what was asked, whatever the two views' sizes; a view that is gone
+    /// is no alias any more.
+    #[test]
+    fn pages_mapped_twice_are_each_others_aliases() {
+        let (whole, small, other) = (0x7_5000_0000usize, 0x7_6000_0000usize, 0x7_7000_0000usize);
+        // Section 91: 200 pages at `whole`; its pages 150-151 again at
+        // `small`; and section 92 at `other`, which shares nothing.
+        title_memory_view(whole, 200 * K64, 91, 0);
+        title_memory_view(small, 2 * K64, 91, 150 * K64 as u64);
+        title_memory_view(other, 4 * K64, 92, 150 * K64 as u64);
+        assert_eq!(aliases(small, K64), [(whole + 150 * K64, K64)]);
+        assert_eq!(aliases(small + K64 + 16, 32), [(whole + 151 * K64 + 16, 32)]);
+        assert_eq!(aliases(whole + 151 * K64, K64), [(small + K64, K64)]);
+        // Asked across the small view's end: only what it shows.
+        assert_eq!(aliases(whole + 151 * K64, 3 * K64), [(small + K64, K64)]);
+        assert_eq!(aliases(small, 5 * K64), [(whole + 150 * K64, 2 * K64)]);
+        // Shown once, or not a view at all: none.
+        assert_eq!(aliases(whole + 3 * K64, K64), []);
+        assert_eq!(aliases(other, K64), []);
+        assert_eq!(aliases(0x7_8000_0000, K64), []);
+        // A third address for page 150.
+        title_memory_view(other + 8 * K64, K64, 91, 150 * K64 as u64);
+        let mut three = aliases(small, K64);
+        three.sort_unstable();
+        assert_eq!(three, [(whole + 150 * K64, K64), (other + 8 * K64, K64)]);
+        // Gone again.
+        views_gone(small, 2 * K64);
+        assert_eq!(aliases(whole + 150 * K64, K64), [(other + 8 * K64, K64)]);
+        views_gone(whole, 200 * K64);
+        views_gone(other, 16 * K64);
+        assert_eq!(aliases(other + 8 * K64, K64), []);
     }
 
     /// Only private memory committed whole, read-write, is taken for a part.
