@@ -200,6 +200,7 @@ fn container() -> Container<'static> {
         digest: [0; 16],
         version: (1, 0),
         parts: Vec::new(),
+        size: 0,
     }
 }
 

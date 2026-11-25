@@ -73,6 +73,7 @@ fn widened(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         digest: [0; 16],
         version: (1, 0),
         parts: Vec::new(),
+        size: 0,
     };
     let was = super::lower::TEST_HOST_WAVE.replace(Some(32));
     let r = super::widen(&c, native, &p, false, true);
@@ -191,6 +192,7 @@ fn a_light_loop_over_the_waves_or_where_every_lane_takes_every_light_is_the_cons
         digest: [0; 16],
         version: (1, 0),
         parts: Vec::new(),
+        size: 0,
     };
     let was = super::lower::TEST_HOST_WAVE.replace(Some(32));
     let local = super::lower::with_local_waves(|| super::emit_program(&c, &native, &p, &st, &io, &res));
