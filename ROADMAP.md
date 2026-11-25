@@ -23,7 +23,7 @@ runs of this tree on 2026-11-24:
 | Boot, menus, intro video, saves | works, 30 fps |
 | World entry | the loading art and the opening render with the title's own picture: sky, clouds, the far skyline |
 | Light in shadow | missing: what the sun does not hit is black (most of the ground in the opening shots) |
-| Speed in the world | 1-4 fps (230-1,000 ms per frame); 1,000-3,400 draws per frame, about 50 dropped |
+| Speed in the world | 2-3.5 fps since 2026-11-25 (290 ms a frame in the shots of 5,000 draws, 410-450 ms in the first ones, with today's defaults; about 4-5 fps with `VICTORY_RELAY=2`); 1,000-6,000 draws per frame, 320-440 dropped; section 5 |
 | Shaders | offline (`VICTORY_HOST_WAVE=32`), 11 of the 19,108 containers the world asked for do not translate (72 before the P-1 and P-2 work); a world run on the merged tree has not been counted yet |
 | Stability | no device removal in two runs of 7 to 8 minutes; longer runs not made |
 
@@ -124,7 +124,7 @@ logs print for its program.
 | Refused programs | `shader does not translate` lines (reason and program hash) |
 | Dropped work | `dropped N/frame without a host pipeline` lines, by program |
 | Approximate wave64 programs | `dispatch of a wave64 program translated approximately` lines, once per program; the last one's `programs=` is how many the run dispatched. Offline: the `wave64` lines of `translate --list` (form per program, the approximate ones by what keeps them from an exact form) |
-| Per-pipeline GPU time | `VICTORY_GPU_TIMING=1`: ms per frame, command count and the longest command per pipeline |
+| Per-pipeline GPU time | `VICTORY_GPU_TIMING=1`: the 20 slowest pipelines ranked (ms a frame, share, commands, longest, kind) after the sums by kind; each list runs alone, so compare its pipelines, not its frame time |
 | Device removal | `VICTORY_D3D12_DRED=1` names the commands that ran; costly, keep it off otherwise |
 | Pictures | `VICTORY_CAPTURE=<dir>`: frames whose number is a power of two; `VICTORY_CAPTURE_FRAMES=<n,...>` named frames; `VICTORY_CAPTURE_WORLD=1` frames counted from the first frame of 500 draws or more, `VICTORY_CAPTURE_WORLD_ALSO=<n,...>` more of those; `frame-<n>-ops.txt` lists the frame's passes |
 | Every render target | `VICTORY_DUMP_TARGETS=1` with the frames above |
@@ -136,8 +136,12 @@ comment where it is read (`grep -rn VICTORY_NAME crates apps`); most are
 diagnostics or experiments that are off by default. The ones that change
 speed or the picture and are **off by default**: `VICTORY_INPLACE` (title
 memory in place), `VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
-`VICTORY_CARD_BUFFERS_MB`, `VICTORY_BVH_BUILDER` (ray tracing),
-`VICTORY_WAVE_WIDE`. `VICTORY_SHADER_OPT=0` turns the shader clean-up
+`VICTORY_CARD_WINDOWS_MB`, `VICTORY_BVH_BUILDER` (ray tracing),
+`VICTORY_WAVE_WIDE`. On by default with a switch back:
+`VICTORY_CARD_BUFFERS=0` (title buffer copies of
+`VICTORY_CARD_BUFFERS_MIN_MB`, 1, or more on the card, up to
+`VICTORY_CARD_BUFFERS_MB`, 1024), `VICTORY_MAPPING_RANGES=0` (texture
+reads and remappings wait for each other only where their bytes meet). `VICTORY_SHADER_OPT=0` turns the shader clean-up
 passes off.
 
 ## 3. Working rules
@@ -185,10 +189,14 @@ putting your name on it.
 
 | ID | Task | Done when | Status |
 |---|---|---|---|
-| S-1 | Per-pipeline GPU table on this machine (`VICTORY_GPU_TIMING=1`); others measure the GPU at about 93 % compute, with two passes worth 73 ms | the table is in section 5 with the top passes named | todo |
-| S-2 | Title memory in place (`VICTORY_INPLACE=1`, `2`): measure against the default here, and what keeps level 2 from being the default | numbers in section 5; a decision on the default | todo |
-| S-3 | Submissions ahead of the wait for the card (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`): measure; not together with `VICTORY_INPLACE=2` (see `inplace.rs`) | numbers in section 5 | todo |
-| S-4 | The slowest compute passes at half resolution or cheaper forms, once S-1 names them | GPU time per frame down, same picture | todo |
+| S-1 | Per-pipeline GPU table on this machine (`VICTORY_GPU_TIMING=1`); others measure the GPU at about 93 % compute, with two passes worth 73 ms | the table is in section 5 with the top passes named | done (2026-11-25): section 5; the two slowest are 62.5 ms, and they read small title buffers over the bus |
+| S-2 | Title memory in place (`VICTORY_INPLACE=1`, `2`): measure against the default here, and what keeps level 2 from being the default | numbers in section 5; a decision on the default | done: not the default. Level 1 changes nothing (693 against 707 ms); level 2 is worse (1,346 ms: the card reads the buffers in place over the bus, GPU +240 ms). In place is the PC's memory; the buffers belong on the card (S-5) |
+| S-3 | Submissions ahead of the wait for the card (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`): measure; not together with `VICTORY_INPLACE=2` (see `inplace.rs`) | numbers in section 5 | measured: `VICTORY_RELAY=2` 707 to 340 ms, late wait 3 with wide back and card buffers 258 ms, no device removal in 480 s. Not the default yet: a 30-minute run of each, and the resource test fork #187 fixes (`buffer_data_reaches_the_host_texture` holds the list after the submission, which the relay lets go) |
+| S-4 | The slowest compute passes at half resolution or cheaper forms, once S-1 names them | GPU time per frame down, same picture | todo; with S-5 the slowest left are `5cf00dc39042edaf` (lights per tile, 94 samples per light) and `14264103296aa43a`, 6-10 ms each |
+| S-5 | Title buffer copies of 1 MiB or more on the card (`VICTORY_CARD_BUFFERS_MIN_MB` 16 to 1, `VICTORY_CARD_BUFFERS_MB` 512 to 1024) | the 5k shots faster, same picture | done (2026-11-25): section 5 |
+| S-6 | Texture refreshes no longer wait for every remapping (the lock over all of title memory, fork #95) | no "waiting for title memory to hold still" at scene changes | done (2026-11-25): 0 ms; the scene change's textures 67 to 13 ms median |
+| S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | todo |
+| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | todo |
 
 ### Stability and tooling
 
@@ -217,3 +225,186 @@ Machine: RTX 5080 16 GB, Windows 11. Diagnostics build, plain runs.
 
 The old tree's numbers (0.2-1 fps, black world) are in the roadmap at tag
 `pre-fxceless-base`.
+
+### Speed on 2026-11-25 (S-1 to S-3)
+
+Diagnostics build of `f5177d3` (and `3e40041` with the by-range mapping
+lock), warm shader cache of its own, each run 480 s from a copy of one
+data folder with a profile and no world save, Enter pressed by the script.
+The machine was shared: other sessions built and ran GPU tests during
+every run (2-9 `rustc`/`cargo` processes, GPU tests), and the load
+changed over the hours: the same code ran 707 ms in the first table and
+426 ms in the second. The first table's rows span an hour and a half of
+that; only differences of a third or more there (in place 2, the relay,
+late wait) stand above it, and the second table's three runs are back to
+back. Scenes are compared by their
+shots: the opening's first shots (A), the shots after the first cut (B,
+the texture spikes), and the shots of about 5,000 draws that follow (the
+"5k" column: frames with 4,900-5,100 draws, the same shots in every run;
+a faster run gets past them sooner). "ms" is the frame, then preparing /
+GPU / copying back. With late wait or the relay the card's time overlaps
+the preparing and the split no longer adds up.
+
+| Run (switches) | 5k shots: ms (prep / GPU / back) | A: ms | B: ms (textures) | Notes |
+|---|---|---|---|---|
+| default | 707 (192 / 348 / 109) | 880 | 827 (67) | 10 title buffers on the card, 492 MB |
+| `VICTORY_INPLACE=1` | 693 (181 / 366 / 88) | 921 | 1,285 (401) | 84 windows, 400 MB in place; B's textures are the mapping wait (below), not the switch |
+| `VICTORY_INPLACE=2` | 1,346 (555 / 591 / 72) | 1,112 | 1,647 (634) | 3,589 title buffers in place, 188 MB: the card reads them over the bus, GPU +240 ms |
+| `VICTORY_CARD_BUFFERS=0` | 661 (155 / 367 / 92) | 961 | 864 (76) | nothing on the card |
+| `VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=6144` | 502 (112 / 258 / 46) | 602 | 709 (109) | 98 title buffers on the card, 945 MB; **not a fair number**: the textures picked by index found no room on the card and 15,500 of their slots waited all run (other programs used the card too); it leaves the 5k shots after 5 lines |
+| `VICTORY_RELAY=2` | 340 (125 / 141 / 233) | 569 | 879 (275) | late wait stage 3 with the relay; later shots 210-300 ms |
+| `VICTORY_LATE_WAIT=3 VICTORY_WIDE_BACK=1 VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_CARD_BUFFERS_MB=1024` | 258 (84 / 107 / 30) | 379 | 416 (100) | the fastest; later shots 250 ms |
+
+These seven ran first, while the machine was busiest. Three later runs of
+`3b7137c` plus the new card limits (the build of S-5), back to back:
+
+| Run | 5k shots: ms (prep / GPU / back) | A: ms | B: ms (textures) | Notes |
+|---|---|---|---|---|
+| old limits (`VICTORY_CARD_BUFFERS_MIN_MB=16 VICTORY_CARD_BUFFERS_MB=512`) | 426 (109 / 219 / 57) | 571 | 627 (17) | the same code as "default" above but the by-range lock (S-6) |
+| new limits (the default now) | 291 (76 / 158 / 30) | 416 | 453 (22) | 97 title buffers on the card, 941 MB |
+| new limits and `VICTORY_RELAY=2` | 288 (90 / 112 / 130) | 453 | 407 (22) | later shots (6,200 draws) 207 ms, 4.8 fps |
+
+"Default" above (707 ms) and "old limits" here (426 ms) differ by the
+machine's load more than by the by-range lock: read each table on its
+own. The pair in this one is the before and after of S-5 (built with a
+budget of 2,048 MB, the default is 1,024: the 941 MB of copies fit either
+way). The textures picked by index kept up in both (100-450 slots due,
+as in the default run). Picture: captures of both runs show the same
+shots; the new run's cell block and the walls around the window were not
+drawn, which is P-3 (another session's run with the old limits, `m5`,
+shows the same frames the same way), and the old run drew them. A
+comparison by eye of a few frames, not of every frame.
+
+No run lost the device; every run refused the same 4 programs (the
+`where not every lane runs` reasons of P-2) and dropped about 320-390
+draws a frame in the 5k shots (more where the run got further).
+
+**Is the GPU slow because title data stays in the PC's memory?** For
+buffer copies, yes, and by far the largest cause. Title buffers of 16 MiB
+or more had their copies on the card (10, 492 MB); everything smaller
+stayed in the PC's memory, which the card reads over the bus. In two
+timing runs of the same 5k shots, every buffer copy in the PC's memory
+against every copy of 1 MiB or more on the card (98, 945 MB; its texture
+queue kept up, the other run's lagged 5,600-6,400 slots behind, which
+matters for the texture-sampling passes, not for the buffer-reading ones):
+
+| Pass | in the PC's memory, ms a frame | on the card |
+|---|---|---|
+| all timed commands | 530 | 121 |
+| GPU line (timing run) | 732 | 236 |
+| `3cf39f4495b908d0` dispatch of 44 groups | 75.5 | under 0.1 |
+| `cfd83392ec9ae408` indirect | 40.7 | under 0.5 (out of the 20 slowest) |
+| `f22a76fcb967ee59` indirect | 33.0 | 1.4 |
+| `82a2ad6d07417d36`, `4a05640ec16718ad`, `512416d975ace48b`, `5b6eed17c131f881` | 22.8, 17.3, 16.0, 14.0 | each under 0.5 |
+| `5cf00dc39042edaf` 320x180 groups (mostly texture samples) | 10.2 | 6.7 |
+| `14264103296aa43a` | 8.5 | 6.9 |
+| mesh `db875f50a166bd91`, `ef5409053e14aa82` | 7.4, 7.3 | 5.2, 3.5 |
+
+The passes that collapse read small title buffers with typed loads one
+after the other (a dispatch of 44 groups taking 75 ms is latency, not
+bandwidth); the ones that read textures (already on the card) change
+little. `VICTORY_INPLACE=2` shows the same from the other side: 188 MB of
+buffers read in place from the PC's memory cost the card 240 ms a frame.
+What is left with the copies on the card (timing run, 105 ms of timed
+commands of a 197 ms GPU line): indirect mesh draws 43 ms in 3,646
+commands (12 µs each: fork pull request #220 names our clamp's barrier
+per draw), dispatches 39 ms, our own passes over the card copies (hash
+and compare) and the waits between lists. The windows outside buffers
+(3,600 MB of vertices and constants, `VICTORY_CARD_WINDOWS_MB`, off) are
+still read over the bus and were not measured. So "never past 8 fps
+unless the data moves to the card" is half of it: moving the buffer
+copies is worth a third of the frame (426 to 291 ms in one build, GPU
+219 to 158, and the CPU's copying shrinks with it); the submitting
+thread's wait for the card (the relay and late wait: 707 to 258-340 ms
+in the first table) is worth as much again, and the two add up (207 ms
+in the later shots with both). What bounds the rest is in the paragraph
+above: indirect mesh draws at 12 µs each, our own passes over the card
+copies, and about 75 ms of preparing on one thread.
+
+**Per-pipeline GPU table (S-1)**, default switches, steady stretch of the
+timing run (`VICTORY_GPU_TIMING=1`, 200 frames, the shots after the
+opening's second cut, about 6,800 draws). Each list runs and is waited for
+alone in a timing run and late wait is off, so the GPU line reads 485 ms
+against about 350 in a plain run; 312 ms of it are timed commands
+(dispatch 112, indirect dispatch 88, indirect mesh draw 78 in 4,895
+commands, copies 14, mesh draws 10, draws 7, indirect draws 5).
+
+| # | Program | Kind | ms a frame | Commands a frame | Longest ms |
+|---|---|---|---|---|---|
+| 1 | `cfd83392ec9ae408` | indirect dispatch | 41.9 | 1.0 | 131.9 |
+| 2 | `f22a76fcb967ee59` | indirect dispatch | 20.6 | 1.0 | 56.9 |
+| 3 | (alias copies) | copy | 13.2 | 68.7 | 28.7 |
+| 4 | `5cf00dc39042edaf` | dispatch | 12.8 | 1.0 | 57.8 |
+| 5 | `889d32cc4e668148` | dispatch | 10.6 | 2.1 | 24.9 |
+| 6 | `c47e03e0e3946741` | dispatch | 10.5 | 4.0 | 17.6 |
+| 7 | `14264103296aa43a` | dispatch | 9.4 | 1.0 | 24.7 |
+| 8 | `db875f50a166bd91` (mesh) | indirect mesh draw | 8.2 | 437.7 | 26.0 |
+| 9 | `9f1f95875944d82a` / `f710ed8f1038035e` | indirect mesh draw | 7.5 | 883.4 | 15.5 |
+| 10 | `cb6adcc6da2613ff` | dispatch | 7.2 | 1.0 | 23.3 |
+| 11 | `3592426e3e9142d8` | indirect dispatch | 6.4 | 0.7 | 149.3 |
+| 12 | `7c90a988167650a1` | dispatch | 6.1 | 1.0 | 46.8 |
+| 13 | `45b8c316ec2f3e8c` | dispatch | 5.1 | 4.8 | 27.3 |
+| 14 | `f0c7efd2aceb2aaa` / `7d85c9cab3c80721` | mesh draw | 4.0 | 204.7 | 10.1 |
+| 15 | `ef5409053e14aa82` / `94d281151ca58b4f` | indirect mesh draw | 3.6 | 169.7 | 72.6 |
+| 16 | `a67d0bcde30cead3` / `5ad3a82b1c3cc63a` | draw | 2.9 | 0.9 | 4.8 |
+| 17 | `4115dd63f99a09d7` | dispatch | 2.5 | 47.5 | 16.8 |
+| 18 | `2f03a2df10503cef` | dispatch | 1.6 | 0.5 | 18.5 |
+| 19 | `bad01f53f53248e5` | dispatch | 1.6 | 0.5 | 12.0 |
+| 20 | `df4b2c7798c14c90` / `d9fcb8a4425fc59b` | indirect mesh draw | 1.3 | 21.7 | 14.9 |
+
+In the opening's first shots the order is `f22a76fcb967ee59` 40.2,
+`3592426e3e9142d8` 28.0 (longest 288 ms), `cfd83392ec9ae408` 23.9,
+`5cf00dc39042edaf` 18.6, `c47e03e0e3946741` 13.3. The two slowest passes
+together are 62.5 ms (others measured 73). The top five, from
+`victory shader-info --disasm` and the census (`threads=`):
+
+- `cfd83392ec9ae408`, 8x4 threads, wave32, 250 instructions, no loop, no
+  barrier, no sample: copies one square tile per run of groups (tile side
+  from a constant, tile list in a buffer) from six typed buffers into an
+  atlas with a one-texel border (9 image stores, 9 typed buffer stores).
+  Straight-line code at 42 ms is the typed loads from a title buffer in
+  the PC's memory: under 0.5 ms with the copies on the card.
+- `f22a76fcb967ee59`, 32x1 threads, wave32, 3,934 instructions: six loops
+  that walk lanes with `s_ff1` and insert into a hash table in group
+  memory (`ds_wrxchg_rtn_b32` probing), then an append with one atomic;
+  46 buffer loads, no samples, no barrier. Bounded by the lanes, not by
+  data; 1.4 ms with the copies on the card.
+- `5cf00dc39042edaf`, 4x8 threads, 320x180 groups (1280x1440 threads),
+  wave32, 6,177 instructions: an outer loop over a range packed in one
+  dword of a per-tile list (`s9 & 0xffff` to `s9 >> 16`, scalar), 94
+  texture samples and 107 buffer loads in its body: lights of a tile with
+  shadow samples per light. The bound is the title's data; a garbage
+  range would run 65,536 times, which the loop limit (2^20) does not stop.
+  It changes least with the copies on the card (10.2 to 6.7 ms).
+- `889d32cc4e668148`, 8x1 threads, 13 groups, 498 instructions: one loop
+  of 300 instructions with 12 buffer loads and 4 stores per iteration
+  over a scalar count from a constant buffer.
+- `c47e03e0e3946741`, 64x1 threads (wave64, no cross-lane form needed),
+  89 groups, 3,332 instructions: nested loops that walk bit masks
+  (`s_ff1` 47 times), 56 buffer loads, no samples: 2.6 ms for 5,696
+  threads looks like the loads, but it hardly runs in the 5k shots, so the
+  comparison of copies on and off the card says nothing about it.
+
+None of the five has a group barrier, and none runs to the loop limit as
+far as the code shows (every loop is bounded by lanes, mask bits or a
+range from the title's data). `3592426e3e9142d8` (8x4, six mask-walking
+loops of 490-545 instructions with group memory) is the same kind as
+`f22a76fcb967ee59`. `VICTORY_SHADER_LOOP_LIMIT` was not varied.
+
+**What the timing costs**: every list of a submission is sent and waited
+for alone (late wait off), each noted command gets a timestamp and a
+text (`notes` in the recording line), so a timing run is slower (GPU
+line 485 against about 350 ms) and its scene timing differs from a plain
+run's; compare its pipelines with each other, not its frame time with a
+plain run's.
+
+**Texture spikes** (the 450-1,000 ms of "textures" at scene changes): not
+detiling, not uploads. In the timing run the two spikes, 1,143 and 1,375
+ms a frame of textures, were 1,119 and 1,367 ms of waiting for title
+memory to hold still while the runtime changed the mapping 4,600-5,300
+times a frame, holding the one lock over all of title memory alone for
+1.3-1.8 s of a 1.8-2.4 s frame (the longest change 46-170 ms). Detiling
+was 1-9 ms a frame, a hundred-odd textures. Detiling on worker threads
+(fork pull requests #92, #271) would win those few ms; the fix is the
+lock by range (fork #95, carried over): a read in place and a change of
+mapping wait for each other only where their bytes meet.
