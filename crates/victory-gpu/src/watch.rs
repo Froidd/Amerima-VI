@@ -325,17 +325,25 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards know (its first block guarded by us or noted
+    // absent) is not write-watched: the kernel is not asked, only to fail
+    // (some 2,500 refreshes of such copies a frame asked it first).
+    let known_view = guarded && known_view(first * PAGE);
+    if known_view {
+        GUARD_PARTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
+    let failed = known_view
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -374,6 +382,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Since the last frame-rate line, of [`guard`]: calls, those that found
+/// every block of the range clean, microseconds looking at the range,
+/// microseconds guarding blocks again; and askings of the kernel left out
+/// for view memory the guards know ([`writes`]).
+pub(crate) static GUARD_PARTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether the block at `at` is view memory the guards know: guarded by
+/// us, or noted absent (an unmapped block of a view's placeholder).
+fn known_view(at: usize) -> bool {
+    let g = guards();
+    g.protected.contains(&(at / BLOCK)) || g.absent.contains(&(at / BLOCK))
+}
 
 struct Guards {
     /// Blocks we made read-only.
@@ -425,11 +446,17 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
+    let looking = std::time::Instant::now();
+    GUARD_PARTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
+        GUARD_PARTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GUARD_PARTS[2].fetch_add(looking.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         return Some(written);
     }
+    let protecting = std::time::Instant::now();
+    GUARD_PARTS[2].fetch_add((protecting - looking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -463,6 +490,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             protect(&mut g, from, block);
         }
     }
+    GUARD_PARTS[3].fetch_add(protecting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     Some(written)
 }
 
@@ -682,6 +710,41 @@ pub fn writing(at: usize, len: usize) {
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
+
+/// Runs `write`, a write of ours into title memory `[at, at + len)` through
+/// the kernel (what shaders wrote, put back; a title buffer copy done at
+/// submission) that says whether it wrote every byte, with the range's
+/// guarded blocks opened first. If it did not, the blocks are opened again
+/// and it runs again with the guards' lock held until it is done, so that
+/// no refresh on another thread guards a block again in between. Whether
+/// it wrote every byte in the end.
+///
+/// [`writing`] and the write one after the other left that gap. With the
+/// copy-back on a thread of its own (`crate::host::relay`), beside the
+/// submitting thread that guards blocks as it refreshes copies (and the
+/// title's threads that refresh textures), a block guarded again before the
+/// write made the kernel refuse it, silently (`crate::host::write_mapped`
+/// leaves out what it cannot write): what the shaders wrote was lost
+/// (fxceless/victory-fork#690 describes the same gap). The lock is not held
+/// through every write: the title's threads that write a guarded block wait
+/// for it in our handler (run speed-cpu-m7-norelay, with it held: copying
+/// back 37 to 50 ms a frame, the room's frame 327 to 374 ms).
+pub(crate) fn opened(at: usize, len: usize, write: impl Fn() -> bool) -> bool {
+    open(&mut guards(), at, at.saturating_add(len));
+    let mut done = write();
+    if !done {
+        OPENED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = guards();
+        open(&mut g, at, at.saturating_add(len));
+        done = write();
+    }
+    crate::descriptor::host::remapped(at, len);
+    done
+}
+
+/// Writes of ours ([`opened`]) that did not get through the first time
+/// and ran again with the guards' lock held, since the start.
+pub(crate) static OPENED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Held shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.

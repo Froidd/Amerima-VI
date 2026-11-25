@@ -24,7 +24,7 @@ runs of this tree on 2026-11-24:
 | World entry | the loading art and the opening render with the title's own picture: sky, clouds, the far skyline |
 | First room of play | whole after the whole opening since the guards cover every view of the title's pages (one run; P-3); a face that showed another texture's picture is right in the same run |
 | Light in shadow | missing: what the sun does not hit is black (most of the ground in the opening shots) |
-| Speed in the world | 2-3.5 fps since 2026-11-25 (290 ms a frame in the shots of 5,000 draws, 410-450 ms in the first ones, with today's defaults; about 4-5 fps with `VICTORY_RELAY=2`); 1,000-6,000 draws per frame, 320-440 dropped; section 5 |
+| Speed in the world | 2-4.5 fps since 2026-11-25 (230 ms a frame in the first room, 250 in the shots of 6,000 draws, about 450 ms in the first ones, with the relay on by default; section 5); 1,000-6,000 draws per frame, 320-440 dropped |
 | Shaders | offline (`VICTORY_HOST_WAVE=32`), 2 of the 19,108 containers the world asked for do not translate (72 on 2026-11-24); 26 wave64 programs run in an approximate form, 50 in the proved wave-wide form |
 | Stability | no device removal in two runs of 7 to 8 minutes; longer runs not made |
 
@@ -162,9 +162,15 @@ The tree reads about 140 `VICTORY_*` switches. Each is described in a
 comment where it is read (`grep -rn VICTORY_NAME crates apps`); most are
 diagnostics or experiments that are off by default. The ones that change
 speed or the picture and are **off by default**: `VICTORY_INPLACE` (title
-memory in place), `VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
+memory in place), `VICTORY_WIDE_BACK`, `VICTORY_WIDE_REFRESH`,
 `VICTORY_CARD_WINDOWS_MB`, `VICTORY_BVH_BUILDER` (ray tracing). On by
-default with a switch back: `VICTORY_CARD_BUFFERS=0` (title buffer copies
+default with a switch back: `VICTORY_RELAY=0` (submissions sent to the card
+without a wait for each and landed by a thread of ours, since 2026-11-25:
+late wait at stage 3 and the relay at stage 2; `1` the relay's first stage,
+`VICTORY_LATE_WAIT` another late-wait stage; with it the relay's fetches on
+a copy queue, `VICTORY_RELAY_COPY_QUEUE=0`, and table constants that
+flights write filled on the card, `VICTORY_FILL_ON_CARD=0`),
+`VICTORY_CARD_BUFFERS=0` (title buffer copies
 of `VICTORY_CARD_BUFFERS_MIN_MB`, 1, or more on the card, up to
 `VICTORY_CARD_BUFFERS_MB`, 1024), `VICTORY_MAPPING_RANGES=0` (texture
 reads and remappings wait for each other only where their bytes meet),
@@ -236,12 +242,13 @@ the preparing), and the card's time (S-7, S-8, S-4).
 |---|---|---|---|
 | S-1 | Per-pipeline GPU table on this machine (`VICTORY_GPU_TIMING=1`); others measure the GPU at about 93 % compute, with two passes worth 73 ms | the table is in section 5 with the top passes named | done (2026-11-25): section 5; the two slowest are 62.5 ms, and they read small title buffers over the bus |
 | S-2 | Title memory in place (`VICTORY_INPLACE=1`, `2`): measure against the default here, and what keeps level 2 from being the default | numbers in section 5; a decision on the default | done: not the default. Level 1 changes nothing (693 against 707 ms); level 2 is worse (1,346 ms: the card reads the buffers in place over the bus, GPU +240 ms). In place is the PC's memory; the buffers belong on the card (S-5) |
-| S-3 | Submissions ahead of the wait for the card (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`): measure; not together with `VICTORY_INPLACE=2` (see `inplace.rs`) | numbers in section 5 | measured: `VICTORY_RELAY=2` 707 to 340 ms, late wait 3 with wide back and card buffers 258 ms, no device removal in 480 s. Not the default yet: a 30-minute run of each, and the resource test fork #187 fixes (`buffer_data_reaches_the_host_texture` holds the list after the submission, which the relay lets go) |
+| S-3 | Submissions ahead of the wait for the card (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`): measure; not together with `VICTORY_INPLACE=2` (see `inplace.rs`) | numbers in section 5 | done (2026-11-25, the relay at stage 2 by default; `VICTORY_RELAY=0` goes back): the first room 316 ms a frame (main `fc5719e`, speed-main-m10) to 229 with this default (speed-cpu-m9; 286 with it off), A 513 to 454 (section 5, "The submitting thread"). What stood in the way: the relay's copy-back undid title writes and lost shader writes to a guard set again meanwhile (232 DirectStorage requests a run named physical page 0, the yard drawn without its people; fixed for every copy-back path), its fetches waited behind the whole queue (copy queue, fork #71), the resource test (fork #187). Not done: the 30-minute run (the coordinating session makes it on merged main). Left for speed: the relay's submitting thread still waits 60-100 ms a frame for landings: fills and title buffer copies that read what flights write (59-86 ms in m9; filling on the card catches only flights already in the air at recording), and title bytes under a flight's writes in a copy in the card's memory (0-24 ms in m9, 55-88 in m4-m7: a page with 12,000-16,000 changed runs; a masked merge on the card would take it) |
+| S-9 | The submitting thread's preparing without the relay's waits: 83 ms a frame in the room (refreshes' last flush 42, the lists' steps 29, the write-watch asking 8); of the refreshes, guarding view memory again 19 ms (2,000 ranges a frame), moves 22 ms (200 MB) | preparing under 40 ms | todo: `VICTORY_WIDE_REFRESH=1` (copies refreshed on several threads) not measured; the journal's and the guards' locks serialize the rest |
 | S-4 | The slowest compute passes at half resolution or cheaper forms, once S-1 names them | GPU time per frame down, same picture | todo; with S-5 the slowest left are `5cf00dc39042edaf` (lights per tile, 94 samples per light) and `14264103296aa43a`, 6-10 ms each |
 | S-5 | Title buffer copies of 1 MiB or more on the card (`VICTORY_CARD_BUFFERS_MIN_MB` 16 to 1, `VICTORY_CARD_BUFFERS_MB` 512 to 1024) | the 5k shots faster, same picture | done (2026-11-25): section 5 |
 | S-6 | Texture refreshes no longer wait for every remapping (the lock over all of title memory, fork #95) | no "waiting for title memory to hold still" at scene changes | done (2026-11-25): 0 ms; the scene change's textures 67 to 13 ms median |
 | S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | measured (2026-11-25), stays off: with 4,096 MB allowed 2.2 GB of windows went to the card (3,109 MB of copies there in all), the card stood at 12.6 of a 14.3 GB budget, 240 MB a frame went up to it (130 before), and the 5k shots were no faster on the card (GPU 167 ms against 154 in the run before it; frame 310 against 325, under a fifth). Section 5 |
-| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone |
+| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone. The fork's README reports two device losses with #220's windows on an RTX 4070 (one a page fault on the card), undiagnosed; the one known way a window serves a wrong record (fork #663: a copy into the arguments recorded after the window, run on the CPU before the list) is closed since: a recorded copy, declared shader write or deferred work ends the window |
 
 ### Stability and tooling
 
@@ -513,3 +520,67 @@ S-7: windows outside buffers on the card gave no gain on the card in the
 14.3 GB in use; the textures' own rule stops at nine tenths of the
 budget). The passes that collapsed with S-5 read title buffers; the
 windows hold vertices and constants. Off; not worth more runs.
+
+### The submitting thread on 2026-11-25 (S-3, S-9)
+
+Diagnostics builds of branch `worktree-agent-ab8fc3c2fb908444d`, each run
+540-1,200 s from a fresh copy of a data folder with a profile and no
+world save, a warm shader cache of its own, captures on. Pairs ran back to
+back with the title alone on the machine (a process list every minute),
+except speed-cpu-m4/m4-norelay (another session's title ran for a minute
+at the start of one). Bands by draws per frame, medians of the frame-rate
+lines: "room" is 4,900-5,100 draws in builds before main's S-8 and
+3,000-4,900 after it (the first room at the window; main's S-8 changed the
+draw count), "A" the opening's first shots (500-3,000). ms of the frame
+(preparing / waiting for the card / copying back); with the relay the
+card's time overlaps the preparing and the split does not add up.
+
+| Run | Build, switches | Room | A | Notes |
+|---|---|---|---|---|
+| speed-cpu-base | `0837d71` (main then), defaults | 327 (79 / 202 / 37) | 434 | 3 DirectStorage requests with physical page 0 |
+| speed-cpu-m2 | relay=2, fetch on a copy queue | 263 (97 / 132 / 53) | 370 | 232 requests with page 0; the yard without its people |
+| speed-cpu-m4 | + put-back by changed bytes, guards held | 271 (102 / 142 / 87) | 334 | 4 requests with page 0 |
+| speed-cpu-m4-norelay | the same, `VICTORY_RELAY=0` | 372 (82 / 187 / 76) | 450 | copying back 37 to 76 ms: the byte-wise search (`09908ef`) |
+| speed-cpu-m7 / m7-norelay | `09908ef`, relay / relay off | 269 (96 / 155 / 56) / 374 (88 / 222 / 50) | 408 / 505 | before main's S-8 |
+| speed-main-m10 | main `fc5719e`, defaults (the coordinating session's) | 316 (82 / 162 / 38) at 4,724 draws | 513 | 1 request with page 0 |
+| speed-cpu-m9-norelay | `7ef54d5` (this branch on `fc5719e`), relay off | 286 (72 / 150 / 38) at 4,136 draws | 960 | A: the texture pass at 884 ms a frame (main's budget with a backlog), not this branch; 0 requests with page 0 |
+| speed-cpu-m9 | the same, relay on (the default now), 256 lists in the air | 229 (93 / 88 / 64) at 4,495 draws | 454 | 6,000+ draws: 247 against 326; 8 requests with page 0 |
+
+Picture: the captures of m9 and m9-norelay (and m7, m7-norelay) show the
+same shots: the room at the window with the yard's people behind the
+grille, the cell, the corridor; m9 got further into play. Shots right after
+some cuts (the yard seen from outside) show wrong light for a few frames in
+runs with and without the relay of these builds and not in speed-cpu-base;
+the jacket's look changes from run to run in both. Not explained.
+
+Bounds with the relay (speed-cpu-m9, the room's 2.5 minutes): at most 256
+host lists in the air, past which the submitting thread waits for
+landings (`VICTORY_LATE_WAIT_LISTS`; at 256 it never stood there, at 128 7-14
+ms a frame in m7); host lists alive 756-797 (674 without the relay), their
+scratch 128-180 MB; the card 11.2-11.3 GB in use of 14.0-14.3 GB (10.6-11.0
+GB without the relay), the process 26.7-27.1 GB (25.5-25.8): flat. The
+room's frame over that stretch: 278, 233, 225, 237, 212, 273, 211, 206,
+217, 206 ms: no growth. Not made: a 30-minute run.
+
+Where the submitting thread's time goes (the frame lines "inside
+submissions per frame" and "guards of view memory"):
+- Relay off (m6-norelay, room): 83 ms of preparing are the last flush of
+  refreshes 42, the lists' steps 29 (textures 4, shader-written ranges 9),
+  the write-watch asking 8, the card copies' sends and passes 2, the sweep
+  2.5. In the refreshes 2,050 view copies a frame go through the guards (19
+  ms guarding blocks again, 1 ms looking), 22 ms of moves (200 MB through
+  the kernel). Skipping the failing write-watch asking for 2,000 known view
+  ranges a frame (`f2cf0cb`) did not show in the preparing.
+- Relay on (m9, room): the submitting thread waits 60-100 ms a frame for
+  landings: "title memory read" 59-86 ms (a fill of upload memory 1.2-1.6 a
+  frame, a title buffer copy 0.8; filling table constants on the card,
+  `bd206e4`, takes only those whose flight is in the air when the list is
+  recorded), "title memory changed under shader writes" 0-24 ms (m4-m7:
+  55-88; one settle a frame for a page of a copy in the card's memory with
+  12,000-16,000 changed runs, more than the 512 a submission sends up one by
+  one), the present's settle for the sweep 13-20 ms. The relay's own
+  thread waits 8-13 ms a frame for its fetches on the copy queue (96-102 ms
+  on the host's queue before `cfcdb8a`).
+- The title waits on no fence event and no queue waits for a fence in the
+  world (the "fence waits" line stays silent): its waits are for memory
+  values, which bottom-of-pipe writes behind flights meet.
