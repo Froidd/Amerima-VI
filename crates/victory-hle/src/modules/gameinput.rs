@@ -59,8 +59,14 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
+/// Readings kept per device for next/previous lookups: 256, about 2 s of
+/// 8 ms polls if every poll changed something (a reading is recorded only on
+/// a change). 32 covered about 256 ms, less than one frame at the few frames
+/// a second the title runs at in the world, so a title that walks the readings
+/// since the one it last read got `REFERENCE_TOO_OLD` (upstream VIctory pull
+/// request #2218 by desplmfao, after fxceless/victory-fork#23 by
+/// youroot-code). Full histories of all six devices are about 120 KiB.
+const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
@@ -1706,5 +1712,29 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    /// A title that reads once a frame walks forward over every change since
+    /// its last reading: at a few frames a second that is more than 32.
+    #[test]
+    fn readings_reach_back_past_a_slow_frame() {
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        let first = current(hub, GAMEPAD_KIND, 0).unwrap();
+        let x = |i: usize| i as f32 / 128.0;
+        for i in 1..=100 {
+            host.lock().unwrap().pads[0] = Some(PadState { left_x: x(i), ..Default::default() });
+            hub.poll();
+        }
+        let mut at = first;
+        for i in 1..=100 {
+            let next = walk(hub, 0x28, at).unwrap();
+            assert_eq!(pad(next).left_x, x(i));
+            release(at);
+            at = next;
+        }
+        assert_eq!(walk(hub, 0x28, at), Err(READING_NOT_FOUND));
+        release(at);
     }
 }
