@@ -158,16 +158,33 @@ pub(crate) fn cards() -> bool {
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512).
-/// Run 69's gameplay has ten title buffers of 16 MiB or more, 494 MB, and
-/// 1,650 MB of the card's budget free.
+/// `VICTORY_CARD_BUFFERS_MIN_MB` (1, the least it takes) and
+/// `VICTORY_CARD_BUFFERS_MB` (1024). [`card_for`] also keeps a fifth of the
+/// card's budget free when a copy is made, whatever these say; but the
+/// textures picked by index come later and get what is left: in one run
+/// with 6,144 allowed (and other programs on the card) 15,500 of their
+/// slots waited for room for the whole run. The opening's copies of 1 MiB
+/// or more are 941-945 MB, under the 1,024.
+///
+/// They were 16 and 512: run 69's gameplay had ten title buffers of 16 MiB
+/// or more, 494 MB, and the rest stayed in the PC's memory. In the opening
+/// on the RTX 5080 (2026-11-25) that rest is what the slowest passes read:
+/// in a timing run with every copy in the PC's memory, a direct dispatch of
+/// 44 groups (3cf39f4495b908d0) took 65-75 ms a frame and the two slowest
+/// indirect passes (cfd83392ec9ae408, f22a76fcb967ee59) 41 and 33 ms; with
+/// every copy of 1 MiB or more on the card (98 copies, 945 MB) the first
+/// took under 0.1 ms, the second fell out of the 20 slowest (under 0.4 ms)
+/// and the third took 1.4 ms: loads one after the other over the bus, not
+/// arithmetic. In two plain runs of one build, the old limits against
+/// these, the same shots (about 5,000 draws) went from 426 ms a frame
+/// (GPU 219, preparing 109, copying back 57) to 291 ms (158, 76, 30).
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
         let mb = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20
         };
-        (mb("VICTORY_CARD_BUFFERS_MIN_MB", 16).max(1 << 20), mb("VICTORY_CARD_BUFFERS_MB", 512))
+        (mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20), mb("VICTORY_CARD_BUFFERS_MB", 1024))
     })
 }
 
@@ -465,6 +482,16 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// Unless the switches say otherwise, title buffers of 1 MiB or more go
+    /// to the card, up to 1,024 MB of them (the opening's are 941-945 MB).
+    #[test]
+    fn copies_of_a_mebibyte_or_more_go_to_the_card() {
+        if std::env::var_os("VICTORY_CARD_BUFFERS_MIN_MB").is_some() || std::env::var_os("VICTORY_CARD_BUFFERS_MB").is_some() {
+            return;
+        }
+        assert_eq!(super::card_limits(), (1 << 20, 1024 << 20));
     }
 }
 
