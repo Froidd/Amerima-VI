@@ -804,6 +804,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             hr = format_args!("{:#010x}", hr as u32),
             "dstorage: request failed: {why}"
         );
+        victory_gpu::overlay::storage_failed();
         hr
     };
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {

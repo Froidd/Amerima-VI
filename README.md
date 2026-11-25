@@ -89,6 +89,9 @@ Speed and memory:
 
 - Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`VICTORY_SHADER_OPT=0` turns them off).
 
+Tools:
+- A debug overlay over the title's window shows what the frame spends its time on while you play: fps and ms a frame with the last minute's bars, preparing / waiting for the card / copying back, draws and drops, textures waiting, the card's and the process's memory, the relay, and warnings (pipelines refused, DirectStorage failures, device removed). Off by default: `VICTORY_OVERLAY=1` shows it (`2` more lines, `0` never), F10 shows or hides it, Shift+F10 switches the number of lines. It is a click-through window of its own and does not touch the title's picture; it works in release builds (more lines with `diagnostics`).
+
 Most of the newer speed changes sit behind environment switches that are off
 by default (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
 `VICTORY_CARD_WINDOWS_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).

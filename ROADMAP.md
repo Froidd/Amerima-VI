@@ -142,6 +142,7 @@ logs print for its program.
 
 | Want | How |
 |---|---|
+| The same, live | `VICTORY_OVERLAY=1` (`2` more lines; `0` never): an overlay over the title's window with the `fps,` line's numbers, the card's and the process's memory, the relay and warnings, redrawn four times a second; F10 shows or hides it, Shift+F10 switches the lines (`crates/victory-gpu/src/overlay.rs`). A window of its own: the frame captures do not contain it, a screenshot of the desktop does |
 | Frame time split | the `fps,` lines: preparing (copies, textures), GPU, copying back; draws and drops per frame |
 | Refused programs | `shader does not translate` lines (reason and program hash) |
 | Dropped work | `dropped N/frame without a host pipeline` lines, by program |
