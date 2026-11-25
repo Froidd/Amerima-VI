@@ -26,6 +26,7 @@ const S_BARRIER: u32 = 0xBF8A_0000;
 const S_WAITCNT_LGKM0: u32 = 0xBF8C_C07F;
 const S_CBRANCH_EXECZ: u32 = 0xBF88_0000;
 const S_CBRANCH_EXECNZ: u32 = 0xBF89_0000;
+const S_BRANCH: u32 = 0xBF82_0000;
 
 /// An inline integer constant (0..=64) as a source operand.
 const fn int(n: u16) -> u16 {
@@ -393,7 +394,9 @@ fn a_tile_reduction_in_groups_of_one_two_and_four_console_waves_runs_in_waves_of
 /// (t >> 5) iterations; in iteration i it writes (i << 10) | t to LDS dword t and reads dword
 /// t ^ 32 – the other half of the console wave – which holds that lane's value of this
 /// iteration, or of its last one once it has left. Thread t stores the sum of what it read.
-fn loop_with_lds(threads: u32) -> NativeProgram {
+/// `jump_closed`: the loop's test leaves it (`s_cbranch_execz` past it) and a plain jump goes
+/// round, as the compiler rotates loops.
+fn loop_with_lds(threads: u32, jump_closed: bool) -> NativeProgram {
     let mut a = Asm::default();
     a.op(&[
         vop2(V_LSHLREV_B32, 1, int(2), 0), // v1 = 4 t
@@ -420,10 +423,13 @@ fn loop_with_lds(threads: u32) -> NativeProgram {
         vop2(V_ADD_NC_U32, 2, vgpr(2), 10),
         vopc(V_CMP_LT_U32, 20, 5),
         sop2(S_AND_B64, EXEC, EXEC, VCC),
-    ])
-    .branch(S_CBRANCH_EXECNZ, "loop")
-    .op(&[sop1(S_MOV_B64, EXEC, 14)])
-    .op(&store_at(2, 1));
+    ]);
+    if jump_closed {
+        a.branch(S_CBRANCH_EXECZ, "done").branch(S_BRANCH, "loop").label("done");
+    } else {
+        a.branch(S_CBRANCH_EXECNZ, "loop");
+    }
+    a.op(&[sop1(S_MOV_B64, EXEC, 14)]).op(&store_at(2, 1));
     native(&a.finish(), threads, 512)
 }
 
@@ -439,7 +445,7 @@ fn loop_with_lds_expected(threads: u32) -> Vec<u32> {
 
 #[test]
 fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
-    let native = loop_with_lds(64);
+    let native = loop_with_lds(64, false);
     let (p, st, _, _) = stages(&native);
     // The block that closes the loop runs again only in the lanes that stayed: not a block
     // every lane runs. (It was one: its barriers then stood in a loop the lanes left one by
@@ -470,7 +476,7 @@ fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     // In a group of two console waves their loops may end apart: no wave-wide form.
-    let native = loop_with_lds(128);
+    let native = loop_with_lds(128, false);
     let (p, _, _, _) = stages(&native);
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let wide = super::widen(&container(), &native, &p, false, true);
@@ -527,3 +533,31 @@ fn a_branch_on_a_scalar_from_the_lanes_parts_the_console_waves_of_a_group() {
     }
 }
 
+
+/// The loop of [`loop_with_lds`] closed by a plain jump, its test leaving it in the middle:
+/// the iteration limit is tested at that exit ([`super::lower::limit`]), so a thread held at
+/// the limit leaves by the loop's own exit instead of the program, and the barriers after the
+/// loop are proved to be reached by every thread (`bitcode::converge`); the wave-wide form is
+/// kept. On the card: every thread's sum, as for the branch-closed loop.
+#[test]
+fn a_loop_closed_by_a_jump_is_left_at_the_limit_by_its_own_exit() {
+    let native = loop_with_lds(64, true);
+    let (p, _, _, _) = stages(&native);
+    assert!(p.blocks.iter().any(|b| b.insts.last().is_some_and(|i| i.name() == "s_branch")), "a jump back");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let wide = super::widen(&container(), &native, &p, false, true);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = wide.expect("the wave-wide form, proved");
+    assert_eq!(wave, Some(32));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = on_the_card(&shader, [0, 0], 64) else { return };
+    let want = loop_with_lds_expected(64);
+    for t in 0..64 {
+        assert_eq!(got[t], want[t], "thread {t}");
+    }
+    eprintln!("ran on the hardware device: the jump-closed loop, every thread's sum");
+}

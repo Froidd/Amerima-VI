@@ -27,6 +27,8 @@ pub(super) mod intersect;
 /// The address of a buffer view picked from the heap, read as a number.
 #[path = "slot_address.rs"]
 mod slot_address;
+/// Where a loop closed by jumps is stopped at the iteration limit.
+mod limit;
 
 type Why = &'static str;
 
@@ -308,6 +310,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loops closed by jumps whose limit their one exit tests (`limit::moved_limits`): by
+    /// exiting block, the header and the block it leaves to.
+    limit_at: HashMap<usize, (usize, usize)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2006,6 +2011,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            limit_at: limit::moved_limits(p, x.st),
         }
     }
 
@@ -11321,6 +11327,15 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.limit_at.values().any(|&(h, _)| h == t) =>
+            {
+                // (the loop's exit tests the limit)
+                let _ = self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -11359,7 +11374,17 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                let cond = if let Some(&(h, out)) = self.limit_at.get(&b) {
+                    // the one exit of a loop closed by jumps: taken at the limit too
+                    // (no `xor`: a compare each way, as at the back edges)
+                    if out == taken {
+                        let stop = self.at_limit(h, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    } else {
+                        let ok = self.at_limit(h, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -11400,6 +11425,16 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The iteration count a loop is cut at, by stage (see [`Lower::count_iteration`]).
+    fn limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
     /// its count at 0.
     fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
@@ -11430,18 +11465,27 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.limit());
         self.counters
             .get_mut(&to)
             .expect("header")
             .1
             .push((next, c));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// This round's count of the loop of header `h`, plus one, compared with [`LOOP_LIMIT`] by
+    /// `p` (below: go on; at or above: stop), as [`Lower::count_iteration`] does at a back
+    /// edge: for a loop closed by jumps whose exit tests the limit ([`limit::moved_limits`]).
+    fn at_limit(&mut self, h: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&h];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(next, Tag::Counter);
+        let limit = self.s.m.i32(self.limit());
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
