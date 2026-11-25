@@ -1667,6 +1667,14 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, and in the list for the card's copy).
     budget_zeroed: bool,
+    /// Whether a window of clamped indirect arguments (`crate::draw`) may
+    /// still serve draws: false at the start of a recording and after any
+    /// recorded step that may write title buffers (a copy, a declared shader
+    /// write, work that may write title memory). Such a step runs on the CPU
+    /// at submission, before the list, so a record clamped ahead and served
+    /// after it would be the old one ([`HostList::new_indirect_window`];
+    /// fxceless/victory-fork#663).
+    indirect_window: bool,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -5205,6 +5213,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.indirect_window = false;
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -5314,9 +5323,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        deferred.indirect_window = false;
+        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -5562,6 +5571,14 @@ impl HostList {
         }
     }
 
+    /// Whether a window of clamped indirect arguments must be made anew
+    /// ([`Deferred::indirect_window`]): at the first ask of a recording and
+    /// after a step that may write title buffers; from then on the window
+    /// may serve draws again.
+    pub(crate) fn new_indirect_window(&self) -> bool {
+        !std::mem::replace(&mut self.deferred().indirect_window, true)
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -5572,6 +5589,7 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
+        deferred.indirect_window = false;
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         deferred.memory_read = 0;
