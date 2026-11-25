@@ -36,10 +36,36 @@ lock=$runs/game.lock
 # Whether the Windows process $1 is still there.
 alive() { tasklist //FI "PID eq $1" //NH 2>/dev/null | grep -q " $1 "; }
 me=$(cat /proc/$$/winpid)
+# First come, first served: each script queues a ticket (time, then its
+# process), and only the oldest ticket whose script is alive tries for the
+# lock. (Without it a session that chained its runs won every handover and
+# another waited 40 minutes, 2026-11-25.)
+mkdir -p "$runs/queue"
+ticket=$runs/queue/$(date +%s)-$me
+: > "$ticket"
+trap 'rm -f "$ticket"' EXIT
+trap 'exit 130' INT TERM HUP
+# Whether another live script queued before this one (tickets of scripts that
+# are gone are removed on the way).
+behind() {
+    for t in "$runs"/queue/*; do
+        [ "$t" = "$ticket" ] && return 1
+        [ -e "$t" ] || continue
+        if alive "${t##*-}" || alive "${t##*-}"; then
+            return 0
+        fi
+        rm -f "$t"
+    done
+    return 1
+}
 # Taking over is one script's business at a time ($lock.takeover): two waiting
 # scripts that both found the owner gone would else remove each other's fresh
 # lock, and two titles ran at once.
-until mkdir "$lock" 2>/dev/null; do
+while behind || ! mkdir "$lock" 2>/dev/null; do
+    if behind; then
+        sleep 3
+        continue
+    fi
     if ! mkdir "$lock.takeover" 2>/dev/null; then
         # (left by a script that died inside: gone after a minute)
         [ -n "$(find "$lock.takeover" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$lock.takeover" 2>/dev/null
@@ -64,8 +90,8 @@ done
 echo "$me" > "$lock/owner"
 pid=
 # However the script ends, its title ends with it and the lock goes.
-trap '[ -n "$pid" ] && taskkill //F //T //PID "$pid" >/dev/null 2>&1; rm -rf "$lock"' EXIT
-trap 'exit 130' INT TERM HUP
+trap '[ -n "$pid" ] && taskkill //F //T //PID "$pid" >/dev/null 2>&1; rm -rf "$lock"; rm -f "$ticket"' EXIT
+rm -f "$ticket"
 export VICTORY_GAME_DIR
 export VICTORY_KEYS="${VICTORY_KEYS-12:Enter,20:Enter,30:Enter,45:Enter}"
 "$exe" run "$VICTORY_GAME_DIR/${VICTORY_GAME_EXE:-game_scarlett_master.exe}" --execute \
