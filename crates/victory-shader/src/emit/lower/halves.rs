@@ -19,17 +19,26 @@
 //! float or signed view at such a place as its unsigned twin, which is not carried. A d16
 //! access through a view reached any other way keeps the float path.
 //!
-//! `VICTORY_D16_UINT=0`: the float path everywhere, as before (part of the shader cache's
-//! key).
+//! Off by default since 2026-11-25, `VICTORY_D16_UINT=1` turns it on (part of the shader
+//! cache's key): with it on, the main character's arms came out dark reddish-brown with a
+//! lighter band in the open world (run `speed-main-b3`, the user's screenshot), and with it
+//! off in the same build they are skin again (run `bisect-d16`). The rule moves bits exactly
+//! (the card test), so the likely reading is that what the network now computes reaches
+//! something after it that we get wrong, or that the rule covers accesses it should not;
+//! not found yet. Until then the faces do not animate.
 
 use super::Lower;
 use crate::native::RootType;
 use crate::resource::Source;
 
-/// Whether d16 accesses through a table's view go as integers (unless `VICTORY_D16_UINT=0`).
+/// Whether d16 accesses through a table's view go as integers: with `VICTORY_D16_UINT=1`
+/// (and in this crate's tests, which check the rule itself).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_D16_UINT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_D16_UINT") {
+        Some(v) => v != "0",
+        None => cfg!(test),
+    })
 }
 
 impl Lower<'_> {

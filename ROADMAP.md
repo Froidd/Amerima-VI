@@ -275,6 +275,18 @@ The view under water is right too (the user's report). The log: about 28
 textures and 12 MB brought back a frame, 189 ms a frame median over the
 session (127-1,164), no device removal; the input latch kept 16 taps.
 
+Batch 3 (2026-11-25, runs `speed-main-b3` and `bisect-d16` from the save,
+the second run of each build, since the first of a new executable compiles
+about 1,200 host pipelines and shows black shade at 2 fps meanwhile): with
+the fork's and upstream's later groups the band of black 16-pixel blocks
+along the bottom is gone (the split of indirect dispatches past 65,535
+groups, `VICTORY_DISPATCH_SPLIT`), 173-255 ms a frame at 6,500 draws. The
+16-bit buffer rule of fork #927 (`VICTORY_D16_UINT`) turned the main
+character's arms dark reddish-brown and is off by default; with it off the
+arms are skin, and the faces do not animate: open. Occlusion queries
+measured on the host (`VICTORY_OCCLUSION=1`, off) change neither draws nor
+frame time in this scene: 237 against 249 ms.
+
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
 (10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
