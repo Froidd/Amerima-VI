@@ -603,3 +603,34 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+/// A loop the lanes leave one by one (`do { v5 += 1 } while (v5 < t)`, its exit test in its
+/// one block): that block runs again only in the lanes still in the loop, so it is not a
+/// block every lane runs, and two host waves of a console wave may not meet there (a group
+/// barrier some threads have left behind waits for ever). After the loop every lane is back.
+#[test]
+fn the_block_that_tests_a_lane_loops_exit_is_not_one_every_lane_runs() {
+    let words = [
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0x4A0A_0A81, // loop: v_add_nc_u32 v5, 1, v5
+        0x7D88_0B00, // v_cmp_gt_u32 vcc, v0, v5
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        0xBF89_FFFC, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 16).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let all = super::all_lane_blocks(&st).unwrap();
+    let test = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+        .expect("the loop's test");
+    assert!(p.blocks[test].exit.successors().contains(&test), "a loop of one block");
+    assert!(!all[test], "the loop's block");
+    let after = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.first().is_some_and(|i| i.name() == "s_mov_b64") && b != 0)
+        .expect("the block after the loop");
+    assert!(all[0] && all[after], "the blocks before and after the loop");
+}
