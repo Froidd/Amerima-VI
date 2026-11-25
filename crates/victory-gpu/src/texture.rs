@@ -574,15 +574,20 @@ fn class(size: u64) -> u64 {
 pub(crate) static POOL_COUNTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The most bytes the pool keeps: `VICTORY_STAGING_POOL_MB` (512; 0 keeps
-/// none, and every staging buffer is made and released as before).
+/// The most bytes the pool keeps: `VICTORY_STAGING_POOL_MB` (1,024; 0
+/// keeps none, and every staging buffer is made and released as before).
+/// 512, the PR's default, was too few at the opening's cuts (run
+/// `speed-tex-known2`, 2026-11-25: in the 5 s after the first cut 1,608
+/// buffers made and 1,285 released with the pool full, the pass at
+/// 1,475 ms a frame), when the pass may stage up to 768 MB a frame
+/// (`draw::texture_pass_budget`).
 fn pool_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_STAGING_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(512)
+            .unwrap_or(1024)
             << 20
     })
 }

@@ -351,6 +351,23 @@ pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 9] = [const { AtomicU64::new(0)
 /// Looks after a whole upload that found the texture changed (uploaded
 /// again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHANGED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds the pass of textures picked by index spent, since the
+/// start: making a slot's host slot and host copy (`mirror`, the placed
+/// texture, `host_resource`), asking whether a texture is as uploaded
+/// (`texture::unchanged`), and staging and recording an upload
+/// (`readable`: the staging buffer, the copies). Detiling is at submission
+/// (the frame line's textures).
+pub(crate) static HEAP_TEXTURE_STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Adds the time since `.1` to `.0` when dropped.
+struct Timed<'a>(&'a AtomicU64, std::time::Instant);
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Looks after an upload made before anything of that upload was kept
 /// (`texture::is_known`): looked again later, since the start.
 pub(crate) static HEAP_TEXTURES_RECHECK_EARLY: AtomicU64 = AtomicU64::new(0);
@@ -1722,6 +1739,8 @@ impl State {
                 }
                 State::Not => {
                     // Made here, on the frame's thread (the default).
+                    let making = std::time::Instant::now();
+                    let _timed = Timed(&HEAP_TEXTURE_STEPS[0], making);
                     let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
                     let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
                     let resource = match placed.as_ref().or(view.as_ref()) {
@@ -1753,6 +1772,7 @@ impl State {
             // start over. `VICTORY_HEAP_RECHECK=0`: no looks after an
             // upload.
             let after = host.texture_slot_after(index);
+            let asking = Timed(&HEAP_TEXTURE_STEPS[1], std::time::Instant::now());
             if !tabled
                 && partly.is_none()
                 && !workers
@@ -1764,6 +1784,7 @@ impl State {
                 }
                 continue;
             }
+            drop(asking);
             if after > 0 {
                 // Nothing kept of the upload yet (its staging buffer goes
                 // when the list that copied from it is reset, which can be
@@ -1780,6 +1801,7 @@ impl State {
                 HEAP_TEXTURES_RECHANGED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(view) = &view {
+                let _staging = Timed(&HEAP_TEXTURE_STEPS[2], std::time::Instant::now());
                 readable(list, sampled.kind, view);
             }
             // A texture view the host refuses removes the device: name it.

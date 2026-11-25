@@ -6599,6 +6599,13 @@ impl Meter {
                     crate::draw::HEAP_TEXTURES_RECHECK_EARLY.load(Ordering::Relaxed),
                     crate::descriptor::host::WRITES_KEPT.load(Ordering::Relaxed)
                 );
+                let [making, asking, staging] =
+                    [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURE_STEPS[i].load(Ordering::Relaxed) / 1000);
+                tracing::info!(
+                    "textures picked by index, the pass's time since the start: {making} ms making host slots \
+                     and copies, {asking} ms asking whether a texture is as uploaded, {staging} ms staging \
+                     and recording uploads"
+                );
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(
