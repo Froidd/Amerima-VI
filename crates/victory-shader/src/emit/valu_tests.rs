@@ -2932,6 +2932,25 @@ fn cvt_f16_f32_rounds_to_nearest_even() {
     });
 }
 
+/// Whether the host fuses DXIL's FMad, which `v_fma_f32` is lowered to (the
+/// console's `v_fma_f32` rounds once): 1 + 2^-12 squared less 1 + 2^-11 is
+/// 2^-24 fused and 0 rounded twice.
+#[test]
+fn the_host_fuses_the_multiply_add_v_fma_f32_lowers_to() {
+    let a = 1.0f32 + 2f32.powi(-12);
+    let c = -(1.0f32 + 2f32.powi(-11));
+    // v_fma_f32 v0, v1, v2, v3
+    let shader = build_valu_cs(&vop3(0x14B, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases = [[a.to_bits(), a.to_bits(), c.to_bits(), 0]];
+    run_cases(&shader, &cases, |backend, _, _, got| {
+        let got = f32::from_bits(got);
+        eprintln!("{backend}: FMad gives {got:e} (fused {:e}, rounded twice 0)", a.mul_add(a, c));
+        if backend == "hardware" {
+            assert_eq!(got, a.mul_add(a, c), "{backend}: the host's FMad is not fused");
+        }
+    });
+}
+
 /// `v_fma_mixlo_f16` rounds its sum to the nearest half (measured on RDNA2 by Leonida:
 /// once, to f16): 1 * (1 + 3 * 2^-12) + 0 is 1 + 0.75 of a half's last place, 0x3c01, where
 /// the host's own conversion gives 0x3c00 toward zero.
@@ -2944,4 +2963,146 @@ fn fma_mixlo_f16_rounds_to_the_nearest_half() {
     run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, _, got| {
         assert_eq!(got & 0xFFFF, 0x3C01, "{backend}: {got:#x}");
     });
+}
+
+/// `v_div_fixup_f32` against the 73 rows Leonida measured on RDNA2 (gfx1036,
+/// ubiquitarianism/leonida tests/semantic/test_alu_div_fixup_f32.py): a NaN numerator or
+/// denominator passes through as it is (signalling too), denormal inputs count as zeros, a
+/// numerator 151 or more binades below the denominator gives a zero; source and output
+/// modifiers. (quotient, denominator, numerator, abs, neg, omod, clamp, the word.)
+#[test]
+fn div_fixup_f32_returns_the_words_measured_on_rdna2() {
+    #[allow(clippy::type_complexity)]
+    let rows: &[(u32, u32, u32, u8, u8, u8, bool, u32)] = &[
+        (0x3f800000, 0x3f800000, 0x7fc00022, 0, 0, 0, false, 0x7fc00022),
+        (0x3f800000, 0x3f800000, 0xffc00033, 0, 0, 0, false, 0xffc00033),
+        (0x3f800000, 0x3f800000, 0x7f800001, 0, 0, 0, false, 0x7f800001),
+        (0x3f800000, 0x7f800007, 0x7fc00022, 0, 0, 0, false, 0x7fc00022),
+        (0x7fc00099, 0x7fc00011, 0x7f800005, 0, 0, 0, false, 0x7f800005),
+        (0x3f800000, 0x00000000, 0xff800009, 0, 0, 0, false, 0xff800009),
+        (0x3f800000, 0x7f800000, 0x7fc00044, 0, 0, 0, false, 0x7fc00044),
+        (0x3f800000, 0x7fc00011, 0x3f800000, 0, 0, 0, false, 0x7fc00011),
+        (0x3f800000, 0xff800003, 0x00000000, 0, 0, 0, false, 0xff800003),
+        (0x7fc00099, 0x7f800001, 0x7f800000, 0, 0, 0, false, 0x7f800001),
+        (0x3f800000, 0x00000000, 0x00000000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x80000000, 0x00000000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x00000000, 0x80000000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x80000000, 0x80000000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x00000001, 0x807fffff, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x7f800000, 0x7f800000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0xff800000, 0x7f800000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x7f800000, 0xff800000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0xff800000, 0xff800000, 0, 0, 0, false, 0xffc00000),
+        (0x3f800000, 0x40000000, 0x00000000, 0, 0, 0, false, 0x00000000),
+        (0x3f800000, 0xc0000000, 0x00000000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0x40000000, 0x80000000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0xc0000000, 0x80000000, 0, 0, 0, false, 0x00000000),
+        (0x3f800000, 0x40000000, 0x80000001, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0x7f800000, 0x40000000, 0, 0, 0, false, 0x00000000),
+        (0x3f800000, 0xff800000, 0x40000000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0xff800000, 0xc0000000, 0, 0, 0, false, 0x00000000),
+        (0x7fc00011, 0xff800000, 0x00000000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0x00000000, 0x40000000, 0, 0, 0, false, 0x7f800000),
+        (0x3f800000, 0x80000000, 0x40000000, 0, 0, 0, false, 0xff800000),
+        (0x3f800000, 0x00000000, 0xc0000000, 0, 0, 0, false, 0xff800000),
+        (0x3f800000, 0x80000000, 0xc0000000, 0, 0, 0, false, 0x7f800000),
+        (0x3f800000, 0x807fffff, 0x40000000, 0, 0, 0, false, 0xff800000),
+        (0x3f800000, 0x40000000, 0x7f800000, 0, 0, 0, false, 0x7f800000),
+        (0x3f800000, 0xc0000000, 0x7f800000, 0, 0, 0, false, 0xff800000),
+        (0x3f800000, 0x80000000, 0x7f800000, 0, 0, 0, false, 0xff800000),
+        (0x3f800000, 0x4b800000, 0x00800000, 0, 0, 0, false, 0x3f800000),
+        (0x3f800000, 0x4c000000, 0x00800000, 0, 0, 0, false, 0x00000000),
+        (0x3f800000, 0xcc000000, 0x00800000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0x7f7fffff, 0x34000000, 0, 0, 0, false, 0x3f800000),
+        (0x3f800000, 0x7f000000, 0x33ffffff, 0, 0, 0, false, 0x00000000),
+        (0x7fc00055, 0x64000000, 0x00800000, 0, 0, 0, false, 0x00000000),
+        (0x7f800000, 0xe4000000, 0x00800000, 0, 0, 0, false, 0x80000000),
+        (0x3f800000, 0x00800000, 0x7f000000, 0, 0, 0, false, 0x3f800000),
+        (0x7fc00001, 0x40000000, 0x3f800000, 0, 0, 0, false, 0x7f800000),
+        (0xffc00001, 0xc0000000, 0x3f800000, 0, 0, 0, false, 0xff800000),
+        (0x7f800001, 0xc0000000, 0xbf800000, 0, 0, 0, false, 0x7f800000),
+        (0xbf400000, 0x40000000, 0x40400000, 0, 0, 0, false, 0x3f400000),
+        (0x3f400000, 0xc0000000, 0x40400000, 0, 0, 0, false, 0xbf400000),
+        (0x7f800000, 0xc0000000, 0x3f800000, 0, 0, 0, false, 0xff800000),
+        (0x00000000, 0xc0000000, 0x3f800000, 0, 0, 0, false, 0x80000000),
+        (0x00000001, 0x3f800000, 0x3f800000, 0, 0, 0, false, 0x00000001),
+        (0x00000001, 0xbf800000, 0x3f800000, 0, 0, 0, false, 0x80000001),
+        (0x807fffff, 0xbf800000, 0xbf800000, 0, 0, 0, false, 0x007fffff),
+        (0x3f800000, 0x40000000, 0x3f800000, 0, 2, 0, false, 0xbf800000),
+        (0x3f800000, 0xc0000000, 0x3f800000, 2, 0, 0, false, 0x3f800000),
+        (0x3f800000, 0x40000000, 0x3f800000, 2, 2, 0, false, 0xbf800000),
+        (0x3f800000, 0x3f800000, 0x7fc00022, 0, 4, 0, false, 0xffc00022),
+        (0x3f800000, 0x3f800000, 0xff800005, 4, 0, 0, false, 0x7f800005),
+        (0x3f800000, 0x7f800003, 0x3f800000, 2, 2, 0, false, 0xff800003),
+        (0xbf800000, 0xbf800000, 0x3f800000, 1, 0, 0, false, 0xbf800000),
+        (0x3f400000, 0x3f800000, 0x3f800000, 0, 0, 1, false, 0x3fc00000),
+        (0x3f000000, 0xbf800000, 0x3f800000, 0, 0, 2, false, 0xc0000000),
+        (0x40000000, 0x3f800000, 0x3f800000, 0, 0, 3, false, 0x3f800000),
+        (0x40400000, 0x3f800000, 0x3f800000, 0, 0, 0, true, 0x3f800000),
+        (0x3f000000, 0xbf800000, 0x3f800000, 0, 0, 0, true, 0x00000000),
+        (0x3f800000, 0x00000000, 0x00000000, 0, 0, 0, true, 0x00000000),
+        (0x3f800000, 0x3f800000, 0x7f800001, 0, 0, 0, true, 0x00000000),
+        (0x3f800000, 0x00000000, 0x3f800000, 0, 0, 0, true, 0x3f800000),
+        (0x3f800000, 0x80000000, 0x3f800000, 0, 0, 0, true, 0x00000000),
+        (0x3f800000, 0xbf800000, 0x00000000, 0, 0, 0, true, 0x00000000),
+        (0x3f400000, 0x3f800000, 0x3f800000, 0, 0, 1, true, 0x3f800000),
+        (0x3fc00000, 0x3f800000, 0x3f800000, 0, 0, 3, true, 0x3f400000),
+    ];
+    let mut wrong = Vec::new();
+    for &(q, d, n, abs, neg, omod, clamp, want) in rows {
+        // v_div_fixup_f32 v0, v1, v2, v3
+        let op = vop3_mod(0x15F, 0, vgpr(1), vgpr(2), vgpr(3), abs, neg, omod, clamp);
+        let shader = build_valu_cs(&op);
+        run_cases_on(&shader, &[[q, d, n, 0]], &[("hardware", false)], |backend, _, _, got| {
+            if got != want {
+                wrong.push(format!(
+                    "{backend}: ({q:#x}, {d:#x}, {n:#x}) abs {abs} neg {neg} omod {omod} clamp {clamp}: \
+                     {got:#x}, measured {want:#x}"
+                ));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
+}
+
+/// Denormals and special values of the f32 operations RDNA2 fixes whatever MODE says
+/// (`lower/special.rs`, measured on desktop RDNA2 by Leonida): a denormal input reads as a
+/// zero of its sign, a denormal result is flushed, zeros and invalid inputs give fixed words.
+#[test]
+fn f32_specials_and_denormals_are_rdna2s() {
+    const DEN: u32 = 0x0000_0001;
+    const NDEN: u32 = 0x8000_0001;
+    // (VOP1 opcode, name, input, result)
+    let rows: &[(u16, &str, u32, u32)] = &[
+        (0x2A, "rcp", DEN, 0x7F80_0000),
+        (0x2A, "rcp", NDEN, 0xFF80_0000),
+        (0x2A, "rcp", 0x8000_0000, 0xFF80_0000),
+        (0x2A, "rcp", 0x7F7F_FFFF, 0x0000_0000),
+        (0x2E, "rsq", 0x8000_0000, 0xFF80_0000),
+        (0x2E, "rsq", 0x0000_0000, 0x7F80_0000),
+        (0x2E, "rsq", 0xBF80_0000, 0xFFC0_0000),
+        (0x33, "sqrt", 0x8000_0000, 0x8000_0000),
+        (0x33, "sqrt", NDEN, 0x8000_0000),
+        (0x33, "sqrt", 0xBF80_0000, 0xFFC0_0000),
+        (0x27, "log", 0x0000_0000, 0xFF80_0000),
+        (0x27, "log", 0x8000_0000, 0xFF80_0000),
+        (0x27, "log", DEN, 0xFF80_0000),
+        (0x27, "log", 0xBF80_0000, 0xFFC0_0000),
+        (0x25, "exp", 0xC2FE_0000, 0x0000_0000), // exp2(-127)
+        (0x25, "exp", 0x4300_0000, 0x7F80_0000), // exp2(128)
+        (0x24, "floor", NDEN, 0x8000_0000),
+        (0x22, "ceil", DEN, 0x0000_0000),
+        (0x20, "fract", DEN, 0x0000_0000),
+        (0x0D, "cvt_flr_i32", NDEN, 0),
+    ];
+    let mut wrong = Vec::new();
+    for &(op, name, x, want) in rows {
+        let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+        run_cases_on(&shader, &[[x, 0, 0, 0]], &[("hardware", false)], |backend, _, _, got| {
+            if got != want {
+                wrong.push(format!("{backend}: v_{name}({x:#x}) = {got:#x}, want {want:#x}"));
+            }
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

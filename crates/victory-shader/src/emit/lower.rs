@@ -41,6 +41,8 @@ mod limit;
 mod lds;
 /// `ds_bpermute_b32` and `ds_permute_b32`.
 mod permute;
+/// f32 operations with fixed denormal and special results.
+mod special;
 
 type Why = &'static str;
 
@@ -3555,12 +3557,20 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
+        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
+        // subtraction from -0 may quiet or replace a NaN.
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
+            let mut x = self.as_int(f);
+            if v.abs >> k & 1 != 0 {
+                let m = self.s.m.i32(0x7FFF_FFFF);
+                x = self.s.m.bin(self.cur, Bin::And, x, m);
+            }
+            if v.neg >> k & 1 != 0 {
+                let m = self.s.m.i32(0x8000_0000);
+                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
+            }
+            f = self.as_float(x);
         }
         Ok(f)
     }
@@ -7391,7 +7401,9 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse, and
+                // NVIDIA's does (RTX 5080, `the_host_fuses_the_multiply_add_v_fma_f32_lowers_to`:
+                // the console's single rounding); WARP's does not.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
                 float(self, r)
@@ -7503,11 +7515,7 @@ impl<'a> Lower<'a> {
                     self.s.m.i32(0x7FFF_FFFF),
                     self.s.m.i32(0x7F80_0000),
                 );
-                let (kqnan_bit, kneg_qnan, zero) = (
-                    self.s.m.i32(0x0040_0000),
-                    self.s.m.i32(0xFFC0_0000),
-                    self.s.m.i32(0),
-                );
+                let kneg_qnan = self.s.m.i32(0xFFC0_0000);
                 let sign = {
                     let x = self.s.m.bin(c, Bin::Xor, ni, di);
                     self.s.m.bin(c, Bin::And, x, ksign)
@@ -7520,8 +7528,11 @@ impl<'a> Lower<'a> {
                 let n_nan = self.s.m.cmp(c, pred::IUGT, n_abs, kinf);
                 let d_inf = self.s.m.cmp(c, pred::EQ, d_abs, kinf);
                 let n_inf = self.s.m.cmp(c, pred::EQ, n_abs, kinf);
-                let d_zero = self.s.m.cmp(c, pred::EQ, d_abs, zero);
-                let n_zero = self.s.m.cmp(c, pred::EQ, n_abs, zero);
+                // A denormal denominator or numerator counts as a zero (measured on RDNA2,
+                // gfx1036, by Leonida: tests/semantic/test_alu_div_fixup_f32.py).
+                let knormal = self.s.m.i32(0x0080_0000);
+                let d_zero = self.s.m.cmp(c, pred::IULT, d_abs, knormal);
+                let n_zero = self.s.m.cmp(c, pred::IULT, n_abs, knormal);
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
@@ -7529,14 +7540,23 @@ impl<'a> Lower<'a> {
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
-                let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
-                let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
+                // A NaN numerator or denominator comes back as it is, signalling too
+                // (measured, as above).
+                let (n_qnan, d_qnan) = (ni, di);
+                // An exponent of the numerator 151 or more below the denominator's gives a
+                // zero of the sign, above a NaN or infinite quotient (measured, as above).
+                let k23 = self.s.m.i32(23);
+                let (e_d, e_n) = (self.s.m.bin(c, Bin::LShr, d_abs, k23), self.s.m.bin(c, Bin::LShr, n_abs, k23));
+                let gap = self.s.m.bin(c, Bin::Sub, e_d, e_n);
+                let k151 = self.s.m.i32(151);
+                let under = self.s.m.cmp(c, pred::SGE, gap, k151);
                 // Priority (highest to lowest): n_nan, d_nan, invalid (0/0 or
                 // Inf/Inf), make_inf (n_inf or d_zero), make_zero (d_inf or
                 // n_zero), q_nan (overflowed quotient -> signed Inf), signed_q.
                 // `q_nan` must stay below `make_zero` because `v_div_scale_f32`
                 // and `v_fma_f32(-Inf, 0, 1)` produce qNaN on `0 / x` and `x / Inf`.
                 let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, under, sign, r);
                 let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
@@ -7598,9 +7618,9 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // Denormals and zeros as RDNA2 has them (`lower/special.rs`).
                 let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.transcendental(0, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -7620,9 +7640,12 @@ impl<'a> Lower<'a> {
                     "v_sin_f32" => 13,
                     _ => 12,
                 };
+                // (`lower/special.rs`: denormals and zeros as RDNA2 has them)
+                let a = if matches!(op, 22 | 27 | 28) { self.denormal_as_zero(a) } else { a };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    21 | 23 | 24 | 25 => self.transcendental(op, a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -7632,6 +7655,10 @@ impl<'a> Lower<'a> {
                 if name == "v_cvt_rpi_i32_f32" {
                     let h = self.s.m.f32(0.5f32.to_bits());
                     a = self.s.m.bin(c, Bin::Add, a, h);
+                }
+                if name == "v_cvt_flr_i32_f32" {
+                    // a negative denormal reads as -0 (`lower/special.rs`)
+                    a = self.denormal_as_zero(a);
                 }
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
                     a = self.unary(27, a);
@@ -8184,12 +8211,20 @@ impl<'a> Lower<'a> {
         let mut f = self
             .s
             .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
+        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
+        // subtraction from -0 may quiet or replace a NaN.
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
+            let mut x = self.as_int(f);
+            if v.abs >> k & 1 != 0 {
+                let m = self.s.m.i32(0x7FFF_FFFF);
+                x = self.s.m.bin(self.cur, Bin::And, x, m);
+            }
+            if v.neg >> k & 1 != 0 {
+                let m = self.s.m.i32(0x8000_0000);
+                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
+            }
+            f = self.as_float(x);
         }
         Ok(f)
     }
