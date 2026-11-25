@@ -1975,9 +1975,133 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
+/// Whether a piece fetched on the relay's copy queue beside later flights
+/// is fetched again when those flights land, whatever their compares say
+/// ([`BESIDE`]; on by default with the copy queue; `VICTORY_RELAY_REFETCH=0`:
+/// not, as before).
+fn refetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_REFETCH").is_none_or(|v| v != "0"))
+}
+
+/// With the relay's fetches on a copy queue ([`relay_copy_queue`]): the
+/// pieces (copy, piece number) a fetch brought down while later
+/// submissions may have been running, each with the number of the last
+/// submission started when the fetch had run ([`STARTED`]). After
+/// fxceless/victory-fork commit f85101b6 (fxceless, "the fix for a piece
+/// fetched beside a later flight").
+///
+/// Such a fetch stands behind the flights being landed and nothing else,
+/// so it runs beside whatever was sent after them. A later flight that
+/// writes the piece (a buffer cleared and filled again) may be half way
+/// through it: the bytes that come down are neither the earlier flight's
+/// nor the later one's, and they go into title memory. If the later flight
+/// leaves the piece as the earlier one left it (a still scene does, every
+/// frame), its own compare finds the stored hash unchanged and flags
+/// nothing, and title memory kept the half-written bytes until the piece
+/// next changed. On the host's queue a fetch only ever sees whole flights.
+///
+/// So a flight that declared such a piece and had started before the fetch
+/// had run fetches it at its own landing whatever its compare says
+/// ([`fetched_beside`]); that fetch is noted here in turn if still later
+/// flights were in the air. Between the two landings title memory may hold
+/// the half-written bytes, as it may on the console, where the title reads
+/// memory the card is writing: what the title is promised is the piece as
+/// the flight left it once that flight's fence is signalled, and the
+/// landing comes before the signal.
+static BESIDE: Mutex<Option<std::collections::HashMap<(usize, u32), u64>>> = Mutex::new(None);
+
+/// Since the last frame-rate line: pieces fetched because an earlier fetch
+/// of them ran beside their flight ([`BESIDE`]), and pieces noted there.
+static BESIDE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`BESIDE`]: whether the flight numbered `number` (among the submissions
+/// started) must fetch a piece that an earlier landing's fetch brought
+/// down when submissions up to `started` had been started: it had started
+/// by then, so it may have been writing the piece under that fetch.
+fn fetched_beside(started: Option<u64>, number: u64) -> bool {
+    started.is_some_and(|started| started >= number)
+}
+
+/// For the flight numbered `number`, whose compare flags are `flags` (copy,
+/// piece, flagged): the pieces [`BESIDE`] names for it are flagged too.
+/// How many were flagged that way.
+fn flag_beside(flags: &mut [(usize, u32, bool)], noted: &std::collections::HashMap<(usize, u32), u64>, number: u64) -> u64 {
+    let mut again = 0;
+    for flag in flags.iter_mut().filter(|f| !f.2) {
+        if fetched_beside(noted.get(&(flag.0, flag.1)).copied(), number) {
+            flag.2 = true;
+            again += 1;
+        }
+    }
+    again
+}
+
+/// [`BESIDE`], after a landing of flights up to number `landed` whose
+/// fetch brought `fetched` down while submissions up to `started` had
+/// been started: a note is done with once every submission it names has
+/// landed (each fetched the piece again if it declared it); the pieces
+/// just fetched are noted if anything later than the flights landed had
+/// started. How many were noted now.
+fn note_beside(noted: &mut std::collections::HashMap<(usize, u32), u64>, fetched: &[(usize, u32)], landed: u64, started: u64) -> u64 {
+    noted.retain(|_, upto| *upto > landed);
+    if started <= landed {
+        return 0;
+    }
+    for piece in fetched {
+        noted.insert(*piece, started);
+    }
+    fetched.len() as u64
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{fetched_beside, flag_beside, flagged_pieces, landable, note_beside};
+
+    /// A piece fetched on the copy queue while a later flight was in the
+    /// air is fetched again by that flight, and by no flight sent after
+    /// the fetch had run; the note goes when its flights have landed
+    /// (fxceless/victory-fork f85101b6's test).
+    #[test]
+    fn a_piece_fetched_beside_a_later_flight_is_fetched_again_by_it() {
+        let mut noted = std::collections::HashMap::new();
+        let (a, p) = (0x1000usize, 7u32);
+        // Flight 5 lands; its fetch ran while 6 and 7 had started.
+        assert_eq!(note_beside(&mut noted, &[(a, p)], 5, 7), 1);
+        assert!(fetched_beside(noted.get(&(a, p)).copied(), 6));
+        assert!(fetched_beside(noted.get(&(a, p)).copied(), 7));
+        // Flight 8 was sent after the fetch had run: its compare decides.
+        assert!(!fetched_beside(noted.get(&(a, p)).copied(), 8));
+        // Another piece was never noted.
+        assert!(!fetched_beside(noted.get(&(a, p + 1)).copied(), 6));
+        // Flight 6 lands and fetches it again, with 7 still in the air and
+        // nothing newer: the note stays for 7.
+        assert_eq!(note_beside(&mut noted, &[(a, p)], 6, 7), 1);
+        assert!(fetched_beside(noted.get(&(a, p)).copied(), 7));
+        // Flight 7 lands with nothing behind it: nothing is noted any more.
+        assert_eq!(note_beside(&mut noted, &[(a, p)], 7, 7), 0);
+        assert!(noted.is_empty());
+        // A fetch with nothing later in the air notes nothing.
+        assert_eq!(note_beside(&mut noted, &[(a, p)], 9, 9), 0);
+        assert!(noted.is_empty());
+    }
+
+    /// A flight's unflagged pieces that a fetch beside it brought down are
+    /// flagged; flagged ones and pieces of no note stay as they were.
+    #[test]
+    fn a_piece_noted_beside_a_flight_is_flagged_for_it() {
+        let (a, b) = (0x1000usize, 0x2000usize);
+        let mut noted = std::collections::HashMap::new();
+        // A fetch brought a:3 and b:9 down when submissions up to 7 had started.
+        note_beside(&mut noted, &[(a, 3), (b, 9)], 5, 7);
+        let mut flags = [(a, 3, false), (a, 4, false), (b, 9, true)];
+        assert_eq!(flag_beside(&mut flags, &noted, 6), 1);
+        assert_eq!(flags, [(a, 3, true), (a, 4, false), (b, 9, true)]);
+        // Flight 8 started after the fetch: nothing is flagged for it.
+        let mut later = [(a, 3, false)];
+        assert_eq!(flag_beside(&mut later, &noted, 8), 0);
+        assert_eq!(later, [(a, 3, false)]);
+    }
 
     /// Two lists recorded side by side while copies of title memory are
     /// numbered: each brings up to date (and, when it writes, declares
@@ -2629,7 +2753,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// out) and what its shaders wrote, perhaps half written. The latter go
 /// into title memory early, as they could on the console, where the title
 /// reads memory the card is writing; that flight's own landing fetches
-/// them again, whole. shortcut: the copy queue reads buffers the host's
+/// them again, whole, even where its compare finds the piece as the
+/// earlier flight left it ([`BESIDE`]; before that, title memory kept the
+/// half-written bytes there). shortcut: the copy queue reads buffers the host's
 /// queue holds in other states; buffers have no layout, and the hardware
 /// reads them as they are.
 fn relay_copy_queue() -> bool {
@@ -2817,11 +2943,14 @@ fn late_line(frames: f64) {
     }
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let [again, noted] = [0, 1].map(|i| BESIDE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
             "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
+             \"settles\" above are waits of other threads for it); pieces fetched on the copy queue beside later \
+             submissions: {noted:.1}, pieces those fetched again at their own landing whatever the compare said: {again:.1} \
+             (VICTORY_RELAY_REFETCH)",
             r[1],
             r[0],
             r[2] / 1000.0,
@@ -3615,7 +3744,23 @@ impl Host {
     /// whatever was sent meanwhile, so it may bring a later flight's
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    ///
+    /// `plans` come with their flights' numbers, and `landed` is the number
+    /// of the last flight being landed: a piece an earlier fetch on the
+    /// copy queue brought down beside one of these flights is fetched
+    /// whatever the compare says ([`BESIDE`]).
+    fn relay_card_back(&self, plans: &[(u64, &CardPlan)], fetch: &mut Option<RelayFetch>, landed: u64) {
+        // The pieces fetched beside flights that had started, as noted by
+        // earlier landings: looked at for these plans, renewed below.
+        let beside = relay_copy_queue() && refetch();
+        let noted: std::collections::HashMap<(usize, u32), u64> = if beside {
+            BESIDE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let mut again = 0u64;
+        // Every piece fetched now: (copy, piece number).
+        let mut numbers: Vec<(usize, u32)> = Vec::new();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -3628,8 +3773,8 @@ impl Host {
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
             let mut seen = std::collections::HashSet::new();
-            for plan in plans {
-                let flags: Vec<(usize, u32, bool)> = plan
+            for &(number, plan) in plans {
+                let mut flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
                     .flat_map(|r| {
@@ -3639,7 +3784,11 @@ impl Host {
                         })
                     })
                     .collect();
+                // A piece an earlier fetch brought down while this flight
+                // may have been writing it: fetched, flagged or not.
+                again += flag_beside(&mut flags, &noted, number);
                 let fetched = flagged_pieces(&flags);
+                numbers.extend(fetched.iter().copied());
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -3658,8 +3807,14 @@ impl Host {
         }
         // Every send up to the last of these plans' has run: the card has
         // run their flights, which went to the queue behind those sends.
-        let landed_order = plans.iter().map(|p| p.sent_as).max().unwrap_or(0);
+        let landed_order = plans.iter().map(|p| p.1.sent_as).max().unwrap_or(0);
+        BESIDE_STATS[0].fetch_add(again, Ordering::Relaxed);
         if pieces.is_empty() {
+            if beside {
+                // Notes whose flights have all landed are done with.
+                let mut all = BESIDE.lock().unwrap_or_else(|e| e.into_inner());
+                note_beside(all.get_or_insert_with(Default::default), &[], landed, landed);
+            }
             // Nothing to fetch: every send so far is older than the next
             // fetch on the host's queue; one on the copy queue may run
             // beside later sends, so only those landed are of no more use.
@@ -3708,6 +3863,16 @@ impl Host {
                     queue.Signal(&fence, sent)?;
                     fence.SetEventOnCompletion(sent, event)?;
                     WaitForSingleObject(event, INFINITE);
+                    if beside {
+                        // Whatever had started by now may have been writing
+                        // these pieces while they came down (counted before
+                        // a submission's lists go to the queue,
+                        // `Host::submit`: nothing later ran yet).
+                        let started = STARTED.load(Ordering::Acquire);
+                        let mut all = BESIDE.lock().unwrap_or_else(|e| e.into_inner());
+                        let noted = note_beside(all.get_or_insert_with(Default::default), &numbers, landed, started);
+                        BESIDE_STATS[1].fetch_add(noted, Ordering::Relaxed);
+                    }
                     return Ok(landed_order);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -3779,8 +3944,9 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                let plans: Vec<(u64, &CardPlan)> = flights.iter().filter_map(|f| Some((f.number, f.card.as_ref()?))).collect();
+                let landed = flights.iter().map(|f| f.number).max().unwrap_or(0);
+                self.relay_card_back(&plans, fetch, landed);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
