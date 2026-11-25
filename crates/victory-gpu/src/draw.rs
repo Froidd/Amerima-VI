@@ -330,6 +330,11 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+/// What the passes of [`State::heap_textures`] did with the slots due, since
+/// the start: passes, slots handed to them, slots they looked at, slots
+/// with no texture of the title to upload (left as they were), and passes
+/// that stopped at the byte budget, at the time budget, or for want of room.
+pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1492,8 +1497,6 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
-        /// Bytes of texture memory staged per frame.
-        const PER_FRAME: u64 = 192 << 20;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
@@ -1556,13 +1559,22 @@ impl State {
         // Also within a time per pass: the pass runs on a thread that
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
-        const SPAN: std::time::Duration = std::time::Duration::from_millis(250);
+        // The rest waits for the next frames, as it does past the bytes;
+        // with a backlog both budgets grow (`texture_pass_budget`).
+        let (span, per_frame) = texture_pass_budget(census[1]);
         let began = std::time::Instant::now();
+        HEAP_TEXTURE_PASS[0].fetch_add(1, Ordering::Relaxed);
+        HEAP_TEXTURE_PASS[1].fetch_add(due.len() as u64, Ordering::Relaxed);
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= PER_FRAME || began.elapsed() > SPAN {
+            if SPENT.load(Ordering::Relaxed) >= per_frame {
+                HEAP_TEXTURE_PASS[4].fetch_add(1, Ordering::Relaxed);
                 break;
             }
+            if began.elapsed() > span {
+                HEAP_TEXTURE_PASS[5].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            HEAP_TEXTURE_PASS[2].fetch_add(1, Ordering::Relaxed);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -1606,6 +1618,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
+                HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -1614,6 +1627,7 @@ impl State {
             if !room {
                 refused += 1;
                 if refused > 256 {
+                    HEAP_TEXTURE_PASS[6].fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 continue;
@@ -1623,6 +1637,7 @@ impl State {
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
+                    HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
@@ -1630,6 +1645,7 @@ impl State {
             let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
+                HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -2550,6 +2566,53 @@ fn note_if_approximate(p: &crate::pipeline::host::HostPipeline) {
         && stage.shader.translated().is_some_and(|t| t.host.approximate)
     {
         crate::pipeline::note_approximate(&stage.shader);
+    }
+}
+
+/// The time and the bytes of texture memory one pass of
+/// [`State::heap_textures`] may spend, with `due` slots due: 250 ms and
+/// 192 MB while the backlog is 1,024 slots or fewer, then growing with it
+/// to four times that at 8,192 or more.
+///
+/// Measured (2026-11-25, runs `skin4`, `skin5`, through the opening): the
+/// queue held 11,000-26,000 due slots for 500 frames and more, every pass
+/// stopped at the 250 ms budget after some 200 slots (1.2 ms a slot of
+/// making, detiling and staging), and textures of a shot on screen waited
+/// behind thousands that no draw read: the faces of the cutscene's
+/// characters sampled null views and were black (magenta with
+/// `VICTORY_MISSING_TEXTURES=magenta`), as were posters in the first room.
+/// Frames are slower while a backlog lasts; what is drawn is right sooner.
+/// shortcut: the queue does not know which slots shaders read; a pass in
+/// the order of what is drawn would need the indices shaders compute.
+fn texture_pass_budget(due: u64) -> (std::time::Duration, u64) {
+    const BASE_MS: u64 = 250;
+    const BASE_BYTES: u64 = 192 << 20;
+    const FROM: u64 = 1024;
+    const FULL: u64 = 8192;
+    // Quarters of the base budget: 4 at FROM or less, 16 at FULL or more.
+    let quarters = 4 + 12 * due.clamp(FROM, FULL).saturating_sub(FROM) / (FULL - FROM);
+    (
+        std::time::Duration::from_millis(BASE_MS * quarters / 4),
+        BASE_BYTES * quarters / 4,
+    )
+}
+
+#[cfg(test)]
+mod texture_budget_tests {
+    use super::texture_pass_budget;
+
+    /// The budget is the old one for a small backlog, grows with it, and
+    /// stops at four times the old one.
+    #[test]
+    fn the_texture_pass_budget_grows_with_the_backlog() {
+        let ms = |due| texture_pass_budget(due).0.as_millis() as u64;
+        let mb = |due| texture_pass_budget(due).1 >> 20;
+        assert_eq!((ms(0), mb(0)), (250, 192));
+        assert_eq!((ms(1024), mb(1024)), (250, 192));
+        assert!(ms(2000) > 250 && ms(2000) < 1000);
+        assert!(ms(4608) > ms(2000) && mb(4608) > mb(2000));
+        assert_eq!((ms(8192), mb(8192)), (1000, 768));
+        assert_eq!((ms(25_000), mb(25_000)), (1000, 768));
     }
 }
 
