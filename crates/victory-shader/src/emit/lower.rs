@@ -46,6 +46,16 @@ mod threads;
 
 type Why = &'static str;
 
+/// DXIL resource property bit (`IsGloballyCoherent`, bit 14 of the first word of
+/// `annotateHandle`'s properties): a view whose accesses are coherent across thread groups
+/// of a dispatch. The console's vector loads with glc (or dlc) read past the per-unit caches,
+/// so a value another group stored is seen; without the bit NVIDIA may serve such a load from
+/// a stale L1 line. A sibling layer of Leonida found bottom-up structure builds that meet
+/// through memory wrong without it (ubiquitarianism/leonida, docs/d3d12_xs_console_abi.md
+/// section 10; a claim, not a measurement). Only views a glc or dlc load reads take it: a
+/// coherent read is always one the console may give, a stale one not after glc.
+pub(super) const COHERENT: u32 = 0x4000;
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -3068,8 +3078,9 @@ impl<'a> Lower<'a> {
     /// it and the byte in that view. A page without a copy reads zeros
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`). A `store`
-    /// also marks its page (`store_marks.rs`).
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    /// also marks its page (`store_marks.rs`). A `coherent` access (a load
+    /// with glc or dlc) goes through a globally coherent view ([`COHERENT`]).
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, coherent: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3130,7 +3141,8 @@ impl<'a> Lower<'a> {
         }
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        let coherent = if coherent { COHERENT } else { 0 };
+        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3183,7 +3195,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, false, cache.glc || cache.dlc);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -3204,7 +3216,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, true, false);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -3231,7 +3243,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, false);
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
         let simple = match op {
@@ -3332,7 +3344,7 @@ impl<'a> Lower<'a> {
             base: Operand::Scalar { code: base, .. },
             offset,
             soffset,
-            ..
+            cache,
         } = inst.fields
         else {
             return Err("a scalar load from memory");
@@ -3365,7 +3377,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory(lo, hi, None, false, cache.glc || cache.dlc);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -6522,7 +6534,9 @@ impl<'a> Lower<'a> {
                     .iter()
                     .find(|u| u.user_data == rp.user_data)
                     .map(|u| u.kind);
-                match (rp.root, kind, props.0) {
+                // shortcut: a root UAV is bound without the coherence a glc load asks
+                // for (its binding's metadata says not globally coherent).
+                match (rp.root, kind, props.0 & !COHERENT) {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
@@ -10518,7 +10532,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
-        let u = if uav { 0x1000 } else { 0 };
+        // a load with glc or dlc through a UAV: a globally coherent view
+        let glc = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc || cache.dlc);
+        let coherent = if glc && !store && atomic.is_none() { COHERENT } else { 0 };
+        let u = if uav { 0x1000 | coherent } else { 0 };
         let iu = self.s.m.undef(self.s.t.i32);
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on

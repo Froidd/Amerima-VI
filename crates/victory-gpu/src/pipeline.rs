@@ -282,6 +282,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
+    /// Each of `pipelines`' stage: its number in the order the title made
+    /// them and its program's module name ([`stage_name`]).
+    stages: Vec<String>,
     /// Every one of `pipelines` has a host pipeline.
     whole: bool,
     /// One could not be made.
@@ -291,9 +294,31 @@ struct Builder {
 #[cfg(windows)]
 static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     pipelines: Vec::new(),
+    stages: Vec::new(),
     whole: false,
     off: false,
 });
+
+/// The module name a compute program's container carries in its `ILDN`
+/// part (the file name of its debug data, without folder and extension):
+/// for the structure builder's programs the name of the stage, as the
+/// Leonida project lists the 53 the builder makes in their order
+/// (ubiquitarianism/leonida, `docs/embedded_shaders.md`; our
+/// `docs/fork-ray-tracing.md`). `?` when there is none.
+#[cfg(windows)]
+fn stage_name(shaders: &[Arc<Shader>]) -> String {
+    use victory_shader::{Container, FourCC};
+    let name = shaders.first().and_then(|shader| {
+        let c = Container::parse(&shader.container).ok()?;
+        let data = c.part(FourCC::ILDN)?.data;
+        // flags (2 bytes), length (2 bytes), the name and its padding
+        let len = usize::from(u16::from_le_bytes(data.get(2..4)?.try_into().ok()?));
+        let path = String::from_utf8_lossy(data.get(4..4 + len)?).trim_end_matches('\0').to_owned();
+        let file = path.rsplit(['\\', '/']).next()?;
+        Some(file.split('.').next().unwrap_or(file).to_owned())
+    });
+    name.filter(|n| !n.is_empty()).unwrap_or_else(|| "?".to_owned())
+}
 
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
@@ -356,7 +381,13 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let without: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::names(p)).collect();
+    let without: Vec<String> = b
+        .pipelines
+        .iter()
+        .zip(&b.stages)
+        .filter(|(p, _)| !make::now(p))
+        .map(|(p, stage)| format!("{stage}: {}", make::names(p)))
+        .collect();
     let missing = without.len();
     if missing > 0 {
         b.off = true;
@@ -598,6 +629,9 @@ fn hand_out(
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
+        let stage = format!("#{} {}", b.pipelines.len(), stage_name(&shaders));
+        tracing::debug!(%stage, programs = make::names(&host), "a pipeline of the ray-tracing structure builder");
+        b.stages.push(stage);
         b.whole = false;
     }
     let pipeline = Box::new(Pipeline {

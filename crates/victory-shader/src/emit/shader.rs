@@ -119,6 +119,14 @@ pub const MEMORY_MARKS: u32 = MEMORY_PAGES;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
+
+#[cfg(test)]
+thread_local! {
+    /// The resource properties of every heap handle made on this thread (tests read
+    /// which views a program asks for coherent).
+    pub(crate) static HEAP_HANDLE_PROPS: std::cell::RefCell<Vec<(u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 /// `RootType::Other` code of a user-data dword the host computes: the low
 /// 32 bits of the title address of the buffer view at dword `dword` of the
 /// descriptor table of root parameter `slot`; [`USER_VIEW_ADDRESS`] + 1:
@@ -515,6 +523,8 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        #[cfg(test)]
+        HEAP_HANDLE_PROPS.with(|p| p.borrow_mut().push(props));
         self.annotate(block, h, props.0, props.1)
     }
 

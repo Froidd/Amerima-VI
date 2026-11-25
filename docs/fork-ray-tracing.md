@@ -168,6 +168,78 @@ shaders and emulates the one instruction.
   through an edge.
 - Cost on the GPU is unmeasured.
 
+## The builder's 53 stages
+
+The structure builder makes 53 compute pipelines, each named for the module
+of its program, in this order (the Leonida project's reading of the
+builder, ubiquitarianism/leonida `docs/embedded_shaders.md`: the order of
+its `CreateComputePipelineState` calls; #47 and #53 are one program made
+twice). The module name is in each program's container (its `ILDN` part);
+ours give every one of the 53 names below. A diagnostics build logs each
+builder pipeline as it is made ("a pipeline of the ray-tracing structure
+builder", debug level) with `#n` and the name, and the line saying the
+builder stays off names the stages that have no host pipeline the same
+way (`pipeline.rs`, `stage_name`). ConstructBVH4 is the one program of
+the title with loads marked glc (bottom-up: the last child to arrive reads
+its siblings' boxes), which read through globally coherent views since
+2026-11-25 (`lower::COHERENT`).
+
+| # | stage | program |
+|---|---|---|
+| 1 | InitPartitionedHeaders | `eaaf3a4f6c87b080` |
+| 2 | PT_WriteOfflinePartition | `4f3227f524514cd8` |
+| 3 | PT_WritePartitions | `ce2fc10ab6471ab8` |
+| 4 | PT_WriteInstances | `be6862bb8ce8d9e9` |
+| 5 | PT_LoadInstances | `0dd520d405264736` |
+| 6 | PT_BeginPass | `0ddab4b63b1394e0` |
+| 7 | ResetCounterValues | `3b90165a77d95cdf` |
+| 8 | InitHeaders | `3cea4534bbc15632` |
+| 9 | CopyForBVHUpdate | `c42a31951201f9a0` |
+| 10 | ResetToIndexBuffer | `f94e5d8bf4e1cf05` |
+| 11 | CopyCounters | `5c09eb42b7a3c362` |
+| 12 | CalculateMortonCodes | `6f6a359d1166bb27` |
+| 13 | CalculateMortonCodes64 | `c85822de2e41cfaa` |
+| 14 | BitonicPreSortCS | `4b5aedc0e96b0770` |
+| 15 | BitonicOuterSortCS | `198f6dfd2b81bcea` |
+| 16 | BitonicInnerSortCS | `cb9647e77864cb3a` |
+| 17 | BitonicPreSort64CS | `a63e2dfc25ba3155` |
+| 18 | BitonicOuterSort64CS | `9205d2655bf8cc88` |
+| 19 | BitonicInnerSort64CS | `894c91654720595f` |
+| 20 | RadixReset | `bb55c842c391589f` |
+| 21 | RadixCount | `14394a322f6dd5c2` |
+| 22 | PrefixSum64 | `e95858837a9aa22d` |
+| 23 | PrefixSum128 | `54b3e5465215e92e` |
+| 24 | PrefixSum256 | `f6eb6498409ca974` |
+| 25 | PrefixSum512 | `5e19e7c728d956df` |
+| 26 | PrefixSum1024 | `39321a95223001ed` |
+| 27 | PrefixSum2048 | `77360df21e12ea43` |
+| 28 | PrefixSum4096 | `9fc111d3be79364f` |
+| 29 | RadixAlloc | `e63d22c4def9ba6a` |
+| 30 | RearrangeTriangles | `3df629ffc3d0a2a6` |
+| 31 | RearrangeBVHs | `7bb5b1b91d283a28` |
+| 32 | LoadInstances | `190fbf0ebe040169` |
+| 33 | SplitInstances | `35e51bb27a463294` |
+| 34 | LoadTriangles | `f6e47efa50226beb` |
+| 35 | LoadProceduralGeometry | `eb89347fa4f5dc34` |
+| 36 | ReloadTriangles | `5062bc7a48e842f8` |
+| 37 | ReloadProcedurals | `db36ed4ffef76056` |
+| 38 | PT_ConstructBVH4 | `93be497edd442293` |
+| 39 | ConstructBVH4 | `5552dac6a2b7a1fd` |
+| 40 | RefitBVH4 | `5279ae36796c31fc` |
+| 41 | BuildBVHSplits | `f28a33a89eaa2caa` |
+| 42 | BuildBVHSplits64 | `a197f50cd8481541` |
+| 43 | FindTreelets | `ffd93c8a029ff016` |
+| 44 | ResetKDOP | `5326ef52f27f5a41` |
+| 45 | BuildKDOP | `8bb4592836034757` |
+| 46 | BuildApexPointMap | `6b7cb8a6572efff1` |
+| 47 | GetBVHCompactedSize | `162216b9cfd91aaf` |
+| 48 | DecompressHeader | `4ddd6f9702fab2a7` |
+| 49 | LeafRehydration | `5e68767498c57eb6` |
+| 50 | Box16Rehydration | `caa78b8ca62bc3d6` |
+| 51 | Box32Rehydration | `28918b7150a7aad5` |
+| 52 | CopyAndCompactBVH | `b0fc38d36f25b863` |
+| 53 | GetBVHCompactedSize | `162216b9cfd91aaf` |
+
 ## The chain as mapped (2026-11-25)
 
 How it was found, so it can be done again:
