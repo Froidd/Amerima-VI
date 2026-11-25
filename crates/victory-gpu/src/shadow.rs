@@ -1402,24 +1402,39 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// The runs of [`changed_runs`] joined where fewer than [`PUT_GAP`] equal
-/// bytes lie between them.
+/// bytes lie between them, and where that leaves more than [`PUT_MOST`]
+/// runs, joined across gaps eight times as wide, and so on.
 fn put_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, n) in changed_runs(now, was) {
-        match runs.last_mut() {
-            Some(last) if at - (last.0 + last.1) < PUT_GAP => last.1 = at + n - last.0,
-            _ => runs.push((at, n)),
+    let changed = changed_runs(now, was);
+    let mut gap = PUT_GAP;
+    loop {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &(at, n) in &changed {
+            match runs.last_mut() {
+                Some(last) if at - (last.0 + last.1) < gap => last.1 = at + n - last.0,
+                _ => runs.push((at, n)),
+            }
         }
+        if runs.len() <= PUT_MOST || gap > now.len() {
+            return runs;
+        }
+        gap *= 8;
     }
-    runs
 }
 
 /// Equal bytes between two changed runs below which [`put_back`] writes
-/// them as one: a write through the kernel costs about a microsecond
-/// whatever its size, and a title write that lands in so few bytes between
-/// two the shaders changed, in the microseconds between our read and our
-/// write, is not known to happen.
+/// them as one: a title write that lands in so few bytes between two the
+/// shaders changed, in the microseconds between our read and our write, is
+/// not known to happen.
 const PUT_GAP: usize = 64;
+
+/// The most writes [`put_back`] makes for one piece: a write through the
+/// kernel costs a microsecond or more whatever its size, and pieces where
+/// shaders changed bytes here and there made thousands of them a frame
+/// (run speed-cpu-m4-norelay: copying back 37 to 76 ms a frame with one
+/// write per run). Past it the runs are joined over wider gaps, which
+/// brings back a little of the window this closes.
+const PUT_MOST: usize = 4;
 
 /// Puts what a merge changed into title memory at `at`: `merged` is the
 /// title's bytes there as read (`read`) with the shaders' bytes put in.
@@ -1464,6 +1479,16 @@ mod merge_tests {
         now[500] = 1;
         assert_eq!(put_runs(&now, &was), [(10, PUT_GAP), (500, 1)]);
         assert!(put_runs(&was, &was).is_empty());
+        // Many runs far apart: a few writes that hold every changed byte.
+        let mut scattered = was.clone();
+        for at in (0..1000).step_by(97) {
+            scattered[at] = 1;
+        }
+        let runs = put_runs(&scattered, &was);
+        assert!(runs.len() <= super::PUT_MOST, "{runs:?}");
+        for at in (0..1000).step_by(97) {
+            assert!(runs.iter().any(|&(a, n)| a <= at && at < a + n), "{at}");
+        }
     }
 
     /// The runs hold exactly the bytes that differ: putting them into the
