@@ -542,7 +542,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 // they use (`victory_shader::marks`).
                 let marks = victory_shader::marks::Marks::of(&p, &program, res.as_ref());
                 if t.list && marks.any() {
-                    t.lines.push(format!("{} {:?}  marks: {marks}", example(), p.stage));
+                    // the structure builder's stage, by its debug name (`InitHeaders`, ...)
+                    let stage = match container.debug_name() {
+                        Some(name) if victory_shader::spill::is_spilled(&p) => format!("; stage {name}"),
+                        _ => String::new(),
+                    };
+                    t.lines.push(format!("{} {:?}  marks: {marks}{stage}", example(), p.stage));
                 }
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
