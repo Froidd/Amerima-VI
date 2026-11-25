@@ -564,6 +564,12 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         console[k] += 1;
     }
     let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+    // A compute program's group size: with a dispatch's group count (the
+    // timing table's notes) it says how many threads a pass runs.
+    if let victory_shader::native::StageIo::Cs(cs) = native.io {
+        let [x, y, z] = cs.threads;
+        line.push_str(&format!("\tthreads={x}x{y}x{z}"));
+    }
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
         line.push_str(&format!("\t{name}={n}"));
     }
