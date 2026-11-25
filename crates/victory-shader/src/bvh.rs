@@ -39,34 +39,65 @@
 //! # Triangle nodes
 //!
 //! Five vertices of three 32-bit floats at bytes 0-59 and a dword at byte
-//! 60 with one byte per triangle: bits 1:0 name the triangle's vertex that
-//! barycentric I weighs, bits 3:2 the one J weighs (the builder stores an
-//! input triangle's second vertex at the former, its third at the latter
-//! and its first at the remaining one, so I and J are the weights of the
-//! input triangle's second and third vertices). Triangle `k` of the node
-//! uses the node's vertices [`TRIANGLE_VERTICES`]`[k]`. A program that
-//! keeps fewer triangles in a node uses the bytes of the unused vertices
-//! for its own data.
+//! 60 with one byte per triangle: bits 1:0 name the vertex (0-2 of the
+//! triangle; 3 reads vertex 0) whose weight the result gives first, bits
+//! 3:2 the one whose weight it gives second (the title's builder writes
+//! 0x09 for the plain order, the weights of vertices 1 and 2); bits 7:4
+//! are not read. Triangle `k` of the node uses the node's vertices
+//! [`TRIANGLE_VERTICES`]`[k]`, in that order. A program that keeps fewer
+//! triangles in a node uses the bytes of the unused vertices for its own
+//! data.
 //!
 //! With the descriptor's triangle return mode set (bit 120) the result is
-//! the hit distance's numerator, its denominator, and the numerators of I
-//! and J over the same denominator, as floats. The denominator is positive
-//! for a triangle whose vertices run clockwise seen from the ray's origin
-//! in a left-handed coordinate system. A miss returns +infinity, 1.0, 0, 0.
-//! The ray's extent is not tested for triangles.
+//! the hit distance's numerator, its denominator, and the numerators of
+//! the two weights over the same denominator, all scaled alike (see
+//! below), as floats: a program divides by the second. The ray's extent
+//! is not tested for triangles.
 //!
 //! # Where this comes from
 //!
-//! The node formats, the descriptor bits and the tests are those of the
-//! public software emulation of this instruction in the open-source Vulkan
-//! driver for this GPU family (box test and sorting network as there; the
-//! triangle test is the watertight one it uses, Woop, Benthin and Wald,
-//! JCGT 2013), and agree with what the title's own structure
-//! builder writes and its trace programs read. Not known from either: how
-//! the console rounds, which of two boxes entered at the same distance it
-//! returns first, and what it returns for a ray exactly through an edge
-//! (here: a hit in both triangles of the edge) or for kinds 6 and 7 (here:
-//! a triangle miss; the title's programs do not read it).
+//! The node formats and the descriptor bits are those of the public
+//! software emulation of this instruction in the open-source Vulkan driver
+//! for this GPU family, and agree with what the title's own structure
+//! builder writes and its trace programs read. The arithmetic is what the
+//! instruction returned on desktop RDNA2 cards (RX 6900 XT and RX 6800,
+//! gfx1030), measured by the Leonida project (ubiquitarianism/leonida,
+//! GPL-3.0-or-later: `docs/design.md`, its ray-tracing row, and
+//! `tests/semantic/test_image_bvh_box_hw.py` and `test_image_bvh_tri_hw.py`,
+//! whose 291 box and rounding cases and 648 triangle rows are the tests
+//! here, `bvh_measured.rs`). Not the console's own chip (gfx1013): that it
+//! does the same is an assumption.
+//!
+//! Boxes: per axis the near plane is the minimum and the far one the
+//! maximum where the inverse direction (used as given) is not negative,
+//! swapped otherwise; `t = (plane - origin) * inverse` with the
+//! subtraction and the product each rounded toward zero (a finite overflow
+//! gives the largest float), so `0 * inf` is a NaN; the entry distance is
+//! the largest of the three near distances and the exit the smallest far
+//! one, each skipping a NaN (three NaN: a miss). A box is entered when
+//! `max(entry, 0) <= exit` and `entry < extent`: a lone NaN bound leaves
+//! its plane open, an empty box (minimum above maximum) is missed without
+//! a test of its own. Sorting is by `max(entry, 0)` through the network
+//! (0,2) (1,3) (0,1) (2,3) (1,2), a strict `<` swapping.
+//!
+//! Triangles: the watertight test (Woop, Benthin and Wald, JCGT 2013) with
+//! its shear from the direction, not the supplied inverse: `kz` the axis
+//! of the largest `|d|` (ties x, y, z), `kx`, `ky` the two after it,
+//! swapped when `d[kz] < 0`. With the edge functions U, V, W of vertices
+//! 0, 1, 2, `det = U + (V + W)`, `T = (U Az + V Bz) + W Cz` and
+//! `k = |d[kz]|^3`, a hit returns `k * (T, det, w_i, w_j)` and a miss
+//! `(copysign(inf, k * det), k * det, k * w_i, k * w_j)`; a hit needs a
+//! denominator that is not 0 or NaN, `t >= 0`, and every edge function of
+//! det's sign or 0 with its edge passing RDNA2's tie rule (the edge from P
+//! to Q, `(tx, ty) = Q - P` sheared with the swap undone, passes when
+//! `ty == 0 ? sign(det) tx > 0 : sign(d[kz]) sign(det) ty > 0`), so a ray
+//! through a shared edge or vertex hits exactly one triangle. Zero words
+//! are +0, NaN words 0xffc0_0000. A NaN in the extent, the origin, the
+//! direction or the inverse direction, or an infinite origin, returns
+//! +infinity, 1.0, 0, 0 whatever the node. Not measured: kinds 6 and 7
+//! (here that same miss; the title's programs do not read it), the box
+//! extent's boundary, denormal operands of the box arithmetic (here the
+//! product of a denormal keeps its rounding to nearest).
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;
@@ -126,8 +157,8 @@ pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4
     match kind & 7 {
         4 => boxes(&children(words), &boxes16(words), ray, sort),
         5 => boxes(&children(words), &boxes32(words), ray, sort),
-        k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
-        _ => MISS.map(f32::to_bits),
+        k @ 0..=3 => triangle(&triangle_vertices(words, k), id_byte(words, k), ray),
+        _ => MISS,
     }
 }
 
@@ -159,53 +190,87 @@ pub fn vertex_map(k: u32) -> u32 {
     v[0] | v[1] << 4 | v[2] << 8
 }
 
-/// The vertices of triangle `k` (0-3) of a triangle node, the first being
-/// the one neither barycentric weighs, then I's, then J's.
+/// The vertices of triangle `k` (0-3) of a triangle node, in the order of
+/// [`TRIANGLE_VERTICES`].
 pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
-    let id = words[15] >> (8 * k);
-    let (i, j) = (id & 3, id >> 2 & 3);
-    // An id naming one vertex twice, or a vertex 3, is malformed; it reads
-    // what this arithmetic lands on (a vertex of the node), as the emitted
-    // code does.
-    let first = 3u32.wrapping_sub(i).wrapping_sub(j) & 3;
-    [first, i, j].map(|n| {
+    [0, 1, 2].map(|n| {
         let vertex = (vertex_map(k) >> (4 * n) & 0xf) as usize;
         std::array::from_fn(|c| f32::from_bits(words[3 * vertex + c]))
     })
 }
 
-/// The box test: child pointers of the boxes the ray enters, `NONE` for
-/// the others; sorted by entry distance when `sort`, in child order
-/// otherwise.
+/// Triangle `k`'s byte of the dword at byte 60, the bits the instruction
+/// reads: bits 1:0 name the vertex whose weight comes first in the result,
+/// bits 3:2 the one whose weight comes second (3 reads vertex 0's).
+pub fn id_byte(words: &[u32; 28], k: u32) -> u32 {
+    words[15] >> (8 * (k & 3)) & 0xf
+}
+
+/// `a - b` rounded toward zero, as the box test's subtraction: the sum
+/// rounded to nearest, one step back toward zero where it was rounded
+/// away (its error, exact by TwoSum, has the other sign); a finite
+/// difference past the largest float is the largest float.
+pub fn sub_toward_zero(a: f32, b: f32) -> f32 {
+    let r = a - b;
+    let bb = r - a;
+    let e = (a - (r - bb)) - (b + bb);
+    let away = r > 0.0 && e < 0.0 || r < 0.0 && e > 0.0;
+    let over = r.is_infinite() && a.is_finite() && b.is_finite();
+    if away || over { f32::from_bits(r.to_bits() - 1) } else { r }
+}
+
+/// `a * b` rounded toward zero, as the box test's product: the product
+/// rounded to nearest, one step back toward zero where that was rounded
+/// away, which the exact product of the two 24-bit significands tells
+/// (both factors and the product normal: a denormal or zero factor or
+/// product keeps the product rounded to nearest); a finite product past
+/// the largest float is the largest float.
+pub fn mul_toward_zero(a: f32, b: f32) -> f32 {
+    let r = a * b;
+    let normal = |x: f32| {
+        let e = x.to_bits() >> 23 & 0xff;
+        e != 0 && e != 0xff
+    };
+    let over = r.is_infinite() && a.is_finite() && b.is_finite();
+    let away = normal(a) && normal(b) && normal(r) && {
+        let m = |x: f32| u64::from(x.to_bits() & 0x7f_ffff | 0x80_0000);
+        let p = m(a) * m(b);
+        // 48 bits from 2^46: 24 of them kept, the rest dropped.
+        let drop = if p >> 47 != 0 { 24 } else { 23 };
+        let (kept, rest, half) = (p >> drop, p & ((1 << drop) - 1), 1u64 << (drop - 1));
+        rest > half || rest == half && kept & 1 == 1
+    };
+    if away || over { f32::from_bits(r.to_bits() - 1) } else { r }
+}
+
+/// The box test, as measured on RDNA2 (see the module's last section):
+/// child pointers of the boxes the ray enters, `NONE` for the others;
+/// sorted when `sort` by the distance at which it enters (0 for a box
+/// around the origin), otherwise in child order.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
-    // An infinite inverse (a direction component of 0) would turn an
-    // origin exactly on a box's face into a NaN. (Maximum then minimum, as
-    // the emitted code: a NaN becomes the lower bound, where `clamp` would
-    // keep it.)
-    #[allow(clippy::manual_clamp)]
-    let inverse = ray.inverse.map(|x| x.max(-f32::MAX).min(f32::MAX));
     let mut ids = [NONE; 4];
-    let mut distances = [f32::INFINITY; 4];
+    let mut keys = [f32::INFINITY; 4];
     for (n, b) in boxes.iter().enumerate() {
-        let (mut near, mut far) = ([0f32; 3], [0f32; 3]);
+        let (mut near, mut far) = ([f32::NAN; 3], [f32::NAN; 3]);
         for a in 0..3 {
-            let low = (b[a] - ray.origin[a]) * inverse[a];
-            let high = (b[3 + a] - ray.origin[a]) * inverse[a];
-            near[a] = low.min(high);
-            far[a] = low.max(high);
+            let t = |plane: f32| mul_toward_zero(sub_toward_zero(plane, ray.origin[a]), ray.inverse[a]);
+            let (low, high) = (t(b[a]), t(b[3 + a]));
+            // The near plane by the sign of the inverse direction as given.
+            (near[a], far[a]) = if ray.inverse[a] >= 0.0 { (low, high) } else { (high, low) };
         }
+        // Each skips a NaN; three NaN are a miss.
         let enter = near[0].max(near[1]).max(near[2]);
         let leave = far[0].min(far[1]).min(far[2]);
-        // A box whose minimum x is NaN is switched off.
-        if !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        let key = enter.max(0.0);
+        if leave >= key && enter < ray.extent {
             ids[n] = children[n];
-            distances[n] = enter;
+            keys[n] = key;
         }
     }
     if sort {
-        for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-            if distances[b] < distances[a] {
-                distances.swap(a, b);
+        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+            if keys[b] < keys[a] {
+                keys.swap(a, b);
                 ids.swap(a, b);
             }
         }
@@ -213,20 +278,28 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
     ids
 }
 
-/// What a triangle the ray misses returns.
-pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+/// What the instruction returns for a ray it does not test (a NaN in it,
+/// an infinite origin) and for kinds 6 and 7: +infinity, 1.0, 0, 0.
+pub const MISS: [u32; 4] = [0x7f80_0000, 0x3f80_0000, 0, 0];
 
-/// The triangle test: the hit distance's numerator, the denominator, and
-/// the numerators of the weights of vertices 1 and 2; [`MISS`] otherwise.
-/// Watertight: the vertices are sheared so the ray runs along its largest
-/// axis, and the signs of the three edge functions decide, so a ray
-/// between two triangles that share an edge cannot miss both. Any NaN
-/// misses, and so does a triangle seen edge-on.
-pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
+/// The triangle test of triangle `p` (in [`TRIANGLE_VERTICES`] order) with
+/// id byte `id` ([`id_byte`]), as measured on RDNA2 (see the module's last
+/// section): the watertight test with the shear taken from the direction,
+/// computed with it multiplied through by `|d[kz]|`, which scales the four
+/// words by `k = |d[kz]|^3` and needs no division. A hit gives
+/// `k * (T, det, b_i, b_j)`, a miss `(copysign(inf, k * det), k * det,
+/// k * b_i, k * b_j)`; zeros are +0 and NaNs 0xffc0_0000.
+pub fn triangle(p: &[[f32; 3]; 3], id: u32, ray: &Ray) -> [u32; 4] {
+    let untested = ray.extent.is_nan()
+        || ray.origin.iter().any(|x| !x.is_finite())
+        || ray.direction.iter().chain(&ray.inverse).any(|x| x.is_nan());
+    if untested {
+        return MISS;
+    }
     let d = ray.direction;
     let size = d.map(f32::abs);
-    // The largest axis, and the other two in an order that keeps the
-    // triangle's winding.
+    // The largest axis (ties: x, y, z), and the other two in an order that
+    // keeps the triangle's winding.
     let kz = if size[0] >= size[1] {
         if size[0] >= size[2] { 0 } else { 2 }
     } else if size[1] >= size[2] {
@@ -235,18 +308,15 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
         2
     };
     let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
-    if d[kz] < 0.0 {
+    let backwards = d[kz] < 0.0;
+    if backwards {
         std::mem::swap(&mut kx, &mut ky);
     }
-    let sz = ray.inverse[kz];
-    let (sx, sy) = (d[kx] * sz, d[ky] * sz);
+    let sign = if backwards { -1.0f32 } else { 1.0 };
+    let (dz, sx, sy) = (size[kz], sign * d[kx], sign * d[ky]);
     let sheared = |v: &[f32; 3]| {
-        let r = [
-            v[0] - ray.origin[0],
-            v[1] - ray.origin[1],
-            v[2] - ray.origin[2],
-        ];
-        (r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz])
+        let r = [v[0] - ray.origin[0], v[1] - ray.origin[1], v[2] - ray.origin[2]];
+        (r[kx] * dz - sx * r[kz], r[ky] * dz - sy * r[kz], r[kz])
     };
     let (ax, ay, az) = sheared(&p[0]);
     let (bx, by, bz) = sheared(&p[1]);
@@ -254,16 +324,47 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     let u = cx * by - cy * bx;
     let v = ax * cy - ay * cx;
     let w = bx * ay - by * ax;
-    let behind = u < 0.0 || v < 0.0 || w < 0.0;
-    let before = u > 0.0 || v > 0.0 || w > 0.0;
     let det = u + (v + w);
-    let t = (u * az + v * bz) + w * cz;
-    let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
-    if !(behind && before) && ahead {
-        [t, det, v, w]
-    } else {
-        MISS
+    let t = sign * ((u * az + v * bz) + w * cz);
+    let sd = if det > 0.0 { 1.0f32 } else { -1.0 };
+    // An edge function of 0 is inside where its edge, P to Q, passes the
+    // tie rule (with the swap for a backward ray undone).
+    let inside = |e: f32, p: (f32, f32), q: (f32, f32)| {
+        let (mut tx, mut ty) = (q.0 - p.0, q.1 - p.1);
+        if backwards {
+            std::mem::swap(&mut tx, &mut ty);
+        }
+        if e == 0.0 {
+            if ty == 0.0 { sd * tx > 0.0 } else { sign * sd * ty > 0.0 }
+        } else {
+            sd * e > 0.0
+        }
+    };
+    let (a2, b2, c2) = ((ax, ay), (bx, by), (cx, cy));
+    let hit = !det.is_nan() && det != 0.0
+        && inside(u, b2, c2)
+        && inside(v, c2, a2)
+        && inside(w, a2, b2)
+        && sd * t >= 0.0;
+    let weight = |n: u32| match n & 3 {
+        1 => v,
+        2 => w,
+        _ => u,
+    };
+    let word = |x: f32| {
+        if x.is_nan() {
+            0xffc0_0000
+        } else if x == 0.0 {
+            0
+        } else {
+            x.to_bits()
+        }
+    };
+    let mut out = [t, dz * det, dz * weight(id), dz * weight(id >> 2)].map(word);
+    if !hit {
+        out[0] = out[1] & 0x8000_0000 | 0x7f80_0000;
     }
+    out
 }
 
 /// A 16-bit float as a 32-bit one (exact).
@@ -286,6 +387,102 @@ pub fn half_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Leonida's measurements (`bvh_measured.rs`).
+    #[path = "../../bvh_measured.rs"]
+    mod measured;
+
+    /// The 16-bit float holding `x` exactly.
+    fn half_of(x: f32) -> u16 {
+        if x.is_nan() {
+            return 0x7e00;
+        }
+        (0..=0xffffu16)
+            .find(|&h| half_to_f32(h).to_bits() == x.to_bits())
+            .unwrap_or_else(|| panic!("{x} is no 16-bit float"))
+    }
+
+    /// A case: its label, the node, the pointer's kind, the ray and the words.
+    pub(crate) type Measured = (&'static str, [u32; 28], u32, Ray, [u32; 4]);
+
+    /// The measured box cases (box sorting on) and rounding cases.
+    pub(crate) fn measured_box_cases() -> Vec<Measured> {
+        let cases = measured::BOX_CASES.iter().map(|&(label, wide, ray, children, boxes, want)| {
+            let boxes = boxes.map(|b| b.map(f32::from_bits));
+            let node = if wide {
+                box32(children, boxes)
+            } else {
+                let mut w = [0u32; 28];
+                w[..4].copy_from_slice(&children);
+                for (n, bx) in boxes.iter().enumerate() {
+                    for (k, &x) in bx.iter().enumerate() {
+                        let half = 6 * n + k;
+                        w[4 + half / 2] |= u32::from(half_of(x)) << (16 * (half % 2));
+                    }
+                }
+                w
+            };
+            let (o, d) = measured::BOX_RAYS[ray];
+            let (origin, direction) = (o.map(f32::from_bits), d.map(f32::from_bits));
+            let inverse = direction.map(|c| if c == 0.0 { f32::INFINITY } else { 1.0 / c });
+            let ray = Ray { extent: 100.0, origin, direction, inverse };
+            (label, node, if wide { 5 } else { 4 }, ray, want)
+        });
+        let rounding = measured::ROUNDING.iter().map(|&(label, o, d, inv, extent, lo, hi, hit)| {
+            let far = measured::ROUNDING_FAR.map(f32::from_bits);
+            let (lo, hi) = (lo.map(f32::from_bits), hi.map(f32::from_bits));
+            let first = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
+            let node = box32([0x40, 0x48, 0x50, 0x58], [first, far, far, far]);
+            let ray = Ray {
+                extent: f32::from_bits(extent),
+                origin: o.map(f32::from_bits),
+                direction: d.map(f32::from_bits),
+                inverse: inv.map(f32::from_bits),
+            };
+            (label, node, 5, ray, [if hit { 0x40 } else { NONE }, NONE, NONE, NONE])
+        });
+        cases.chain(rounding).collect()
+    }
+
+    /// The measured triangle rows.
+    pub(crate) fn measured_triangle_rows() -> Vec<Measured> {
+        measured::TRI_ROWS
+            .iter()
+            .chain(measured::TRI_LANE_ROWS)
+            .map(|&(_, label, node, w15, kind, ray, want)| {
+                let words = measured::TRI_NODES.iter().find(|n| n.0 == node).expect("the node").1;
+                let mut w = [0u32; 28];
+                w[..15].copy_from_slice(&words);
+                w[15] = w15;
+                let f = |k: usize| f32::from_bits(ray[k]);
+                let ray = Ray {
+                    extent: f(0),
+                    origin: [f(1), f(2), f(3)],
+                    direction: [f(4), f(5), f(6)],
+                    inverse: [f(7), f(8), f(9)],
+                };
+                (label, w, kind, ray, want)
+            })
+            .collect()
+    }
+
+    /// Every box case and rounding case Leonida measured on RDNA2 (291),
+    /// and every triangle row (648), word for word.
+    #[test]
+    fn the_node_test_returns_the_words_measured_on_rdna2() {
+        let mut wrong = Vec::new();
+        let boxes = measured_box_cases();
+        let triangles = measured_triangle_rows();
+        assert_eq!((boxes.len(), triangles.len()), (291, 648));
+        for (label, node, kind, ray, want) in boxes.iter().chain(&triangles) {
+            let got = intersect(node, *kind, ray, true);
+            if got != *want {
+                wrong.push(format!("{label}: {got:08x?}, measured {want:08x?}"));
+            }
+        }
+        let all = boxes.len() + triangles.len();
+        assert!(wrong.is_empty(), "{} of {all}:\n{}", wrong.len(), wrong.join("\n"));
+    }
 
     /// The smallest 16-bit float not below `x` (`up`) or not above it.
     pub(crate) fn f32_to_half(x: f32, up: bool) -> u16 {
@@ -451,13 +648,13 @@ pub(crate) mod tests {
         let ray = Ray::new([-5.0, -1.0, 0.0], [1.0, 0.0, 0.0], 100.0);
         assert!(ray.inverse[1].is_infinite());
         // The origin lies in the plane of the box's -y face: (-1 - -1) x inf
-        // would be a NaN; with the inverse held finite it is 0, and the ray
-        // running along the face is inside.
+        // is a NaN, and a NaN plane is open: the ray running along the face
+        // is inside.
         assert_eq!(intersect(&node, 5, &ray, true), [8, NONE, NONE, NONE]);
-        // Along the +y face it is outside: the face's plane is left at 0
-        // and the box is entered at 4 (as the public emulation has it).
+        // So it is along the +y face (measured on RDNA2: a plane on the
+        // origin along an axis the ray does not move on is open).
         let top = Ray::new([-5.0, 1.0, 0.0], [1.0, 0.0, 0.0], 100.0);
-        assert_eq!(intersect(&node, 5, &top, true), [NONE; 4]);
+        assert_eq!(intersect(&node, 5, &top, true), [8, NONE, NONE, NONE]);
         let outside = Ray::new([-5.0, 1.5, 0.0], [1.0, 0.0, 0.0], 100.0);
         assert_eq!(intersect(&node, 5, &outside, true), [NONE; 4]);
         // -0 gives -infinity.
@@ -474,7 +671,9 @@ pub(crate) mod tests {
         );
         let ray = Ray::new([-5.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0);
         // Child 1 is hit but is not there: its pointer is what "none" is.
-        assert_eq!(intersect(&node, 5, &ray, true), [8, NONE, NONE, NONE]);
+        // Box 2's NaN minimum x leaves that plane open (measured on RDNA2):
+        // it is entered at once and sorts first; box 3, all NaN, is missed.
+        assert_eq!(intersect(&node, 5, &ray, true), [24, NONE, 8, NONE]);
     }
 
     #[test]
@@ -511,7 +710,7 @@ pub(crate) mod tests {
     /// The hit a result describes: distance, I, J, front face.
     fn hit(r: [u32; 4]) -> Option<(f32, f32, f32, bool)> {
         let [t, det, i, j] = r.map(f32::from_bits);
-        (t != f32::INFINITY).then(|| (t / det, i / det, j / det, det > 0.0))
+        (!t.is_infinite()).then(|| (t / det, i / det, j / det, det > 0.0))
     }
 
     /// Clockwise seen from the origin looking down +z in a left-handed
@@ -543,26 +742,34 @@ pub(crate) mod tests {
     #[test]
     fn a_triangle_is_missed_beside_behind_and_edge_on() {
         let node = triangles(&TRIANGLE, 9);
-        let miss = MISS.map(f32::to_bits);
+        // A miss keeps the plane's denominator and weights, and has an
+        // infinite word 0 of the denominator's sign (measured on RDNA2).
+        let missed = |r: [u32; 4]| hit(r).is_none();
         // Beside it.
         let ray = Ray::new([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
+        let r = intersect(&node, 0, &ray, true);
+        assert!(missed(r));
+        assert_eq!(r[0], 0x7f80_0000 | r[1] & 0x8000_0000);
         // It lies behind the origin.
         let ray = Ray::new([0.0, 0.0, 6.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
+        assert!(missed(intersect(&node, 0, &ray, true)));
         // In its plane.
         let ray = Ray::new([-5.0, 0.0, 5.0], [1.0, 0.0, 0.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
-        // A triangle with no area.
+        assert!(missed(intersect(&node, 0, &ray, true)));
+        // A triangle with no area: a denominator of +0 and word 0 +inf.
         let flat = triangles(&[[0.0, 0.0, 5.0], [1.0, 1.0, 5.0], [2.0, 2.0, 5.0]], 9);
         let ray = Ray::new([1.0, 1.0, 0.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&flat, 0, &ray, true), miss);
-        // A vertex that is not a number, a direction of zero.
+        assert_eq!(intersect(&flat, 0, &ray, true)[..2], [0x7f80_0000, 0]);
+        // A vertex that is not a number; a direction of zero.
         let nan = triangles(&[[f32::NAN, 2.0, 5.0], TRIANGLE[1], TRIANGLE[2]], 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&nan, 0, &ray, true), miss);
+        assert!(missed(intersect(&nan, 0, &ray, true)));
         let still = Ray::new([0.0; 3], [0.0; 3], 100.0);
-        assert_eq!(intersect(&node, 0, &still, true), miss);
+        assert!(missed(intersect(&node, 0, &still, true)));
+        // A ray with a NaN in it is not tested: the words of no triangle.
+        let mut odd = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+        odd.inverse[0] = f32::NAN;
+        assert_eq!(intersect(&node, 0, &odd, true), MISS);
         // The extent is the program's to test: a far triangle is a hit.
         let short = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 1.0);
         assert!(hit(intersect(&node, 0, &short, true)).is_some());
@@ -603,23 +810,25 @@ pub(crate) mod tests {
 
     #[test]
     fn the_id_dword_says_which_vertices_the_weights_belong_to() {
-        // What the title's builder does with an input triangle (a, b, c)
-        // and an id byte: a at the vertex neither field names, b at I's,
-        // c at J's.
-        let [a, b, c] = TRIANGLE;
+        // Bits 1:0 of the triangle's byte name the vertex whose weight comes
+        // first, bits 3:2 the second (3 reads vertex 0's); the vertices stay
+        // in the node's order (measured on RDNA2).
         let ray = Ray::new([0.5, -0.25, 0.0], [0.0, 0.0, 1.0], 100.0);
-        let plain = intersect(&triangles(&[a, b, c], 9), 0, &ray, true);
-        for (i, j) in [(1u32, 2u32), (2, 0), (0, 1), (2, 1), (0, 2), (1, 0)] {
-            let mut stored = [[0f32; 3]; 3];
-            stored[(3 - i - j) as usize] = a;
-            stored[i as usize] = b;
-            stored[j as usize] = c;
-            let node = triangles(&stored, i | j << 2);
-            assert_eq!(intersect(&node, 0, &ray, true), plain, "I {i} J {j}");
+        let all = |id: u32| intersect(&triangles(&TRIANGLE, id), 0, &ray, true);
+        let plain = all(9);
+        // The weights of vertices 0, 1, 2 over the plain result's denominator.
+        let det = f32::from_bits(plain[1]);
+        let w0 = (det - f32::from_bits(plain[2]) - f32::from_bits(plain[3])).to_bits();
+        let weights = [w0, plain[2], plain[3], w0];
+        for i in 0..4u32 {
+            for j in 0..4u32 {
+                let r = all(i | j << 2);
+                assert_eq!(r[..2], plain[..2], "I {i} J {j}");
+                assert_eq!([r[2], r[3]], [weights[i as usize], weights[j as usize]], "I {i} J {j}");
+            }
         }
         // The higher bits of the byte (opaque and the like) change nothing.
-        let node = triangles(&[a, b, c], 9 | 0x80);
-        assert_eq!(intersect(&node, 0, &ray, true), plain);
+        assert_eq!(all(9 | 0xf0), plain);
     }
 
     #[test]
@@ -654,7 +863,7 @@ pub(crate) mod tests {
         let node = triangles(&TRIANGLE, 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
         for k in [6, 7] {
-            assert_eq!(intersect(&node, k, &ray, true), MISS.map(f32::to_bits));
+            assert_eq!(intersect(&node, k, &ray, true), MISS);
         }
     }
 
@@ -677,7 +886,7 @@ pub(crate) mod tests {
             r
         };
         let ray = Ray::new([0.25, -0.5, 0.0], [0.0625, 0.125, 1.0], 100.0);
-        let base = hit(triangle(&TRIANGLE, &ray).map(f32::to_bits)).expect("a hit");
+        let base = hit(triangle(&TRIANGLE, 9, &ray)).expect("a hit");
         for axis in 0..3 {
             for flip in [false, true] {
                 let p = TRIANGLE.map(|v| turn(v, axis, flip));
@@ -686,7 +895,7 @@ pub(crate) mod tests {
                     turn(ray.direction, axis, flip),
                     100.0,
                 );
-                let h = hit(triangle(&p, &r).map(f32::to_bits)).expect("a hit");
+                let h = hit(triangle(&p, 9, &r)).expect("a hit");
                 assert!((h.0 - base.0).abs() < 1e-5, "{axis} {flip}: {h:?} {base:?}");
                 assert!((h.1 - base.1).abs() < 1e-5 && (h.2 - base.2).abs() < 1e-5);
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");

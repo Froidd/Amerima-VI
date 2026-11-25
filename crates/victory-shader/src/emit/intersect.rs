@@ -6,7 +6,12 @@
 //! the code made here does the same float operations in the same order
 //! (DXIL float operations carry no fast-math flags, so the host may not
 //! reorder or fuse them), and the tests in `intersect_tests.rs` run it on
-//! the card against the reference.
+//! the card against the reference, the nodes and rays measured on RDNA2
+//! among them. The box test's subtractions and products round toward zero
+//! on the hardware: each is made rounded to nearest and stepped back one
+//! unit where that went away from zero, which TwoSum tells for the
+//! difference and the exact 48-bit product of the significands for the
+//! product.
 //!
 //! The title's nodes are in title memory, named by address: they are read
 //! through the host's copies of title memory ([`Lower::memory`]), one look
@@ -199,7 +204,7 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let other = bvh::MISS.map(|w| self.s.m.i32(w));
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -313,6 +318,116 @@ impl<'a> Lower<'a> {
         self.split64(a)
     }
 
+    /// `a - b` rounded toward zero ([`bvh::sub_toward_zero`]).
+    fn sub_toward_zero(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let r = self.s.m.bin(c, Bin::Sub, a, b);
+        let bb = self.s.m.bin(c, Bin::Sub, r, a);
+        let t1 = self.s.m.bin(c, Bin::Sub, r, bb);
+        let t2 = self.s.m.bin(c, Bin::Sub, a, t1);
+        let t3 = self.s.m.bin(c, Bin::Add, b, bb);
+        let e = self.s.m.bin(c, Bin::Sub, t2, t3);
+        let away = self.rounded_away(r, e);
+        self.toward_zero(r, a, b, away)
+    }
+
+    /// Whether `r` lies farther from zero than `r + e` (opposite signs).
+    fn rounded_away(&mut self, r: V, e: V) -> V {
+        let c = self.cur;
+        let fzero = self.s.m.f32(0);
+        let (rp, rn) = (
+            self.s.m.cmp(c, pred::OGT, r, fzero),
+            self.s.m.cmp(c, pred::OLT, r, fzero),
+        );
+        let (ep, en) = (
+            self.s.m.cmp(c, pred::OGT, e, fzero),
+            self.s.m.cmp(c, pred::OLT, e, fzero),
+        );
+        let a1 = self.s.m.bin(c, Bin::And, rp, en);
+        let a2 = self.s.m.bin(c, Bin::And, rn, ep);
+        self.s.m.bin(c, Bin::Or, a1, a2)
+    }
+
+    /// `r` (the result of an operation on `a` and `b` rounded to nearest)
+    /// one step toward zero where it was rounded `away`, or where it
+    /// overflowed to infinity from finite operands (the largest float).
+    fn toward_zero(&mut self, r: V, a: V, b: V, away: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (abs, inf) = (k(self, 0x7fff_ffff), k(self, 0x7f80_0000));
+        let bits = [r, a, b].map(|x| {
+            let x = self.as_int(x);
+            self.s.m.bin(c, Bin::And, x, abs)
+        });
+        let r_inf = self.s.m.cmp(c, pred::EQ, bits[0], inf);
+        let a_finite = self.s.m.cmp(c, pred::IULT, bits[1], inf);
+        let b_finite = self.s.m.cmp(c, pred::IULT, bits[2], inf);
+        let over = self.s.m.bin(c, Bin::And, r_inf, a_finite);
+        let over = self.s.m.bin(c, Bin::And, over, b_finite);
+        let step = self.s.m.bin(c, Bin::Or, away, over);
+        let rb = self.as_int(r);
+        let one = k(self, 1);
+        let back = self.s.m.bin(c, Bin::Sub, rb, one);
+        let out = self.s.m.select(c, step, back, rb);
+        self.as_float(out)
+    }
+
+    /// `a * b` rounded toward zero ([`bvh::mul_toward_zero`]): whether the
+    /// product rounded to nearest went away from zero is read off the
+    /// exact 48-bit product of the two significands.
+    fn mul_toward_zero(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let r = self.s.m.bin(c, Bin::Mul, a, b);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k23, kff, mantissa, implicit) = (
+            k(self, 23),
+            k(self, 0xff),
+            k(self, 0x7f_ffff),
+            k(self, 0x80_0000),
+        );
+        let normal = |l: &mut Self, x: V| {
+            let bits = l.as_int(x);
+            let e = l.s.m.bin(c, Bin::LShr, bits, k23);
+            let e = l.s.m.bin(c, Bin::And, e, kff);
+            let z = l.s.m.i32(0);
+            let not_zero = l.s.m.cmp(c, pred::NE, e, z);
+            let not_max = l.s.m.cmp(c, pred::NE, e, kff);
+            l.s.m.bin(c, Bin::And, not_zero, not_max)
+        };
+        let (na, nb, nr) = (normal(self, a), normal(self, b), normal(self, r));
+        let i64t = self.s.m.int(64);
+        self.s.flags |= flags::INT64;
+        let significand = |l: &mut Self, x: V| {
+            let bits = l.as_int(x);
+            let m = l.s.m.bin(c, Bin::And, bits, mantissa);
+            let m = l.s.m.bin(c, Bin::Or, m, implicit);
+            l.s.m.cast(c, super::Cast::ZExt, m, i64t)
+        };
+        let (ma, mb) = (significand(self, a), significand(self, b));
+        let p = self.s.m.bin(c, Bin::Mul, ma, mb);
+        let q = |l: &mut Self, v: i64| l.s.m.int_const(i64t, v);
+        let (k47, k24, k23w, one) = (q(self, 47), q(self, 24), q(self, 23), q(self, 1));
+        let top = self.s.m.bin(c, Bin::LShr, p, k47);
+        let zero64 = q(self, 0);
+        let wide = self.s.m.cmp(c, pred::NE, top, zero64);
+        let drop = self.s.m.select(c, wide, k24, k23w);
+        let kept = self.s.m.bin(c, Bin::LShr, p, drop);
+        let unit = self.s.m.bin(c, Bin::Shl, one, drop);
+        let low = self.s.m.bin(c, Bin::Sub, unit, one);
+        let rest = self.s.m.bin(c, Bin::And, p, low);
+        let half = self.s.m.bin(c, Bin::LShr, unit, one);
+        let above = self.s.m.cmp(c, pred::IUGT, rest, half);
+        let tie = self.s.m.cmp(c, pred::EQ, rest, half);
+        let odd = self.s.m.bin(c, Bin::And, kept, one);
+        let odd = self.s.m.cmp(c, pred::NE, odd, zero64);
+        let even_up = self.s.m.bin(c, Bin::And, tie, odd);
+        let up = self.s.m.bin(c, Bin::Or, above, even_up);
+        let normals = self.s.m.bin(c, Bin::And, na, nb);
+        let normals = self.s.m.bin(c, Bin::And, normals, nr);
+        let away = self.s.m.bin(c, Bin::And, normals, up);
+        self.toward_zero(r, a, b, away)
+    }
+
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
@@ -362,56 +477,46 @@ impl<'a> Lower<'a> {
                 .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
             coords.push(phi);
         }
-        // The inverse direction held finite ([`bvh::boxes`]).
-        let (most, least) = (
-            self.s.m.f32(f32::MAX.to_bits()),
-            self.s.m.f32((-f32::MAX).to_bits()),
-        );
-        let inverse = ray.inverse.map(|x| {
-            let x = self.binary(35, x, least);
-            self.binary(36, x, most)
-        });
         let c = join;
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        // The near plane by the sign of the inverse direction as given.
+        let forward = ray.inverse.map(|x| self.s.m.cmp(c, pred::OGE, x, fzero));
         let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
+        let mut keys = [infinity; 4];
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
-                near[a] = self.binary(36, low, high);
-                far[a] = self.binary(35, low, high);
+                let low = self.sub_toward_zero(bx[a], ray.origin[a]);
+                let low = self.mul_toward_zero(low, ray.inverse[a]);
+                let high = self.sub_toward_zero(bx[3 + a], ray.origin[a]);
+                let high = self.mul_toward_zero(high, ray.inverse[a]);
+                near[a] = self.s.m.select(c, forward[a], low, high);
+                far[a] = self.s.m.select(c, forward[a], high, low);
             }
+            // FMax and FMin skip a NaN; three NaN are a miss (ordered
+            // compares below).
             let enter = self.binary(35, near[0], near[1]);
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
-            // Ordered compares: a NaN anywhere is a miss.
-            let through = self.s.m.cmp(c, pred::OGE, leave, from);
+            let key = self.binary(35, enter, fzero);
+            let through = self.s.m.cmp(c, pred::OGE, leave, key);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-            let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
             ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            keys[n] = self.s.m.select(c, hit, key, infinity);
         }
         if sort {
-            for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-                let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
-                let (da, db) = (distances[a], distances[b]);
-                distances[a] = self.s.m.select(c, swap, db, da);
-                distances[b] = self.s.m.select(c, swap, da, db);
+            for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                let swap = self.s.m.cmp(c, pred::OLT, keys[b], keys[a]);
+                let (ka, kb) = (keys[a], keys[b]);
+                keys[a] = self.s.m.select(c, swap, kb, ka);
+                keys[b] = self.s.m.select(c, swap, ka, kb);
                 let (ia, ib) = (ids[a], ids[b]);
                 ids[a] = self.s.m.select(c, swap, ib, ia);
                 ids[b] = self.s.m.select(c, swap, ia, ib);
@@ -425,18 +530,14 @@ impl<'a> Lower<'a> {
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The triangle's byte of the dword at byte 60: which of its
-        // vertices barycentric I and J weigh.
+        // The triangle's id byte ([`bvh::id_byte`]).
         let id = self.bvh_node_words(at, None, 60, 1)[0];
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
-        let i = self.s.m.bin(c, Bin::And, id, k3);
-        let j = self.s.m.bin(c, Bin::LShr, id, k2);
-        let j = self.s.m.bin(c, Bin::And, j, k3);
-        let first = self.s.m.bin(c, Bin::Sub, k3, i);
-        let first = self.s.m.bin(c, Bin::Sub, first, j);
-        let first = self.s.m.bin(c, Bin::And, first, k3);
+        let first = self.s.m.bin(c, Bin::And, id, k3);
+        let second = self.s.m.bin(c, Bin::LShr, id, k2);
+        let second = self.s.m.bin(c, Bin::And, second, k3);
         // The node's vertices the triangle is made of, four bits each.
         let (k0, k1) = (k(self, 0), k(self, 1));
         let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
@@ -449,7 +550,7 @@ impl<'a> Lower<'a> {
         let map = self.s.m.select(c, is1, maps[1], map);
         let map = self.s.m.select(c, is0, maps[0], map);
         let mut p = Vec::with_capacity(3);
-        for n in [first, i, j] {
+        for n in [k0, k1, k2] {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
@@ -464,8 +565,8 @@ impl<'a> Lower<'a> {
                 .collect();
             p.push([r[0], r[1], r[2]]);
         }
-        // The ray's largest axis z, and x and y after it in an order that
-        // keeps the winding.
+        // The ray's largest axis z (ties x, y, z), and x and y after it in
+        // an order that keeps the winding.
         let fzero = self.s.m.f32(0);
         let size = ray.direction.map(|d| self.unary(6, d));
         let xy = self.s.m.cmp(c, pred::OGE, size[0], size[1]);
@@ -493,18 +594,24 @@ impl<'a> Lower<'a> {
             ]
         };
         let d = axes(self, ray.direction);
-        let sz = pick(self, ray.inverse, 0);
-        let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
-        let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let (one, minus_one) = (
+            self.s.m.f32(1f32.to_bits()),
+            self.s.m.f32((-1f32).to_bits()),
+        );
+        let sign = self.s.m.select(c, backwards, minus_one, one);
+        let size_z = self.unary(6, dz);
+        let sx = self.s.m.bin(c, Bin::Mul, sign, d[0]);
+        let sy = self.s.m.bin(c, Bin::Mul, sign, d[1]);
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
-            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
-            let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
-            sheared.push((x, y, z));
+            let x = self.s.m.bin(c, Bin::Mul, r[0], size_z);
+            let x2 = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+            let x = self.s.m.bin(c, Bin::Sub, x, x2);
+            let y = self.s.m.bin(c, Bin::Mul, r[1], size_z);
+            let y2 = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+            let y = self.s.m.bin(c, Bin::Sub, y, y2);
+            sheared.push((x, y, r[2]));
         }
         let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = sheared[..] else {
             unreachable!()
@@ -518,17 +625,6 @@ impl<'a> Lower<'a> {
         let u = cross(self, cx, by, cy, bx);
         let v = cross(self, ax, cy, ay, cx);
         let w = cross(self, bx, ay, by, ax);
-        let any = |l: &mut Self, p: u8| {
-            let a = l.s.m.cmp(c, p, u, fzero);
-            let b = l.s.m.cmp(c, p, v, fzero);
-            let d = l.s.m.cmp(c, p, w, fzero);
-            let a = l.s.m.bin(c, Bin::Or, a, b);
-            l.s.m.bin(c, Bin::Or, a, d)
-        };
-        let behind = any(self, pred::OLT);
-        let before = any(self, pred::OGT);
-        let outside = self.s.m.bin(c, Bin::And, behind, before);
-        let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
         let t = self.s.m.bin(c, Bin::Mul, u, az);
@@ -536,22 +632,78 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(c, Bin::Add, t, t2);
         let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
         let t = self.s.m.bin(c, Bin::Add, t, t2);
-        // The distance is not negative: the numerator has the
-        // denominator's sign (or is 0). Ordered compares: a denominator
-        // of 0 or a NaN is a miss.
-        let front = self.s.m.cmp(c, pred::OGT, det, fzero);
-        let front_ahead = self.s.m.cmp(c, pred::OGE, t, fzero);
-        let front = self.s.m.bin(c, Bin::And, front, front_ahead);
-        let back = self.s.m.cmp(c, pred::OLT, det, fzero);
-        let back_ahead = self.s.m.cmp(c, pred::OLE, t, fzero);
-        let back = self.s.m.bin(c, Bin::And, back, back_ahead);
-        let ahead = self.s.m.bin(c, Bin::Or, front, back);
-        let hit = self.s.m.bin(c, Bin::And, inside, ahead);
-        let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
-        let out = [t, det, v, w];
-        std::array::from_fn(|n| {
-            let f = self.s.m.select(c, hit, out[n], miss[n]);
-            self.as_int(f)
-        })
+        let t = self.s.m.bin(c, Bin::Mul, sign, t);
+        let positive = self.s.m.cmp(c, pred::OGT, det, fzero);
+        let negative = self.s.m.cmp(c, pred::OLT, det, fzero);
+        let sd = self.s.m.select(c, positive, one, minus_one);
+        let sdz = self.s.m.bin(c, Bin::Mul, sign, sd);
+        // An edge function of 0 is inside where its edge, P to Q, passes
+        // the tie rule ([`bvh::triangle`]).
+        let inside = |l: &mut Self, e: V, p: (V, V), q: (V, V)| {
+            let tx = l.s.m.bin(c, Bin::Sub, q.0, p.0);
+            let ty = l.s.m.bin(c, Bin::Sub, q.1, p.1);
+            let (tx, ty) = (
+                l.s.m.select(c, backwards, ty, tx),
+                l.s.m.select(c, backwards, tx, ty),
+            );
+            let along = l.s.m.bin(c, Bin::Mul, sd, tx);
+            let along = l.s.m.cmp(c, pred::OGT, along, fzero);
+            let across = l.s.m.bin(c, Bin::Mul, sdz, ty);
+            let across = l.s.m.cmp(c, pred::OGT, across, fzero);
+            let flat = l.s.m.cmp(c, pred::OEQ, ty, fzero);
+            let tie = l.s.m.select(c, flat, along, across);
+            let signed = l.s.m.bin(c, Bin::Mul, sd, e);
+            let signed = l.s.m.cmp(c, pred::OGT, signed, fzero);
+            let zero = l.s.m.cmp(c, pred::OEQ, e, fzero);
+            l.s.m.select(c, zero, tie, signed)
+        };
+        let (a2, b2, c2) = ((ax, ay), (bx, by), (cx, cy));
+        let in_u = inside(self, u, b2, c2);
+        let in_v = inside(self, v, c2, a2);
+        let in_w = inside(self, w, a2, b2);
+        let ahead = self.s.m.bin(c, Bin::Mul, sd, t);
+        let ahead = self.s.m.cmp(c, pred::OGE, ahead, fzero);
+        let hit = self.s.m.bin(c, Bin::Or, positive, negative);
+        let hit = [in_u, in_v, in_w, ahead]
+            .into_iter()
+            .fold(hit, |h, x| self.s.m.bin(c, Bin::And, h, x));
+        // The weights the id byte names first and second.
+        let weight = |l: &mut Self, n: V| {
+            let is1 = l.s.m.cmp(c, pred::EQ, n, k1);
+            let is2 = l.s.m.cmp(c, pred::EQ, n, k2);
+            let x = l.s.m.select(c, is1, v, u);
+            l.s.m.select(c, is2, w, x)
+        };
+        let (wi, wj) = (weight(self, first), weight(self, second));
+        // Zeros as +0, NaNs as 0xffc0_0000, chosen in integer arithmetic.
+        let (nan, abs) = (k(self, 0xffc0_0000), k(self, 0x7fff_ffff));
+        let (infinity, sign_bit) = (k(self, 0x7f80_0000), k(self, 0x8000_0000));
+        let word = |l: &mut Self, x: V| {
+            let bits = l.as_int(x);
+            let magnitude = l.s.m.bin(c, Bin::And, bits, abs);
+            let is_nan = l.s.m.cmp(c, pred::IUGT, magnitude, infinity);
+            let is_zero = l.s.m.cmp(c, pred::EQ, magnitude, k0);
+            let bits = l.s.m.select(c, is_zero, k0, bits);
+            l.s.m.select(c, is_nan, nan, bits)
+        };
+        let scaled = [det, wi, wj].map(|x| self.s.m.bin(c, Bin::Mul, size_z, x));
+        let mut out = [t, scaled[0], scaled[1], scaled[2]].map(|x| word(self, x));
+        let det_sign = self.s.m.bin(c, Bin::And, out[1], sign_bit);
+        let missed = self.s.m.bin(c, Bin::Or, det_sign, infinity);
+        out[0] = self.s.m.select(c, hit, out[0], missed);
+        // A ray with a NaN in it or an infinite origin is not tested.
+        let mut untested = self.is_nan_f32(ray.extent);
+        for x in ray.direction.into_iter().chain(ray.inverse) {
+            let n = self.is_nan_f32(x);
+            untested = self.s.m.bin(c, Bin::Or, untested, n);
+        }
+        for x in ray.origin {
+            let bits = self.as_int(x);
+            let magnitude = self.s.m.bin(c, Bin::And, bits, abs);
+            let n = self.s.m.cmp(c, pred::IUGE, magnitude, infinity);
+            untested = self.s.m.bin(c, Bin::Or, untested, n);
+        }
+        let miss = bvh::MISS.map(|w| self.s.m.i32(w));
+        std::array::from_fn(|n| self.s.m.select(c, untested, miss[n], out[n]))
     }
 }
