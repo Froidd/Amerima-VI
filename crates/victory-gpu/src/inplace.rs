@@ -338,6 +338,85 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     }
     // Not under the views' lock: the guards look the views up under theirs.
     crate::watch::view_mapped(at, len);
+    crate::memory::views_changed(at, len);
+}
+
+/// The address in the longest view of the same section that shows the byte
+/// `at` shows: `at` itself if no longer view shows it, None for memory that
+/// is no view the runtime told us of. The title maps all of its physical
+/// pages once as one view (6 GiB) and the same pages again, one or a few at
+/// a time, in some 130,000 views of its own heaps: through this one address
+/// per byte, title memory by address (`crate::memory`) needs a copy of the
+/// long view only, not of each small one.
+pub(crate) fn canonical(at: usize) -> Option<usize> {
+    canonical_in(&views(), at)
+}
+
+fn canonical_in(v: &Views, at: usize) -> Option<usize> {
+    let (&base, &(_, section, offset)) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)?;
+    let from = offset + (at - base) as u64;
+    // Longest first: the first class that has a view holding the byte has
+    // the longest such views.
+    for class in (0..CLASSES).rev().filter(|&c| v.classes[c] > 0) {
+        let reach = (2u64 << class) * K64 as u64;
+        let first = (class as u32, section, from.saturating_sub(reach - 1), 0);
+        let last = (class as u32, section, from + 1, 0);
+        let best = v
+            .shown
+            .range(first..last)
+            .filter(|(key, bytes)| key.2 <= from && from < key.2 + **bytes as u64)
+            .max_by_key(|(key, bytes)| (**bytes, std::cmp::Reverse(key.3)));
+        if let Some((key, _)) = best {
+            return Some(key.3 + (from - key.2) as usize);
+        }
+    }
+    Some(at)
+}
+
+/// What the byte at `at` is, if a view the runtime told us of holds it: the
+/// section (its handle), the byte's offset in it, the section's bytes, and
+/// whether the section was made committed (only such a section can be
+/// opened as a heap).
+pub(crate) fn shown_at(at: usize) -> Option<(usize, u64, u64, bool)> {
+    let v = views();
+    let (&base, &(_, section, offset)) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at)?;
+    let &(_, bytes, committed) = v.sections.iter().find(|s| s.0 == section)?;
+    Some((section, offset + (at - base) as u64, bytes, committed))
+}
+
+/// Whether title memory by address reads and writes the page pool in place
+/// (`crate::memory`): the runtime then makes the pool's section committed
+/// (`xmem`), which the host can open as a heap, and the pages of every view
+/// of it reach the section through buffers placed in that heap, not through
+/// host copies. `VICTORY_MEMORY_POOL=1` on, `=0` off; unset, on with the
+/// structure builder (`VICTORY_BVH_BUILDER=1`) unless it is quarantined
+/// (`VICTORY_BVH_QUARANTINE=1`): in place the builder's stores land in title
+/// memory, which the quarantine is there to prevent.
+///
+/// What it costs and allows, measured on this PC's card
+/// (`card_probe_says_what_the_driver_takes`): the section made committed is
+/// charged whole when it is made, as the reserved one is once the title maps
+/// its pages in its one long view (it maps all of them at once); opening it
+/// makes its pages resident (64 MB: 14 ms, the working set up by as much);
+/// views of it may be unmapped, mapped again or made read-only while the heap
+/// stands (what the runtime and the guards do), and the card's writes show
+/// through every view. The card copies out of such a heap at about half the
+/// speed of a host copy of today's kind (64 MB in 4.2 ms against 2.1 ms).
+pub fn pool_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_POOL").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+                && std::env::var_os("VICTORY_BVH_QUARANTINE").is_none_or(|v| v != "1")
+        }
+    })
+}
+
+/// Every view the runtime told us of (address, bytes).
+pub(crate) fn all_views() -> Vec<(usize, usize)> {
+    views().views.iter().map(|(&at, view)| (at, view.0)).collect()
 }
 
 /// The other title addresses that show the bytes `[at, at + len)` shows
@@ -383,10 +462,19 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    let mut reach: Option<(usize, usize)> = None;
     for base in gone {
         if let Some(view) = v.views.remove(&base) {
+            let (from, to) = reach.unwrap_or((base, base + view.0));
+            reach = Some((from.min(base), to.max(base + view.0)));
             v.forget(base, view);
         }
+    }
+    drop(v);
+    // Title memory by address points pages of these views at the long
+    // view's copy: no longer.
+    if let Some((from, to)) = reach {
+        crate::memory::views_changed(from, to - from);
     }
 }
 
@@ -1176,6 +1264,35 @@ mod tests {
         assert_eq!(aliases(other + 8 * K64, K64), []);
     }
 
+    /// Each byte of a section has one address for title memory by address:
+    /// in the longest view that shows it, whatever view it is asked from.
+    #[test]
+    fn a_byte_is_named_by_the_longest_view_that_shows_it() {
+        let mut v = Views { views: BTreeMap::new(), sections: Vec::new(), shown: BTreeMap::new(), classes: [0; CLASSES] };
+        let (whole, small, part, other) = (0x1_0000_0000usize, 0x2_0000_0000usize, 0x3_0000_0000usize, 0x4_0000_0000usize);
+        let add = |v: &mut Views, at: usize, view: (usize, usize, u64)| {
+            v.views.insert(at, view);
+            v.index(at, view);
+        };
+        // Section 7: 300 pages at `whole`; its page 150 again at `small`,
+        // its pages 10-41 at `part`; section 8 only at `other`.
+        add(&mut v, whole, (300 * K64, 7, 0));
+        add(&mut v, small, (K64, 7, 150 * K64 as u64));
+        add(&mut v, part, (32 * K64, 7, 10 * K64 as u64));
+        add(&mut v, other, (2 * K64, 8, 150 * K64 as u64));
+        assert_eq!(canonical_in(&v, small + 0x123), Some(whole + 150 * K64 + 0x123));
+        assert_eq!(canonical_in(&v, part + 5 * K64 + 8), Some(whole + 15 * K64 + 8));
+        assert_eq!(canonical_in(&v, whole + 15 * K64), Some(whole + 15 * K64), "the long view is its own");
+        assert_eq!(canonical_in(&v, other + K64), Some(other + K64), "shown once");
+        assert_eq!(canonical_in(&v, 0x5_0000_0000), None, "no view");
+        assert_eq!(canonical_in(&v, small + K64), None, "past the small view");
+        // Without the long view the next longest names the bytes it shows.
+        v.forget(whole, (300 * K64, 7, 0));
+        v.views.remove(&whole);
+        assert_eq!(canonical_in(&v, small), Some(small));
+        assert_eq!(canonical_in(&v, part + K64), Some(part + K64));
+    }
+
     /// Only private memory committed whole, read-write, is taken for a part.
     #[test]
     fn only_private_memory_committed_whole_is_a_part() {
@@ -1232,6 +1349,27 @@ mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    /// The probe on the PC's own card (`cargo test -p victory-gpu --lib
+    /// card_probe -- --ignored --nocapture`): what the card's driver makes
+    /// of the openings, without a title run. Ignored by default: it needs a
+    /// card and prints rather than asserts what the driver may refuse.
+    #[test]
+    #[ignore]
+    fn card_probe_says_what_the_driver_takes() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no card");
+            return;
+        }
+        let Some(device) = device else { return };
+        let probe = probe(&device, &|| None, 64);
+        for line in &probe.lines {
+            eprintln!("card probe: {line}");
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that
