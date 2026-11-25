@@ -795,7 +795,7 @@ fn log_memory() {
     );
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
-         host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
+         host copies the host renders to or writes: {} alive {:.0} MB ({:.0} MB of title memory, overlaps once); host copies the title \
          fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
          {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
          room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
@@ -804,6 +804,7 @@ fn log_memory() {
         mb(census[3]),
         census[0],
         mb(census[1]),
+        mb(census[10]),
         census[4],
         mb(census[5]),
         census[6],

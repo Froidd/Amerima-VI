@@ -1881,11 +1881,14 @@ pub(crate) fn targets_census() -> [u64; 12] {
 /// of those a descriptor slot still shows (the card holds a texture the
 /// title has given up for as long as a slot shows it). The last two are
 /// estimates from every 16th such texture: asking Windows about the memory
-/// of all 16,000 takes too long.
+/// of all 16,000 takes too long. Last, the bytes of title memory the
+/// textures the host renders to or writes cover, overlaps counted once:
+/// what the host would need if it placed them where the title does.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn census() -> [u64; 10] {
+pub(crate) fn census() -> [u64; 11] {
     const EVERY: u64 = 16;
-    let mut count = [0u64; 10];
+    let mut count = [0u64; 11];
+    let mut targets = Vec::new();
     let mut placed_filled = 0u64;
     let all = textures();
     for &at in all.iter() {
@@ -1895,6 +1898,10 @@ pub(crate) fn census() -> [u64; 10] {
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
+                if !host.filled {
+                    let start = r.data() as u64;
+                    targets.push((start, start + footprint(&r.desc).map_or(0, |f| f.size)));
+                }
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -1919,6 +1926,12 @@ pub(crate) fn census() -> [u64; 10] {
                 count[3] += footprint(&r.desc).map_or(0, |f| f.size);
             }
         }
+    }
+    targets.sort_unstable();
+    let mut end = 0;
+    for (start, stop) in targets {
+        count[10] += stop.saturating_sub(start.max(end));
+        end = end.max(stop);
     }
     count
 }
