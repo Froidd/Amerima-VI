@@ -22,12 +22,98 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    /// BLAKE3 of the title-code patches applied ([`PreparedImage::patch`]),
+    /// if any. Part of the copy's file name, so a copy with patches and the
+    /// plain one never stand in for each other in the images folder.
+    pub patched: Option<blake3::Hash>,
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// File name for the prepared copy, unique per original build and per
+    /// set of title-code patches.
     pub fn file_name(&self) -> String {
-        format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16])
+        let build = &self.original_hash.to_hex()[..16];
+        match &self.patched {
+            None => format!("victory-image-{build}.dll"),
+            Some(p) => format!("victory-image-{build}-p{}.dll", &p.to_hex()[..8]),
+        }
+    }
+
+    /// Changes title code in the copy: each patch is (RVA, the bytes that
+    /// must be there, the bytes to write in their place). Every expected
+    /// run is checked before anything is written, so a set made for another
+    /// build of the title changes nothing and is an error. A run must lie
+    /// within one section's file-backed bytes, and old and new must have the
+    /// same, non-zero length. Patches of one set must not overlap (each is
+    /// checked against the original bytes).
+    pub fn patch(&mut self, patches: &[(u32, Vec<u8>, Vec<u8>)]) -> Result<(), PrepareError> {
+        let mut at: Vec<(usize, usize)> = Vec::with_capacity(patches.len());
+        for (rva, old, new) in patches {
+            if old.len() != new.len() || new.is_empty() {
+                return Err(PrepareError::Patch(
+                    "a title patch's old and new bytes differ in length",
+                ));
+            }
+            let len = new.len();
+            let offset = self
+                .info
+                .rva_to_file_offset(*rva)
+                .ok_or(PrepareError::Patch(
+                    "a title patch's RVA is not file-backed",
+                ))? as usize;
+            // The whole run within the file-backed bytes of its section.
+            let inside = self.info.sections.iter().any(|s| {
+                let backed = match s.virtual_size {
+                    0 => s.file_size,
+                    vs => vs.min(s.file_size),
+                };
+                *rva >= s.rva
+                    && u64::from(*rva) + len as u64 <= u64::from(s.rva) + u64::from(backed)
+            });
+            if !inside {
+                return Err(PrepareError::Patch(
+                    "a title patch runs past its section's file-backed bytes",
+                ));
+            }
+            if self.bytes.get(offset..offset + len) != Some(old.as_slice()) {
+                return Err(PrepareError::Patch(
+                    "a title patch's expected bytes are not there (another build?)",
+                ));
+            }
+            if at.iter().any(|&(o, l)| offset < o + l && o < offset + len) {
+                return Err(PrepareError::Patch("two title patches overlap"));
+            }
+            at.push((offset, len));
+        }
+        // A base relocation inside a patch would add the load delta to our
+        // code when the copy is mapped away from its preferred base.
+        if !patches.is_empty() {
+            let relocated = dir64_relocations(&self.bytes, &self.info);
+            for (rva, _, new) in patches {
+                let end = u64::from(*rva) + new.len() as u64;
+                if relocated.iter().any(|&(_, target)| {
+                    u64::from(target) < end && u64::from(*rva) < u64::from(target) + 8
+                }) {
+                    return Err(PrepareError::Patch(
+                        "a title patch covers bytes the loader relocates",
+                    ));
+                }
+            }
+        }
+        let mut id = blake3::Hasher::new();
+        if let Some(before) = &self.patched {
+            id.update(before.as_bytes());
+        }
+        for ((rva, old, new), (offset, len)) in patches.iter().zip(at) {
+            self.bytes[offset..offset + len].copy_from_slice(new);
+            id.update(&rva.to_le_bytes());
+            id.update(old);
+            id.update(new);
+        }
+        if !patches.is_empty() {
+            self.patched = Some(id.finalize());
+        }
+        Ok(())
     }
 }
 
@@ -110,6 +196,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         info,
         bytes,
         original_hash: blake3::hash(original),
+        patched: None,
     })
 }
 
@@ -279,5 +366,78 @@ mod tests {
         let a = prepare(&original).unwrap();
         let b = prepare(&original).unwrap();
         assert_eq!(a.file_name(), b.file_name());
+    }
+
+    /// After fxceless/victory-fork#798's test of the same name, with the
+    /// checks this tree adds (section ends, overlaps, relocations).
+    #[test]
+    fn title_patches_check_before_they_write() {
+        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut prepared = prepare(&original).unwrap();
+        let plain = prepared.file_name();
+        let relocated = dir64_relocations(&prepared.bytes, &prepared.info);
+        let free = |rva: u32| !relocated.iter().any(|&(_, t)| t < rva + 4 && rva < t + 8);
+        let section = prepared.info.sections[0].clone();
+        let rva = (section.rva + 16..section.rva + 4096)
+            .find(|&r| free(r) && free(r + 8))
+            .expect("four bytes no relocation touches");
+        let at = prepared.info.rva_to_file_offset(rva).unwrap() as usize;
+        let old = prepared.bytes[at..at + 4].to_vec();
+        let new: Vec<u8> = old.iter().map(|b| !b).collect();
+        let before = prepared.bytes.clone();
+
+        // Wrong expected bytes in the second patch (another build): an
+        // error, and the first, correct one is not written either.
+        let wrong = (rva + 8, new.clone(), old.clone());
+        assert!(
+            prepared
+                .patch(&[(rva, old.clone(), new.clone()), wrong])
+                .is_err()
+        );
+        assert_eq!(prepared.bytes, before);
+        assert_eq!(prepared.file_name(), plain);
+        // Lengths that differ, an empty patch, two that overlap, one that
+        // leaves its section, one over a relocated pointer: all refused.
+        assert!(prepared.patch(&[(rva, old.clone(), vec![0])]).is_err());
+        assert!(prepared.patch(&[(rva, vec![], vec![])]).is_err());
+        let two = (rva + 2, old[2..].to_vec(), new[2..].to_vec());
+        assert!(
+            prepared
+                .patch(&[(rva, old.clone(), new.clone()), two])
+                .is_err()
+        );
+        let backed = section.virtual_size.min(section.file_size);
+        let end = section.rva + backed - 2;
+        let tail = prepared.info.rva_to_file_offset(end).unwrap() as usize;
+        let tail = prepared.bytes[tail..tail + 2].to_vec();
+        let past = [tail.clone(), vec![0, 0]].concat();
+        assert!(
+            prepared
+                .patch(&[(end, past.clone(), past.iter().map(|b| !b).collect())])
+                .is_err()
+        );
+        if let Some(&(_, target)) = relocated.first() {
+            let o = prepared.info.rva_to_file_offset(target).unwrap() as usize;
+            let old = prepared.bytes[o..o + 8].to_vec();
+            let new = old.iter().map(|b| !b).collect();
+            assert!(prepared.patch(&[(target, old, new)]).is_err());
+        }
+        assert_eq!(prepared.bytes, before);
+        assert_eq!(prepared.file_name(), plain);
+
+        prepared.patch(&[(rva, old.clone(), new.clone())]).unwrap();
+        assert_eq!(&prepared.bytes[at..at + 4], new.as_slice());
+        let patched = prepared.file_name();
+        assert_ne!(patched, plain, "a patched copy has a file name of its own");
+        assert!(patched.starts_with(plain.trim_end_matches(".dll")));
+        // The same patches on another copy give the same name; others not.
+        let mut again = prepare(&original).unwrap();
+        again.patch(&[(rva, old.clone(), new.clone())]).unwrap();
+        assert_eq!(again.file_name(), patched);
+        let mut other = prepare(&original).unwrap();
+        let half = [new[0], new[1], old[2], old[3]].to_vec();
+        other.patch(&[(rva, old, half)]).unwrap();
+        assert_ne!(other.file_name(), patched);
+        assert_ne!(other.file_name(), plain);
     }
 }

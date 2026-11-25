@@ -154,7 +154,7 @@ What each part does today and what it still needs:
 | GPU: world | Mesh pipelines, shader-written buffers, descriptor lifetimes, indirect execution (arguments clamped), pipelines made by worker threads and kept on disk | Most of the scene is still missing (untranslated shaders drop draws); frames take seconds; real queries, depth bounds, HDR and scaling are missing |
 | Shaders | Console GPU code recompiled to DXIL at first use, cached on disk. Menus: all. World: mesh 8,191 of 8,506, vertex/pixel 10,617 of 12,346, compute 1,643 of 2,539 | 64-bit image atomics, merged geometry stages, the ray-tracing builder's shaders; some compute programs need a GPU with 64-lane waves |
 | Textures | Console tiled layouts and detiling for the modes the title uses | Render-target metadata planes |
-| Series S mode | Runs through the menus to the loading screen | The world, as above |
+| Series S mode | With the known build's upscaler patch (fxceless/victory-fork#798) the world renders, lit, at 1080p (ROADMAP S-9) | The title's HUD and messages (not drawn on this profile); on an RTX 5080 its frames took the card about twice the default profile's time |
 
 ## Getting started
 
@@ -214,6 +214,14 @@ victory config
 
 Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
 info and above).
+
+Every build also reads these in `run`:
+
+| Variable | Effect |
+|----------|--------|
+| `VICTORY_CONSOLE=series-s` | the console the title sees when `--console` is not given (`series-x`, the default, or `series-s`, the smaller model: the title renders at a lower resolution with lighter settings) |
+| `VICTORY_TITLE_PATCHES=0` | leaves out the known build's code patches (today: both functions that choose the upscaler return the title's own, so a Series S does not pick FSR 4, whose frames are black here; fxceless/victory-fork#798) |
+| `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...` | more code patches, for experiments; each one's old bytes must be there or nothing is patched and the run stops |
 
 ## Debugging
 

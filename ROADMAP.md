@@ -109,6 +109,16 @@ stops only the title it started.
   (`VICTORY_DATA_DIR`); the run writes it again.
 - `VICTORY_SHADER_LOOP_LIMIT=32` for long runs: others report device
   removal without it on some cards. It is part of the shader cache key.
+- **The smaller console's profile**: `VICTORY_CONSOLE=series-s` (read by
+  `victory run` when `--console` is not given; default `series-x`). The
+  title then renders at a lower internal resolution with lighter settings.
+  It works only with the known build's code patches (`victory-game`,
+  `KNOWN_BUILDS`; the log's `title patch` lines): both functions that pick
+  the upscaler return the title's own, as on a Series X, where it would pick
+  FSR 4, whose frames are black here (fxceless/victory-fork#798).
+  `VICTORY_TITLE_PATCHES=0` leaves the patches out. The profile may ask for
+  programs a Series X run never did: precompile from its own
+  `shader-requests` after a first run.
 
 ### Shader cache
 
@@ -266,6 +276,7 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | measured (2026-11-25), stays off: with 4,096 MB allowed 2.2 GB of windows went to the card (3,109 MB of copies there in all), the card stood at 12.6 of a 14.3 GB budget, 240 MB a frame went up to it (130 before), and the 5k shots were no faster on the card (GPU 167 ms against 154 in the run before it; frame 310 against 325, under a fifth). Section 5 |
 | S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone. The fork's README reports two device losses with #220's windows on an RTX 4070 (one a page fault on the card), undiagnosed; the one known way a window serves a wrong record (fork #663: a copy into the arguments recorded after the window, run on the CPU before the list) is closed since: a recorded copy, declared shader write or deferred work ends the window |
 | S-10 | The card's time per frame, by part: what forces the ~40 submissions a frame, how busy the card is with them, and how much of it is ours | the split known; our share cut | done in part (2026-11-25): `VICTORY_SUBMIT_STATS=1` (`submits.rs`) stamps every submission (relay included) and prints per frame by origin the card busy as our copies up and their rehash / the title's lists / our compare, and the card idle before them. Relay off, 5k shots (`speed-card-r3-cnt`, `r4-cnt`): 40.5 submissions a frame (18.3 the graphics queue's, 21.2 parts of held submissions released at memory-value waits, mostly the four compute queues' one-list submissions, 1 present), the card busy 164 of the 172 ms waited; held parts that free each other now run together (`VICTORY_HELD_TOGETHER=0` back; only without the relay): 32.1. Our compare was 12 ms a frame (one thread per 64 KiB piece): a group per piece (fork #518) makes it about 3. With the relay (`speed-card-r5-cnt`, two other titles on the card during it, so only the shares count): card busy 144 ms = ours 6 (copies up 3.3, compare 2.9) + the title's lists 137. Benches on the card alone (`card_bench`): a clamp of an indirect execution 3.7 us (its state changes, not its waits), about 9 ms a frame; tables read divergently 13 ms from the upload heap against 0.2 from the card's memory, so the tables by view heap slot moved to the GPU upload heap (`VICTORY_SLOT_TABLES_CARD=0` back). Left: the title's lists themselves (per-pipeline table on the current tree not taken: no run) |
+| S-12 | **The smaller console's profile** (`VICTORY_CONSOLE=series-s`, with the upscaler patch of fxceless/victory-fork#798): the title renders at a lower resolution with lighter settings; #798 measured 72-74 ms on the card against ~125 on a Series X (RTX 3090 Ti) | measured here against the default profile on the same save | measured (2026-11-25, `speed-ss-1`, section 5): the world renders, lit, but the card's time was about **twice** the default's in the same place (160-185 ms against 56-92 at 5-6k draws) and no frame was faster; the title's own HUD and messages are missing. Open: a `VICTORY_GPU_TIMING=1` run of each profile to see which passes cost more; why no UI reaches the picture |
 
 ### Stability and tooling
 
@@ -282,7 +293,7 @@ the preparing), and the card's time (S-7, S-8, S-4).
 
 Character control and the HUD over the real picture, audio in the world,
 saves made and loaded in the world, release-build defaults, AMD and 8 GB
-cards, Series S mode.
+cards, Series S mode (the world renders since the upscaler patch; S-12).
 
 ## 5. Measurements on record
 
@@ -602,3 +613,44 @@ submissions per frame" and "guards of view memory"):
 - The title waits on no fence event and no queue waits for a fence in the
   world (the "fence waits" line stays silent): its waits are for memory
   values, which bottom-of-pipe writes behind flights meet.
+### The smaller console's profile on 2026-11-25 (S-12)
+Run `speed-ss-1`: this branch with `VICTORY_CONSOLE=series-s` and the
+upscaler patch of fxceless/victory-fork#798 (the log's two `title patch`
+lines), 420 s from a fresh copy of the user's save (it loads straight into
+the game), default keys, captures, a cold cache precompiled under the lock
+(19,108 containers, 317 s). Against `speed-main-m13`: main, default
+profile (Series X), the same save, 420 s. RTX 5080. Whether another
+session used the card during either run is not known.
+Picture: the world renders on the smaller profile and is lit: the deck,
+the sea, the garden and the palms, with shade that shows detail as on the
+default profile. The title presents 1920x1080 instead of 3840x2160 (the
+captures, halved: 960x540 against 1920x1080) and is visibly softer, with
+stair-stepped palm fronds; the render targets it makes come to 1,160 MB
+against 2,530. Missing on this profile only: the title's own HUD and
+messages (money, health, map, tips, texts), in every frame; and the first
+150 world frames (the load-in, 10,000 draws), white with a tip on the
+default profile, are black. The first frames after it have a strong blue
+cast that is gone 130 frames later, and the player's face and arms are
+dark in shade, as on the default profile.
+| Same place | Series S (`ss-1`) | Series X (`m13`) |
+|---|---|---|
+| load-in, ~10,000 draws | 550-1,090 ms; GPU 139-211 | 258-385 ms; GPU 134-190 |
+| on the deck, 5-7k draws | 625-835 ms (preparing 106-173, GPU 162-186, back 25-42, texture passes 17-995) | 214-283 ms (preparing 83-122, GPU 37-86, back 36-55, texture passes 20-210) |
+| last minute | 222-390 ms at 4,480 draws, standing under palms (preparing 62-120, GPU 128-174, back 17-31) | 141-222 ms at 2,200-2,500 draws, further along the walk (preparing 67-92, GPU 33-62, back 35-53) |
+So on this card the smaller profile costs the card about twice the time
+in the same place, where #798 measured 72-74 ms against ~125 on an
+RTX 3090 Ti; copying back falls with the smaller targets, preparing is
+the same, and the passes over textures picked by index take more. The
+compute programs differ: frame 1,440 of `ss-1` ran 186 programs, 50 of
+them not in frame 1,358 of `m13` (142, 6 not in `ss-1`). Which passes
+cost the extra time needs a `VICTORY_GPU_TIMING=1` run of each profile.
+Peak card memory 9,350 MB of 15,209 (PC memory shared 4,323 MB) against
+11,857 of 13,559 (5,631). Refused and dropped programs are the same as on
+the default profile (`f133e35efed2a48a` refused, `02384a60fda6f2d0`
+refused by the host, one dispatch a frame each; 13 approximate wave64
+programs dispatched in both). The ray-tracing builder runs on this profile
+too: its stages are dropped as on the default profile (`a stage of the
+ray-tracing structure builder, which is off`, 270-280 a frame against
+230-283). No container the default profile had not asked for (the
+requests folder stayed at 19,108; no shader translated during the run).
+No device removal, no title fault in either run.
