@@ -168,6 +168,14 @@ pub(crate) fn written(resource: crate::object::This, how: &str) {
     arm(memory as usize, size as usize, true, what, false);
 }
 
+/// The title released `resource`: one made later at its address is armed
+/// anew.
+pub(crate) fn forget(resource: usize) {
+    if let Some(armed) = ARMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        armed.remove(&resource);
+    }
+}
+
 /// Watches `[address, address + len)` again after each access (a GPU
 /// result the title reads back): every page it touches.
 pub(crate) fn watch_range(address: u64, len: u64, what: String) {
@@ -175,6 +183,28 @@ pub(crate) fn watch_range(address: u64, len: u64, what: String) {
         return;
     }
     arm(address as usize, len as usize, false, what, true);
+}
+
+/// Whether `at` is committed memory that allows a read (`write`: a write)
+/// now.
+fn allows(at: usize, write: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READONLY,
+        PAGE_READWRITE, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    let p = info.Protect & 0xff;
+    if write {
+        p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE
+    } else {
+        matches!(p, PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
+    }
 }
 
 /// Where code at `rip` is: `module+offset`.
@@ -253,7 +283,15 @@ fn install() {
         let at = r.ExceptionInformation[1];
         let mut ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(i) = ranges.iter().position(|g| g.pages.0 <= at && at < g.pages.1) else {
-            return EXCEPTION_CONTINUE_SEARCH;
+            // Armed when this thread faulted, opened since by another
+            // thread's access (a range spent and let go, or one stepping):
+            // the access goes through now. (Run water-peek-2 stopped on
+            // such a read, 200 s in: the title took it as its own fault.)
+            return if allows(at, r.ExceptionInformation[0] == 1) {
+                EXCEPTION_CONTINUE_EXECUTION
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            };
         };
         let g = &mut ranges[i];
         if protect(g.pages, g.old).is_none() {
