@@ -101,6 +101,16 @@ pub(crate) fn known_on() -> bool {
 pub(crate) static UNCHANGED: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether anything is kept of title texture `resource`'s last upload by
+/// the pass of textures picked by index ([`KNOWN`]).
+pub(crate) fn is_known(resource: This) -> bool {
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|k| k.contains_key(&(resource as usize)))
+}
+
 /// Whether title texture `resource`'s host copy still holds what its last
 /// upload put there: the same host copy, and its memory unwritten since
 /// (write-watched memory) or of the same hash (memory mapped whole, not

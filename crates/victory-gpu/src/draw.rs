@@ -347,6 +347,9 @@ pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 9] = [const { AtomicU64::new(0)
 /// Looks after a whole upload that found the texture changed (uploaded
 /// again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHANGED: AtomicU64 = AtomicU64::new(0);
+/// Looks after an upload made before anything of that upload was kept
+/// (`texture::is_known`): looked again later, since the start.
+pub(crate) static HEAP_TEXTURES_RECHECK_EARLY: AtomicU64 = AtomicU64::new(0);
 
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no; after the fork's a803c87).
@@ -1749,6 +1752,18 @@ impl State {
                 continue;
             }
             if after > 0 {
+                // Nothing kept of the upload yet (its staging buffer goes
+                // when the list that copied from it is reset, which can be
+                // later than the first look): the same look again later,
+                // not an upload. Run speed-tex-known2 (2026-11-25) counted
+                // 110,667 looks as changes, most of them this.
+                if crate::texture::known_on() && !crate::texture::is_known(resource) {
+                    HEAP_TEXTURES_RECHECK_EARLY.fetch_add(1, Ordering::Relaxed);
+                    if !host.texture_slot_recheck(index, write, frame, after - 1) {
+                        host.texture_slot_done(index, write, None);
+                    }
+                    continue;
+                }
                 HEAP_TEXTURES_RECHANGED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(view) = &view {
