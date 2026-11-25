@@ -916,6 +916,13 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// Win32 `ERROR_INVALID_USER_BUFFER`: a read whose destination the kernel
+/// may not write.
+const INVALID_USER_BUFFER: i32 = 1784;
+/// Reads that met a guarded destination and went through memory of ours
+/// (see `read_into`); said once, then counted.
+static GUARDED_READS: AtomicU64 = AtomicU64::new(0);
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -936,6 +943,35 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         match file.seek_read(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
+            // The kernel refuses a destination it may not write: a block of
+            // it is read-only, guarded again by a copy of the GPU side
+            // between our announcement of the write and the read (or through
+            // another view of its pages). The rest is read into memory of
+            // ours and copied in, which faults into the guard like any
+            // write of the title's.
+            Err(error) if error.raw_os_error() == Some(INVALID_USER_BUFFER) => {
+                let n = GUARDED_READS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(reads = n, "dstorage: reads into guarded title memory went through memory of ours");
+                }
+                let mut held = vec![0u8; out.len() - done];
+                let mut got = 0;
+                let read = loop {
+                    if got == held.len() {
+                        break Ok(());
+                    }
+                    match file.seek_read(&mut held[got..], request.offset + (done + got) as u64) {
+                        Ok(0) => break Err(END_OF_FILE),
+                        Ok(n) => got += n,
+                        Err(error) => break Err(from_win32(&error)),
+                    }
+                };
+                if let Err(hr) = read {
+                    break Err(hr);
+                }
+                out[done..].copy_from_slice(&held);
+                done = out.len();
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     };
