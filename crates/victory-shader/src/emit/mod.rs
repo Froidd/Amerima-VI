@@ -116,6 +116,8 @@ mod wave_group_tests;
 mod wave_local_tests;
 #[cfg(all(test, windows))]
 mod wave_wide_tests;
+#[cfg(all(test, windows))]
+mod wave_proof_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -372,7 +374,16 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     WAVE_FORM.set(None);
+    // (`VICTORY_WAVE_WHY`: whether the first form's group barriers are proved to be reached
+    // by every thread alike, `bitcode::converge`; only the wave-wide form needs the proof)
+    let barriers_why = native.wave64 && native.stage == HwStage::Cs && std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    if barriers_why {
+        bitcode::converge::ask();
+    }
     let original = emit_program(c, native, p, st, io, res);
+    if barriers_why && let Some(alike) = bitcode::converge::take() {
+        eprintln!("WAVE64-BARRIERS the first form: {}", alike.err().unwrap_or("proved"));
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -460,34 +471,34 @@ pub fn emit(
                 }
             }
         }
-        // The wave-wide form, for a console wave run as two host waves (`VICTORY_WAVE_WIDE=0`
-        // turns it off), tried after the exact forms without it and before anything
-        // approximate. It puts group barriers inside branches and loops, and was off or last
-        // from 2026-11-24 to 2026-11-25: runs 121-124 had lost the card in a submission of two
-        // programs that had just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`).
-        // What stood then (found in `2cc4c197ee29e291`, one of the two 64-thread programs
-        // this form gives 32-lane waves, and found again behind the wave sums of doubles):
-        // the block that closes a loop each lane leaves on its own counted as one every lane
-        // runs (`lower::branch_regions` left the branch's own block out of its region), so the
-        // barriers before its LDS accesses stood inside that loop while the lanes that had
-        // left it waited at the next barrier after it. Such a block is now behind its branch,
-        // and the form takes that loop's exit wave-wide too. Its group barriers stand only in
-        // blocks every thread of the group runs as often as every other: a group of one
-        // console wave, whose two host waves exchange the decision of every branch around a
-        // meeting ([`widen`] takes no group of several).
-        // With the fix the per-lane forms no longer put barriers in such loops either, and
-        // without this form 25 more programs of the world's compute containers took an
-        // approximate form; with it 13 fewer than before. A 7-minute world run with it
-        // (`wave64-wide-1`, 2026-11-25) lost no card.
-        // shortcut: a thread the iteration limit takes out of a loop closed by a plain jump
-        // leaves the program there, before barriers the others may still meet at (as in every
-        // form that exchanges). The console cuts no loop short.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
+        // The wave-wide form, for a console wave run as two host waves, tried after the exact
+        // forms without it and before anything approximate. It puts group barriers inside
+        // branches and loops, and runs 121-124 lost the card in a submission of two programs
+        // that had just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). Two causes
+        // are known and gone: the block that closes a loop each lane leaves on its own counted
+        // as one every lane runs (`lower::branch_regions`; found in `2cc4c197ee29e291`, one of
+        // the two 64-thread programs this form had just given 32-lane waves, and found twice
+        // more), so barriers stood in a loop lanes had left; and the form was built from the
+        // program without its skips, where a wave with no lane left walks code the console
+        // never runs then and goes round a loop whose exit asks the lanes, taken wave-wide,
+        // to the iteration limit, two barriers a round.
+        // So by default it starts from the program as written and is kept only where every
+        // thread of the group is proved to reach each group barrier alike
+        // ([`bitcode::converge`], over the finished module); `VICTORY_WAVE_WIDE=1` keeps it
+        // without the proof and from the program with the fewest branches left, `=0` never
+        // tries it. The 32-lane programs' form below, which has no barrier, stays on.
+        let wide = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_on = wide.as_ref().is_none_or(|v| v != "0");
+        let wide_proved = wide.is_none_or(|v| v != "1");
         let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
         let deep_form = std::cell::OnceCell::new();
         let deep = || deep_form.get_or_init(|| if deep_on { form(ir::without_skips(p, true, &dead)) } else { None });
-        // the program the wave-wide form starts from: the one with the fewest branches left
+        // the program the wave-wide form starts from: as written, or (unproved) the one with
+        // the fewest branches left
         let wide_base = || {
+            if wide_proved {
+                return Some(p);
+            }
             [deep().as_ref().map(|f| &f.0), forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)]
                 .into_iter()
                 .flatten()
@@ -513,7 +524,7 @@ pub fn emit(
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on && let Some(base) = wide_base() {
-                    let again = widen(c, native, base, why);
+                    let again = widen(c, native, base, why, wide_proved);
                     report("wave-wide branches", &again);
                     if done(&again) {
                         return won("wave-wide branches", None, again);
@@ -578,7 +589,7 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -610,11 +621,14 @@ pub fn emit(
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
+/// `proved`: the result only if every thread of the group reaches each group barrier of the
+/// code as written alike ([`bitcode::converge`]); else refused with the reason.
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     why: bool,
+    proved: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -638,8 +652,13 @@ fn widen(
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
+        if proved {
+            bitcode::converge::ask();
+        }
         let r = emit_program(c, native, p, &st, &io, &res);
         let needs = lower::take_needs();
+        // (the barriers of what was emitted)
+        let alike = bitcode::converge::take();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -647,7 +666,21 @@ fn widen(
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
         if !stuck {
             if why {
-                eprintln!("WAVE64-WIDE {} branches taken wave-wide", wide.len());
+                let mut at: Vec<String> = wide
+                    .iter()
+                    .filter_map(|&b| p.blocks[b].insts.last().map(|i| format!("{:#x}", i.machine.offset)))
+                    .collect();
+                at.sort_unstable();
+                eprintln!("WAVE64-WIDE {} branches taken wave-wide: {}", wide.len(), at.join(" "));
+            }
+            if proved
+                && r.is_ok()
+                && let Some(Err(what)) = alike
+            {
+                if why {
+                    eprintln!("WAVE64-WIDE not kept: {what}");
+                }
+                return Err(ShaderError::Unsupported { offset: 0, what });
             }
             return r;
         }

@@ -457,7 +457,7 @@ fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
     assert_eq!(wave, Some(if wide_off { 64 } else { 32 }));
     // wave-wide, as the console runs it: the wave goes round while some lane is left
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let wide = super::widen(&container(), &native, &p, false);
+    let wide = super::widen(&container(), &native, &p, false, true);
     lower::TEST_HOST_WAVE.set(was);
     let (shader, wave) = wide.expect("the wave-wide form");
     assert_eq!(wave, Some(32));
@@ -473,7 +473,7 @@ fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
     let native = loop_with_lds(128);
     let (p, _, _, _) = stages(&native);
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let wide = super::widen(&container(), &native, &p, false);
+    let wide = super::widen(&container(), &native, &p, false, true);
     lower::TEST_HOST_WAVE.set(was);
     assert!(
         matches!(&wide, Err(ShaderError::Unsupported { what, .. }) if what.contains("several console waves")),
