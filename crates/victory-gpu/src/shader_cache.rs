@@ -1,7 +1,7 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
+//! cache folder, keyed by the container's content and by the translator
+//! that translated it (its source fingerprint and settings, see `build`), so
+//! a changed translator never serves an old translation. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -63,81 +63,85 @@ pub(crate) fn counts() -> (u64, u64, u64) {
     )
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        // `VICTORY_SHADER_CACHE_TAG=<text>` (diagnostics builds): the text
-        // stands in for the executable's bytes, so a session that rebuilds
-        // without touching the translator (work on `victory-gpu` alone)
-        // keeps its translations: precompiling the 19,106 containers of a
-        // world run took 20 minutes beside three other sessions, after
-        // every build. Whoever sets it vouches that `victory-shader` is as
-        // it was when the tag was first used; a new tag starts cold.
-        let tag = if cfg!(feature = "diagnostics") {
-            std::env::var_os("VICTORY_SHADER_CACHE_TAG")
+/// What identifies the translation, besides the container: the shader
+/// crate's fingerprint (its source, every switch it reads, the host facts the
+/// device gave it, the loop limit, barrier waits and clean-up passes) and
+/// this file's encoding of the result. Not the whole executable any more: a
+/// rebuild that leaves the translator alone keeps its translations (each new
+/// build used to translate the title's thousands of shaders again, which kept
+/// the first minutes of every test run short of pipelines).
+/// `VICTORY_SHADER_CACHE_KEY=exe` restores the old key (the executable's hash).
+/// Worked out per lookup, so a translation made before the device said its
+/// wave size is never filed under the later key.
+///
+/// `VICTORY_SHADER_CACHE_TAG=<text>` (diagnostics builds): the text stands
+/// in for the translator's source, so a session that changes the
+/// translator in a way that leaves its output alone (comments, logs,
+/// tests) keeps its translations: precompiling the 19,106 containers of a
+/// world run took 20 minutes beside three other sessions. Whoever sets it
+/// vouches that the translations are as they were when the tag was first
+/// used; a new tag starts cold. The run's settings still join the key
+/// (`victory_shader::emit::translation_settings`: every switch the
+/// translator reads, `VICTORY_WAVE_*` among them, the host's widest wave,
+/// which barriers wait, the loop limit), so a run with
+/// `VICTORY_WAVE_WIDE=0` is not served what a run without it cached.
+fn build() -> [u8; 32] {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let limit = victory_shader::emit::loop_limit();
+    if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
+        WARNED.call_once(|| tracing::warn!(limit, "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"));
+    }
+    static EXE: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    let exe = EXE.get_or_init(|| {
+        if std::env::var_os("VICTORY_SHADER_CACHE_KEY").is_some_and(|v| v == "exe") {
+            match std::env::current_exe().and_then(std::fs::read) {
+                Ok(bytes) => Some(*blake3::hash(&bytes).as_bytes()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot read our executable; keying on the translator");
+                    None
+                }
+            }
         } else {
             None
-        };
-        let exe = match tag {
-            Some(tag) => {
-                tracing::warn!(?tag, "VICTORY_SHADER_CACHE_TAG: the shader cache is keyed by the tag, not by this executable");
-                let mut bytes = b"tag:".to_vec();
-                bytes.extend_from_slice(tag.as_encoded_bytes());
-                Ok(bytes)
-            }
-            None => std::env::current_exe().and_then(std::fs::read),
-        };
-        let limit = victory_shader::emit::loop_limit();
-        if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // Which group barriers wait is part of the translation too.
-                bytes.push(victory_shader::emit::group_sync());
-                // And the host's wave width: a wave64 program takes another
-                // form on a host of 32 lanes, and a cache folder may serve
-                // two adapters (`VICTORY_D3D12_ADAPTER`, WARP).
-                bytes.extend_from_slice(&victory_shader::emit::host_max_wave().to_le_bytes());
-                // So are the switches that pick the form of a wave64 program:
-                // without them here a run with `VICTORY_WAVE_WIDE=0` was
-                // served the translations an earlier run of the same
-                // executable had cached with the switch unset.
-                for name in [
-                    "VICTORY_WAVE_WIDE",
-                    "VICTORY_WAVE_DEEP_SKIPS",
-                    "VICTORY_WAVE_LOCAL",
-                    "VICTORY_WAVE_OWN_BITS",
-                    "VICTORY_F16_NEAREST",
-                ] {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b'=');
-                    if let Some(value) = std::env::var_os(name) {
-                        bytes.extend_from_slice(value.as_encoded_bytes());
-                    }
-                    bytes.push(0);
-                }
-                // And which clean-up passes ran over the translated code.
-                bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-                *blake3::hash(&bytes).as_bytes()
-            }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
+    });
+    static TAG: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    let tag = TAG.get_or_init(|| {
+        let tag = std::env::var_os("VICTORY_SHADER_CACHE_TAG").filter(|_| cfg!(feature = "diagnostics"))?;
+        tracing::warn!(?tag, "VICTORY_SHADER_CACHE_TAG: the shader cache is keyed by the tag, not by the translator's source");
+        Some(tag)
+    });
+    let mut h = blake3::Hasher::new();
+    h.update(b"victory shader cache key 2\0");
+    if let Some(exe) = exe {
+        h.update(exe);
+    }
+    match tag {
+        Some(tag) => {
+            h.update(b"tag:");
+            h.update(tag.as_encoded_bytes());
+            h.update(&victory_shader::emit::translation_settings());
         }
-    })
+        None => {
+            h.update(&victory_shader::emit::translation_fingerprint());
+        }
+    }
+    h.update(include_bytes!("shader_cache.rs"));
+    *h.finalize().as_bytes()
+}
+
+/// The offline warm-up (`victory translate --warm`): `container` is
+/// translated into the cache unless it is there already. `Ok(true)`: it
+/// was translated now. Needs [`use_shader_cache`] and the same host facts
+/// the run will have (`victory_shader::emit::translation_fingerprint`).
+pub fn warm(container: &[u8]) -> Result<bool, String> {
+    let cache = CACHE.get().ok_or("no shader cache")?;
+    let ran = AtomicBool::new(false);
+    let translate = |c: &[u8]| {
+        ran.store(true, Ordering::Relaxed);
+        victory_shader::emit::translate(c).map_err(|e| e.to_string())
+    };
+    cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
 }
 
 /// The translation of a console shader container, from the cache when
@@ -145,7 +149,7 @@ fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+        Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
 }

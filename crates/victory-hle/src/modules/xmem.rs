@@ -703,9 +703,31 @@ pub(crate) fn shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, u
     found
 }
 
+/// [`shown`] as runs (address, bytes) in address order, bytes that follow
+/// one another at the title's addresses joined: a write to the pages
+/// through a view of our own ([`page_window`], [`write_physical`]) lands
+/// there too, and nothing that watches those addresses sees it (the GPU
+/// side's guards fault only on a write at the guarded address itself).
+/// Byte for byte, not by whole pages: the title packs several small
+/// textures into one page and fills each with a request of its own.
+pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let mut pieces = shown(pages, offset, len);
+    pieces.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (at, bytes) in pieces {
+        match runs.last_mut() {
+            Some((start, n)) if *start + *n == at => *n += bytes,
+            _ => runs.push((at, bytes)),
+        }
+    }
+    runs
+}
+
 /// Bytes `[offset, offset + len)` of `pages` were written through a view
 /// of our own (a DirectStorage request with page destinations): the GPU
-/// side is told of every title address that shows them, as it is of a
+/// side is told at every title address that shows them
+/// (`victory_gpu::title_memory_written`; what it does with it is
+/// `VICTORY_PAGE_WRITES`' to say, and it counts either way), as it is of a
 /// kernel read into title memory.
 ///
 /// The GPU side takes a host copy of view memory and leaves the blocks it
@@ -726,19 +748,18 @@ pub(crate) fn shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, u
 /// This alone did not bring back the walls of the room after the
 /// title's opening (run geom3): the title's own writes through
 /// its second view of the same pages are missed the same way, and the
-/// guards now cover both views (`watch`'s `alias_guards`).
+/// guards now cover every view (`watch`'s `view_guard`).
 ///
 /// After the write, not before it: a copy taken while the request decodes
 /// guards its blocks again, and what the request writes after that would
-/// be missed as before.
-/// `VICTORY_PAGE_WRITES=0` tells the GPU side nothing, as before.
+/// be missed as before. Call without the page table's lock ([`shown`]
+/// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     use std::sync::atomic::AtomicU64;
     /// Requests with page destinations; those with bytes mapped when they
     /// completed; and those bytes.
     static PAGE_WRITES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    static TELL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_PAGE_WRITES").is_none_or(|v| v != "0"));
-    let shown = shown(pages, offset, len);
+    let shown = shown_at(pages, offset, len);
     let writes = PAGE_WRITES[0].fetch_add(1, Ordering::Relaxed) + 1;
     if !shown.is_empty() {
         PAGE_WRITES[1].fetch_add(1, Ordering::Relaxed);
@@ -750,15 +771,12 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
             requests = writes,
             mapped = PAGE_WRITES[1].load(Ordering::Relaxed),
             mapped_mb = PAGE_WRITES[2].load(Ordering::Relaxed) >> 20,
-            told = *TELL,
             views,
             "DirectStorage requests into physical pages so far, and those whose pages the title had mapped when they completed (and the views mapped now)"
         );
     }
-    if *TELL {
-        for (at, n) in shown {
-            victory_gpu::kernel_will_write(at, n);
-        }
+    for (at, bytes) in shown {
+        victory_gpu::title_memory_written(at, bytes, true);
     }
 }
 
@@ -1564,6 +1582,54 @@ mod tests {
         ));
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// Pages say where the title has them mapped, byte for byte (after
+    /// fork PR #571's test; its runs are whole pages).
+    #[test]
+    fn pages_say_where_they_are_mapped() {
+        let pages = allocate(3);
+        let reserve = |n: usize| {
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at
+        };
+        // `b` keeps a page unmapped at either end, so that no run at `b`
+        // ever touches one at `a`, wherever the host puts the two.
+        let (a, b) = (reserve(3), reserve(4));
+        assert!(shown_at(&pages, 0, 3 * PAGE).is_empty(), "mapped nowhere");
+        // All three at `a`; the last two at `b`, from its second page on.
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        let second = b.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(second, 2, pages[1..].as_ptr()), second);
+        let (a, second) = (a as usize, second as usize);
+        let sorted = |mut runs: Vec<(usize, usize)>| {
+            runs.sort_unstable();
+            runs
+        };
+        assert_eq!(shown_at(&pages, 0, PAGE), vec![(a, PAGE)]);
+        // A request for part of a page names those bytes alone.
+        assert_eq!(shown_at(&pages, 0x4000, 0x3000), vec![(a + 0x4000, 0x3000)]);
+        // Across two pages, shown at two addresses each: one run at each.
+        assert_eq!(
+            shown_at(&pages, PAGE + 1, PAGE),
+            sorted(vec![(a + PAGE + 1, PAGE), (second + 1, PAGE)])
+        );
+        // A page unmapped in the middle of a view: the rest still shows.
+        let middle = (a + PAGE) as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(middle, 1, std::ptr::null()), middle);
+        assert_eq!(
+            shown_at(&pages, 0, 3 * PAGE),
+            sorted(vec![(a, PAGE), (a + 2 * PAGE, PAGE), (second, 2 * PAGE)])
+        );
+        // Too few pages for the bytes: nothing (the write fails too).
+        assert!(shown_at(&pages, 0, 3 * PAGE + 1).is_empty());
+        for (at, n) in [(a, 3), (second, 2)] {
+            let at = at as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, n, std::ptr::null()), at);
+        }
+        assert!(shown_at(&pages, 0, 3 * PAGE).is_empty());
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]
