@@ -36,7 +36,16 @@ lock=$runs/game.lock
 # Whether the Windows process $1 is still there.
 alive() { tasklist //FI "PID eq $1" //NH 2>/dev/null | grep -q " $1 "; }
 me=$(cat /proc/$$/winpid)
+# Taking over is one script's business at a time ($lock.takeover): two waiting
+# scripts that both found the owner gone would else remove each other's fresh
+# lock, and two titles ran at once.
 until mkdir "$lock" 2>/dev/null; do
+    if ! mkdir "$lock.takeover" 2>/dev/null; then
+        # (left by a script that died inside: gone after a minute)
+        [ -n "$(find "$lock.takeover" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$lock.takeover" 2>/dev/null
+        sleep 2
+        continue
+    fi
     owner=$(cat "$lock/owner" 2>/dev/null)
     if [ -n "$owner" ]; then
         if ! alive "$owner" && ! alive "$owner"; then
@@ -44,15 +53,13 @@ until mkdir "$lock" 2>/dev/null; do
             left=$(cat "$lock/title" 2>/dev/null)
             [ -n "$left" ] && taskkill //F //T //PID "$left" >/dev/null 2>&1
             rm -rf "$lock"
-        else
-            sleep 5
         fi
     elif [ -n "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
         # No owner written for a minute: its script died between the two steps.
         rm -rf "$lock"
-    else
-        sleep 5
     fi
+    rmdir "$lock.takeover" 2>/dev/null
+    [ -d "$lock" ] && sleep 5
 done
 echo "$me" > "$lock/owner"
 pid=
