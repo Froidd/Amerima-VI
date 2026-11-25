@@ -37,11 +37,15 @@ mod indirect;
 mod inplace;
 pub mod list;
 pub mod object;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod peek;
 pub mod pipeline;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod readtrap;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
