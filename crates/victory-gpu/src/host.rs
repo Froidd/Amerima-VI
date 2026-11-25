@@ -4186,6 +4186,16 @@ impl Host {
     /// to be done once they have run comes back with the submission lock
     /// still held.
     fn submit<'a>(&'a self, runs: &[&HostList], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // A submission that names one list twice (`crate::list::detach`
+        // keeps the order) is sent in two: the same command list twice in
+        // one `ExecuteCommandLists` hung the device on an RTX 3050, and the
+        // second `prelude` call resets the prelude the first one queued.
+        // The part before the repeat runs and is waited for; the rest goes
+        // as asked (fxceless/victory-fork#675, as it is).
+        if let Some(split) = first_duplicate(runs) {
+            let _ = self.submit(&runs[..split], false);
+            return self.submit(&runs[split..], late);
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -5864,6 +5874,16 @@ impl Batch {
     }
 }
 
+/// The place in `runs` of the first list that came earlier in it too, if
+/// any (by address).
+fn first_duplicate(runs: &[&HostList]) -> Option<usize> {
+    if runs.len() <= 1 {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(runs.len());
+    runs.iter().position(|list| !seen.insert(std::ptr::from_ref(*list) as usize))
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
@@ -7042,6 +7062,60 @@ mod spare {
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
     use super::Batch;
     use std::sync::Arc;
+
+    /// A submission that names one list twice is sent in two at the
+    /// repeat, and both runs of the list happen (fxceless/victory-fork#675).
+    #[test]
+    fn duplicate_list_in_submission_splits_and_executes_cleanly() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some(host) = super::host() else {
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: a plain texture made on a live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                .unwrap();
+        }
+        let copy = Arc::new(crate::resource::HostTexture::new(texture.unwrap(), 0));
+        const COPY_DEST: u32 = 0x400;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+
+        let list_a = host.new_list().unwrap();
+        list_a.settle(&copy, COPY_DEST);
+        list_a.settle(&copy, PIXEL_SHADER_RESOURCE);
+        list_a.close();
+        let list_b = host.new_list().unwrap();
+        list_b.close();
+
+        assert_eq!(super::first_duplicate(&[]), None);
+        assert_eq!(super::first_duplicate(&[&list_a]), None);
+        assert_eq!(super::first_duplicate(&[&list_a, &list_b]), None);
+        assert_eq!(super::first_duplicate(&[&list_a, &list_a]), Some(1));
+        assert_eq!(super::first_duplicate(&[&list_a, &list_b, &list_a]), Some(2));
+
+        host.execute(&[&list_a, &list_a]);
+        assert_eq!(copy.state.load(Ordering::Relaxed), PIXEL_SHADER_RESOURCE);
+    }
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {
