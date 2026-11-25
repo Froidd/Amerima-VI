@@ -457,19 +457,21 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        // What stood then (found 2026-11-24 in `2cc4c197ee29e291`, one of the two 64-thread
-        // programs this form gives 32-lane waves): the block that closes a loop each lane
-        // leaves on its own counted as one every lane runs (`lower::branch_regions` left the
-        // branch's own block out of its region), so the barriers before its LDS accesses stood
-        // inside that loop while the lanes that had left it waited at the next barrier after
-        // it. Such a block is now behind its branch, and the form takes that loop's exit
-        // wave-wide too. Left off until a title run says the form holds no other such case.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // The wave-wide form, for a console wave run as two host waves (`VICTORY_WAVE_WIDE=0`
+        // turns it off). It puts group barriers inside branches and loops, and was off from
+        // 2026-11-24 to 2026-11-25: runs 121-124 had lost the card in a submission of two
+        // programs that had just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`).
+        // What stood then (found in `2cc4c197ee29e291`, one of the two 64-thread programs
+        // this form gives 32-lane waves): the block that closes a loop each lane leaves on its
+        // own counted as one every lane runs (`lower::branch_regions` left the branch's own
+        // block out of its region), so the barriers before its LDS accesses stood inside that
+        // loop while the lanes that had left it waited at the next barrier after it. Such a
+        // block is now behind its branch, and the form takes that loop's exit wave-wide too.
+        // With the fix the per-lane forms no longer put barriers in such loops either, and
+        // without this form 25 more programs of the world's compute containers took an
+        // approximate form; with it 13 fewer than before. A 7-minute world run with it
+        // (`wave64-wide-1`, 2026-11-25) lost no card.
+        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {

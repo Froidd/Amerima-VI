@@ -450,10 +450,11 @@ fn a_loop_left_per_lane_holds_no_barrier_unless_the_wave_leaves_it_together() {
     assert!(p.blocks[close].insts.iter().any(|i| i.name() == "ds_write_b32"), "one block");
     let all = lower::all_lane_blocks(&st).expect("all-lane blocks");
     assert!(!all[close], "the loop's own block is not one every lane runs");
-    // per lane the program keeps 64-lane waves; the cascade without the wave-wide form gives
-    // no 32-lane form
+    // the cascade's form: the wave-wide one (unless `VICTORY_WAVE_WIDE=0`; per lane the
+    // program keeps 64-lane waves)
     let (_, wave) = translated(&native).expect("translates");
-    assert_eq!(wave, Some(64));
+    let wide_off = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "0");
+    assert_eq!(wave, Some(if wide_off { 64 } else { 32 }));
     // wave-wide, as the console runs it: the wave goes round while some lane is left
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let wide = super::widen(&container(), &native, &p, false);

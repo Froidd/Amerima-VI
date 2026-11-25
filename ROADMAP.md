@@ -136,9 +136,10 @@ comment where it is read (`grep -rn VICTORY_NAME crates apps`); most are
 diagnostics or experiments that are off by default. The ones that change
 speed or the picture and are **off by default**: `VICTORY_INPLACE` (title
 memory in place), `VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
-`VICTORY_CARD_BUFFERS_MB`, `VICTORY_BVH_BUILDER` (ray tracing),
-`VICTORY_WAVE_WIDE`. `VICTORY_SHADER_OPT=0` turns the shader clean-up
-passes off.
+`VICTORY_CARD_BUFFERS_MB`, `VICTORY_BVH_BUILDER` (ray tracing).
+`VICTORY_SHADER_OPT=0` turns the shader clean-up passes off;
+`VICTORY_WAVE_WIDE=0` the wave-wide form of wave64 programs (on since
+2026-11-25).
 
 ## 3. Working rules
 
@@ -180,7 +181,7 @@ putting your name on it.
 | P-2 | Programs still refused. Offline census (`VICTORY_HOST_WAVE=32`, 19,108 containers): 72 refused before, 14 after (2026-11-24). Done: `a descriptor read only as data` (35 heap textures read for their sizes: the host's table of view kinds by slot, `SLOT_KINDS`), `v_permlanex16_b32`/`v_permlane16_b32`, `v_cvt_f32_f64` and wave sums of doubles (bit for bit), `the first half of an interpolation` (8), a table buffer's record count (`USER_VIEW_RECORDS`, ceb5eb68cd99cb07); the 10 lane-mask programs translate since the merge of 90228a7. Left: 5 compute programs that read a heap buffer view's address and walk memory by it (`a descriptor's address or format read as data`: needs view addresses by heap slot), 5 `a wave sum of doubles where not every lane runs` and 4 other "where not every lane runs" (wave64 in host waves of 32, with the wave64 work). None of it run in the title yet | each reason fixed or shown not to matter for the picture | doing |
 | P-4 | **Wave64 compute programs in an approximate form.** On a host of 32-lane waves a console wave64 program whose cross-lane code cannot be given a group barrier runs with each host wave taking its own wave-wide results. Offline (`VICTORY_HOST_WAVE=32 victory translate --list`): 199 programs get another form, 30 of them approximate (39 before 2026-11-25); 16 of those are bound in a 7-minute world run (22 before). Made exact: slots of several dwords in the allocation idiom, a register written again under the idiom's own condition, a wave's result combined into group memory by one lane. Left, by shape: a light loop over the OR of the lanes' light masks in which every lane takes every light (7 bound), a wave-wide "any lane" or "all lanes equal" test that picks a path (4), a value read from the wave's first lane inside a lane branch (3), a compaction that reads lane 63 (1), a lane mask walked bit by bit as a number (1). Each needs the two halves to meet inside a lane branch or a lane loop | every bound program exact, or shown to give each thread the console's result | doing: 9 made exact, 30 left and counted |
 | P-3 | The first gameplay room is sometimes not drawn after the cutscene (README, known problems) | reproduced and explained | todo |
-| P-4 | Wave64 compute programs with LDS that the host refuses on 32-lane waves (`host pipeline refused ... 0x80070057`; `VICTORY_HOST_WAVE=32 VICTORY_WAVE_WHY=1 victory translate --pipelines --list` says why). Of the five a world run dispatches every frame: `2da4beb386509b77` (256 threads) translates since 2026-11-24 (early-outs left out); `369cbe906ea72764` and `2cc4c197ee29e291` (64) translate with `VICTORY_WAVE_WIDE=1`, whose hang is explained and fixed (`emit/mod.rs` at the switch) but which has not had a title run; `02384a60fda6f2d0` (128: its two waves run different loops with exchanges inside) and `6b82bc7d22016cb5` (1024: LDS atomics and first-lane reads in loops each wave runs its own way) need a form in which a console wave's loop decisions do not part the group | the wave-wide form on by default after a clean title run; the last two translated or shown not to matter | doing (wave64 groups) |
+| P-5 | Wave64 compute programs with LDS that the host refuses on 32-lane waves (`host pipeline refused ... 0x80070057`; `VICTORY_HOST_WAVE=32 VICTORY_WAVE_WHY=1 victory translate --pipelines --list` says why). Of the five a world run dispatches every frame, three run since 2026-11-25 (`wave64-wide-1`: no device removal in 7 minutes): `2da4beb386509b77` (256 threads, early-outs left out), `369cbe906ea72764` and `2cc4c197ee29e291` (64, the wave-wide form, on again: the hang it caused is explained and fixed, `emit/mod.rs` at `VICTORY_WAVE_WIDE`). Left: `02384a60fda6f2d0` (128: its two waves run different loops with exchanges inside) and `6b82bc7d22016cb5` (1024: LDS atomics and first-lane reads in loops each wave runs its own way): a group barrier cannot be the meeting of two host waves where the console waves of a group go apart; they need a meeting of only the two (e.g. through LDS flags) or one host group per console wave | the last two translated or shown not to matter | doing (wave64 groups) |
 
 ### Speed
 
@@ -215,6 +216,7 @@ Machine: RTX 5080 16 GB, Windows 11. Diagnostics build, plain runs.
 |---|---|---|---|---|---|---|
 | victory-gta6 `1684989` | 230-560 | 69-235 | 105-237 | 29-69 | 1,088-3,454 (47-447) | cold shader cache; first run on this machine |
 | `main` `db8bde1` (the same plus our tools) | 237-1,070 | 70-780 | 100-161 | 28-99 | 446-3,541 (53-1,778) | the slow lines are texture loads at scene changes |
+| wave64 groups branch (`main` 2026-11-25 plus P-5) | 476-1,070 | 128-534 | 67-632 | 16-196 | 1,476-7,263 (326-5,910) | `wave64-wide-1`, warm cache, 7 minutes, no device removal; another scene than the rows above (more draws), so not a speed comparison |
 
 The old tree's numbers (0.2-1 fps, black world) are in the roadmap at tag
 `pre-fxceless-base`.
