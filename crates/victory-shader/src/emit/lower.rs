@@ -45,6 +45,9 @@ mod permute;
 mod special;
 /// Dispatches counted in threads, the last group cut.
 mod threads;
+/// A pixel shader's helper lanes in first-lane reads.
+pub(super) mod helpers;
+pub use helpers::HELPER_SWITCHES;
 
 type Why = &'static str;
 
@@ -8130,7 +8133,7 @@ impl<'a> Lower<'a> {
                         self.s.m.select(c, in_lo, lo, hi)
                     }
                 } else {
-                    mine
+                    self.helper_reads_own(a, mine)
                 };
                 int(self, r)
             }
