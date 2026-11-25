@@ -1,9 +1,11 @@
 # Ray tracing in this fork: what the title does and what has been built
 
-Status, 2026-11-25: **nothing is lit by ray tracing yet.** Most of the
-machinery translates and is unit-tested; the structure builder has run in the
-title (quarantined, on memory it could not all reach; see Known gaps), the
-rest has not run end to end. Everything here is off by default.
+Status, 2026-11-25 (evening): **nothing is lit by ray tracing yet.** Most of
+the machinery translates and is unit-tested; the structure builder runs in the
+title, quarantined, on title memory it can now all reach (every page of every
+view and of the title's GPU blocks has its entry before a shader runs; see
+Known gaps); the title's own code stops 40 s to 6.5 minutes into such runs
+(below). Everything here is off by default.
 
 ## What the title does
 
@@ -45,7 +47,12 @@ shaders and emulates the one instruction.
    64 KiB of title address space leads a shader to the layer's host copy of
    that memory; loads, stores, atomic add/sub and float min/max go through it.
    Before a dispatch the host makes ready the memory its root views and root
-   constants name.
+   constants name; with the builder on, every page of every view the runtime
+   maps (through the long view's copy of the same bytes, or the page pool
+   itself in place) and every window of the title's GPU blocks
+   (`memory.rs`). Stores mark their page; a storing list declares written
+   the pages marked lately (`emit/store_marks.rs`, after
+   fxceless/victory-fork#346).
 3. **The ray test, emulated in DXIL.** Four slab tests and a sorting network
    for box nodes; a watertight ray/triangle test for triangle nodes; both forms
    of the instruction. A plain Rust reference lives in
@@ -94,16 +101,43 @@ shaders and emulates the one instruction.
   shader that reads by address but never stores by address no longer
   declares every copy written; that took frames from 4.7-6.2 s to 0.8-1.2 s
   with the builder on (copying back 2.0-2.6 s to 65-75 ms).
-- Still lost: what the builder reaches only through pointers it reads out of
-  memory, the first time (in its first frames 764-819, then 110-386 pages,
-  then 0-46 a frame; nine in ten in allocations no copy was in yet). The
-  reads give zeros, and pointers made from them reach addresses that are not
-  title memory (free pages from 0x10000 up, and reserved but uncommitted
-  private memory such as 0x100000000-0x400000000 and 0x8ff..., 0xb3f...),
-  25-500 of them a frame. Copies made ahead of time cannot know those pages;
-  the title's memory read in place could (`inplace.rs`), which the page
-  pool's reserved section does not allow yet. So the bar for a run without
-  quarantine is not met.
+- What the builder reached only through pointers it read out of memory read
+  zeros the first time (in its first frames 764-819, then 110-386 pages,
+  then 0-46 a frame; nine in ten in views of physical pages no copy was in
+  yet, and 2,370 of 3,742 copies were 4 MiB windows over one such page
+  each). Since 2026-11-25 evening (`memory.rs`, "Every page ahead"): a
+  view's page takes the copy of the same bytes in the title's one long view
+  of the pool (`inplace::canonical`), every page of every view gets its
+  entry when the view is mapped, every committed window of a private GPU
+  block once one copy lies in it. Run `rtl-b1` (quarantined, 900 s planned):
+  3,333 copies, 13.8 GB (the old level, now numbered in the first world
+  frame); title pages found empty: 1 in the first frame, 1 to 5 in six later
+  frames (views mapped between a list's recording and its submission, now
+  also followed at submission), 0 in the others, no page twice. What shaders
+  still find empty is not title memory: 22-260 pages a frame of reserved
+  private memory (the title's heaps where no page is mapped) and first pages
+  of 4 GiB lines (0x100000000, 0x400000000, ...); they read zeros, as the
+  console's GPU reads an unmapped page of a sparse heap (inference).
+- Unquarantined, the page pool is read in place (`inplace::pool_in_place`:
+  the runtime makes the pool's section committed, the host opens it as a
+  heap; the card's driver takes it, `card_probe_says_what_the_driver_takes`),
+  which drops the 6.2 GB of copies of the long view and their refresh. Not
+  run yet in the title (see below).
+- Cost with the builder on correct memory (`rtl-b1`, RTX 5080, quarantined):
+  1.5-3.4 s a frame (median 2.2 s) against 0.8-1.2 s when it ran on zeros:
+  0.3-1.3 s on the GPU (the builder and the traces walk real structures),
+  0.8-1.6 s of copies (what the title writes into the 13.8 GB numbered), and
+  33.5 GB private at the end with the PC at 0.9 GB free, 2.7 GB left to
+  commit (three titles ran at once part of the time, a fault of the run
+  script since fixed).
+- The title's code stops in these runs: a write to 0 at title+0x23cf683
+  40 s into the world (runs `rtl-a1`, `rtl-c1`, each right after a frame of
+  17-21 s, the first frames numbering 13 GB of copies), an assertion at
+  title+0x5149aec 6.5 minutes in (`rtl-b1`). The same worker threads (entry
+  title+0x2215eca, code at title+0x23cxxxx-0x23dxxxx) asserted in `bvh-m5`
+  (builder quarantined, before this work) and `wave64-merged-1` (builder
+  off): not this work's alone; whether long frames or low memory bring it
+  on is not known.
 - In world frames 13 trace programs (`image_bvh`) are dispatched, 22
   indirect dispatches a frame, and they read title memory by address (they
   are the only programs outside the builder that do).
@@ -242,7 +276,9 @@ that cuts the frame elsewhere, or another path in gameplay).
    rays find nothing or stale nodes. Not known: whether the static world's
    shipped structures are reachable without it (#156 claims static-world
    shadows with the builder off, unverified). Needs the builder on with
-   title memory by address that holds (`memory.rs`, the memory agent).
+   title memory by address that holds (`memory.rs`): it holds since the
+   evening of 2026-11-25 (see Known gaps); what is in the way now is the
+   title stopping in those runs and the frame time.
 4. **`f133e35efed2a48a`** (`a lane mask exchanged where not every lane
    runs`, others own it), dropped after the traces in some frames.
 5. Not in the way in these scenes: the five trace programs that were
