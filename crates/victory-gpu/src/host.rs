@@ -1586,6 +1586,9 @@ struct CardPlan {
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
+    /// With [`relay`]: the number of this plan's sends in [`QUEUE_ORDER`].
+    /// Once its submission has run, every send up to it has run too.
+    sent_as: u64,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2482,11 +2485,38 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
+/// Whether the thread that lands flights ([`relay`]) fetches card copies'
+/// pieces on a copy queue of its own (`VICTORY_RELAY_COPY_QUEUE=0`: on the
+/// host's queue, as before; after fxceless/victory-fork#71).
+///
+/// On the host's queue a fetch runs behind everything sent meanwhile: the
+/// flights being landed have run, but the fetch waits for the card to run
+/// those sent after them too, up to [`late_most`] lists. In run
+/// `speed-c-relay` (`VICTORY_RELAY=2`) that thread waited 96-102 ms a
+/// frame for its fetches, and the flights it held stayed in the air:
+/// the submitting thread waited 86-96 ms a frame for "lists in the air".
+/// On a copy queue the fetch starts at once. What it reads may then hold
+/// bytes of a later flight: its title bytes sent up (numbered sends after
+/// those of the flights landed; `Shadow::card_merge_relay` leaves them
+/// out) and what its shaders wrote, perhaps half written. The latter go
+/// into title memory early, as they could on the console, where the title
+/// reads memory the card is writing; that flight's own landing fetches
+/// them again, whole. shortcut: the copy queue reads buffers the host's
+/// queue holds in other states; buffers have no layout, and the hardware
+/// reads them as they are.
+fn relay_copy_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY_QUEUE").is_none_or(|v| v != "0"))
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
     list: Prelude,
+    /// A copy queue of the thread's own ([`relay_copy_queue`]), which
+    /// `list` is made for; `None`: the host's queue, and `list` is direct.
+    queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
@@ -3260,6 +3290,7 @@ impl Host {
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
+            sent_as,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -3376,13 +3407,37 @@ impl Host {
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let list = self.make_prelude()?;
+        // A copy queue and a copy list of its own, if the switch allows.
+        // SAFETY: plain object creation.
+        let copying: Option<(ID3D12CommandQueue, Prelude)> = relay_copy_queue()
+            .then(|| unsafe {
+                (|| -> windows::core::Result<(ID3D12CommandQueue, Prelude)> {
+                    let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })?;
+                    name(&queue, || "the relay's copy queue for card copies' pieces".into());
+                    let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.Close()?;
+                    Ok((queue, (allocator, list)))
+                })()
+                .map_err(|e| tracing::warn!(error = %e, "no copy queue for the relay's fetches: they go to the host's queue"))
+                .ok()
+            })
+            .flatten();
+        let (queue, list) = match copying {
+            Some((queue, list)) => (Some(queue), list),
+            None => (None, self.make_prelude()?),
+        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                queue,
                 fence,
                 event,
                 sent: 0,
@@ -3442,9 +3497,19 @@ impl Host {
                 }
             }
         }
+        // Every send up to the last of these plans' has run: the card has
+        // run their flights, which went to the queue behind those sends.
+        let landed_order = plans.iter().map(|p| p.sent_as).max().unwrap_or(0);
         if pieces.is_empty() {
-            // Nothing to fetch: every send so far is older than the next fetch.
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            // Nothing to fetch: every send so far is older than the next
+            // fetch on the host's queue; one on the copy queue may run
+            // beside later sends, so only those landed are of no more use.
+            let after = if relay_copy_queue() {
+                landed_order
+            } else {
+                *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            crate::shadow::relay_fetched(after);
             return;
         }
         if fetch.is_none() {
@@ -3461,7 +3526,7 @@ impl Host {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let ((allocator, list), copy_queue, fence, event, sent) = (f.list.clone(), f.queue.clone(), f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -3475,6 +3540,17 @@ impl Host {
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                if let Some(queue) = &copy_queue {
+                    // Beside the host's queue: the flights being landed
+                    // have run, so have the sends up to theirs; a later
+                    // send may run before, while or after the copy, and
+                    // the merge leaves its bytes out.
+                    queue.ExecuteCommandLists(&lists);
+                    queue.Signal(&fence, sent)?;
+                    fence.SetEventOnCompletion(sent, event)?;
+                    WaitForSingleObject(event, INFINITE);
+                    return Ok(landed_order);
+                }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
