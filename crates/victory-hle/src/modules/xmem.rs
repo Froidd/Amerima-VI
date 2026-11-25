@@ -351,9 +351,53 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // The whole-section view of our writes goes with it ([`whole_view`]):
+        // a write holds its slice's section, so none is under way.
+        let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.0 as usize));
+        if let Some(at) = whole {
+            use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+            // SAFETY: our view of this section, used by nothing now.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }) };
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// One view of our own on each whole section, by section handle, for the
+/// writes into physical pages (DirectStorage destinations): mapped on the
+/// first write and kept until the section goes. A view mapped and unmapped
+/// for every write cost a map, a commit and an unmap that flushes every
+/// core's TLB, thousands of times a second, all of them serialised with
+/// the title's own mappings and our guards' protection changes: run ds1's
+/// workers were busy 3-7 of 12 while reading 0.1-0.4 and decoding 0.2-1.6,
+/// at 25-60 MB/s with 200-500 reads waiting. A section of 6 GiB reserves
+/// that much address space and no memory until its pages are committed.
+/// `VICTORY_DSTORAGE_VIEWS=0`: a view per write, as before.
+static WHOLE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn whole_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// The address of the whole view of `section` ([`WHOLE`]), mapped now if
+/// it is not yet; `None` if Windows refuses it (the caller maps a view of
+/// its own then).
+fn whole_view(section: &Section) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = whole.get(&(section.0 as usize)) {
+        return Some(at);
+    }
+    // SAFETY: a section we own; length 0 maps all of it.
+    let at = unsafe { MapViewOfFile(section.0, FILE_MAP_WRITE, 0, 0, 0) };
+    if at.Value.is_null() {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no whole view of a physical section: a view per write");
+        return None;
+    }
+    whole.insert(section.0 as usize, at.Value as usize);
+    Some(at.Value as usize)
 }
 
 /// Where a page lives, or what a view starts with: a section and a page
@@ -549,10 +593,14 @@ impl std::fmt::Display for PhysicalWriteError {
 }
 
 /// A view of our own on consecutive slices of one section, committed and
-/// writable, unmapped when dropped.
+/// writable: part of the section's whole view ([`whole_view`]), which it
+/// keeps alive by holding the section, or else mapped for it alone and
+/// unmapped when dropped.
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    /// The section of a part of its whole view: nothing to unmap.
+    part_of: Option<Arc<Section>>,
 }
 
 impl View {
@@ -560,6 +608,17 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Result<View, PhysicalWriteError> {
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        if whole_views()
+            && let Some(base) = whole_view(&slice.section)
+        {
+            let at = base + offset as usize;
+            commit(at, len).map_err(PhysicalWriteError::Commit)?;
+            return Ok(View {
+                at: MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void },
+                len,
+                part_of: Some(slice.section.clone()),
+            });
+        }
         // SAFETY: slices of a section we own; the view is ours until dropped.
         let at = unsafe {
             MapViewOfFile(
@@ -573,7 +632,7 @@ impl View {
         if at.Value.is_null() {
             return Err(PhysicalWriteError::Map(std::io::Error::last_os_error()));
         }
-        let view = View { at, len };
+        let view = View { at, len, part_of: None };
         commit(at.Value as usize, len).map_err(PhysicalWriteError::Commit)?;
         Ok(view)
     }
@@ -589,8 +648,10 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(self.at) };
+        if self.part_of.is_none() {
+            // SAFETY: our view.
+            unsafe { UnmapViewOfFile(self.at) };
+        }
     }
 }
 
