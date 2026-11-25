@@ -859,9 +859,63 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// Copies left out because both sides were one host texture
+/// ([`copy_resource`], [`copy_texture_region`]) since the start, and of
+/// them those that would have moved texels (a box elsewhere in the same
+/// subresource).
+#[cfg(windows)]
+pub(crate) static SELF_COPIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a copy whose two sides are one host texture is left out (on by
+/// default; `VICTORY_SELF_COPY=1`: recorded, as before).
+///
+/// Two title textures over the same memory have one host texture between
+/// them. A copy between them is that texture copied onto itself, which the
+/// host does not allow (one subresource cannot be the copy's source and
+/// destination: its state is set to COPY_DEST, then to COPY_SOURCE, and
+/// the copy runs with its destination in the source state; the fork's
+/// debug layer: "CopyResource with its destination in the COPY_SOURCE
+/// state", a 2560x1440 depth texture, 37 times in a run). Whole or at the
+/// same place, the copy changes nothing; what the host's states say of
+/// the texture stays as it was. After fxceless/victory-fork commit
+/// a2537066 (fxceless; 402 such copies in a five-minute run there) and
+/// triippywhale 6e502b3b.
+///
+/// shortcut: a copy of a box to another place in the same subresource
+/// would move texels on the console; the host cannot record it as one
+/// copy, so it is left out too and counted ([`SELF_COPIES`]); a copy
+/// through a texture of ours would make it.
+#[cfg(windows)]
+fn self_copy_left_out(moves: bool, dst: This, src: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SELF_COPY").is_none_or(|v| v != "1")) {
+        return false;
+    }
+    let n = SELF_COPIES[0].fetch_add(1, Relaxed) + 1;
+    let moved = if moves { SELF_COPIES[1].fetch_add(1, Relaxed) + 1 } else { SELF_COPIES[1].load(Relaxed) };
+    if n == 1 || n.is_power_of_two() && n >= 256 || moves && moved.is_power_of_two() {
+        tracing::info!(
+            ?dst,
+            ?src,
+            copies = n,
+            moves = moved,
+            "a copy between two title textures that share one host texture is left out (VICTORY_SELF_COPY=1 records it)"
+        );
+    }
+    true
+}
+
+/// A copy location's subresource index, or `None` for a placed footprint.
+#[cfg(windows)]
+fn subresource(at: &CopyLocation) -> Option<u32> {
+    (at.kind == 0).then_some(at.footprint.offset as u32)
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
+        use windows::core::Interface;
         let Some(list) = host_list(this) else {
             return;
         };
@@ -880,6 +934,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
+            // One host texture on both sides: a copy onto itself.
+            if to.as_raw() == from.as_raw() && self_copy_left_out(false, dst, src) {
+                crate::texture::host_written(dst);
+                return;
+            }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             crate::texture::host_written(dst);
@@ -975,6 +1034,8 @@ extern "system" fn copy_texture_region(
             return;
         }
         let mut from = src;
+        // Both sides are the same subresource of one host texture (set below).
+        let mut same = false;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1007,12 +1068,24 @@ extern "system" fn copy_texture_region(
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
-            ensure_state(list, src.resource, COPY_SOURCE);
+            same = texture.as_raw() == to.as_raw() && subresource(&src).is_some() && subresource(&src) == subresource(&dst);
+            if !same {
+                ensure_state(list, src.resource, COPY_SOURCE);
+            }
             from.resource = texture.as_raw().cast_const().cast();
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
         list.twin_use(dst.resource, false, true);
+        if same {
+            // SAFETY: the title's box or null.
+            let corner = unsafe { source_box.as_ref() }.map_or((0, 0, 0), |b| (b[0], b[1], b[2]));
+            if self_copy_left_out(corner != (x, y, z), dst.resource, src.resource) {
+                crate::texture::host_written(dst.resource);
+                return;
+            }
+            ensure_state(list, src.resource, COPY_SOURCE);
+        }
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_written(dst.resource);
         let mut to_location = dst;
@@ -2440,6 +2513,94 @@ mod tests {
         eprintln!("verified global, ordinary and both depth-stencil UAV barrier targets");
         assert_eq!(release(colour), 0);
         assert_eq!(release(depth), 0);
+    }
+
+    /// A copy whose two sides are one host texture is left out and counted
+    /// (`self_copy_left_out`): whole, at the same place, and a box moved
+    /// within the subresource (counted as a move); a copy between two
+    /// subresources of one texture is recorded.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_of_a_texture_onto_itself_is_left_out() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        if crate::host::host().is_none() || std::env::var_os("VICTORY_SELF_COPY").is_some_and(|v| v == "1") {
+            return; // no host GPU here, or self-copies recorded
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let null = std::ptr::null();
+        let iid = ID3D12Resource::IID;
+        let mut texture = null;
+        assert_eq!(
+            crate::resource::create_committed(
+                null,
+                std::ptr::from_ref(&heap).cast(),
+                0,
+                std::ptr::from_ref(&desc).cast(),
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                null.cast(),
+                std::ptr::from_ref(&iid).cast(),
+                &mut texture,
+            ),
+            S_OK
+        );
+        let release = |resource| slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+        if crate::resource::host_resource(texture).is_none() {
+            release(texture);
+            return;
+        }
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let at = |sub: u64| {
+            // SAFETY: plain data; a placed footprint of zeros is never read
+            // for a subresource location.
+            let mut footprint: crate::resource::PlacedFootprint = unsafe { std::mem::zeroed() };
+            footprint.offset = sub;
+            CopyLocation {
+                resource: texture,
+                kind: 0,
+                footprint,
+            }
+        };
+        let before = SELF_COPIES.each_ref().map(|c| c.load(Relaxed));
+        copy_resource(list, texture, texture);
+        let (top, mip) = (at(0), at(1));
+        copy_texture_region(list, &top, 0, 0, 0, &top, null.cast());
+        let corner = [2u32, 2, 0, 4, 4, 1];
+        copy_texture_region(list, &top, 2, 2, 0, &top, &corner);
+        copy_texture_region(list, &top, 0, 0, 0, &top, &corner);
+        let after = SELF_COPIES.each_ref().map(|c| c.load(Relaxed));
+        assert!(after[0] >= before[0] + 4, "four copies onto themselves left out: {before:?} -> {after:?}");
+        assert!(after[1] > before[1], "the box moved within its subresource is counted as a move");
+        // Level 1 into level 0's corner: two subresources, a copy the host makes.
+        let small = [0u32, 0, 0, 4, 4, 1];
+        copy_texture_region(list, &top, 0, 0, 0, &mip, &small);
+        assert_eq!(SELF_COPIES[0].load(Relaxed) - after[0], 0, "a copy between two levels is recorded");
+        assert_eq!(close(list), S_OK);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+        assert_eq!(release(texture), 0);
+        eprintln!("verified copies onto themselves left out: {before:?} -> {after:?}");
     }
 
     #[test]
