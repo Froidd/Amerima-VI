@@ -4076,28 +4076,6 @@ impl Host {
         pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         fetch: &mut Option<RelayFetch>,
     ) {
-        // Sorted by copy and offset, neighbours joined (up to 1 MiB a run):
-        // fewer copies on the card and fewer merges into title memory (fork
-        // PR #824).
-        let mut pieces = pieces;
-        pieces.sort_unstable_by_key(|(s, lo, _)| (std::sync::Arc::as_ptr(s) as usize, *lo));
-        const MOST: usize = 1 << 20;
-        let mut total = 0u64;
-        let mut joined: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> =
-            Vec::with_capacity(pieces.len());
-        for (shadow, lo, hi) in pieces {
-            if let Some((last, first, end, _)) = joined.last_mut()
-                && std::sync::Arc::ptr_eq(last, &shadow)
-                && *end == lo
-                && hi - *first <= MOST
-            {
-                *end = hi;
-            } else {
-                joined.push((shadow, lo, hi, total));
-            }
-            total += (hi - lo) as u64;
-        }
-        let pieces = joined;
         if pieces.is_empty() {
             if inflight_fetch() {
                 // The next merge may be of a flight in the air now, with
@@ -4115,6 +4093,8 @@ impl Host {
         if inflight_fetch() {
             INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
         }
+        let piece_count = pieces.len() as u64;
+        let mut raw_pieces = pieces;
         // Sort by (shadow, offset) and coalesce adjacent dirty pieces (up to
         // 1 MiB per run) to cut CopyBufferRegion, ReadProcessMemory, guard
         // open, and NtWriteVirtualMemory calls per frame.
