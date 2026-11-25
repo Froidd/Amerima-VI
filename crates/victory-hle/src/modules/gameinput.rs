@@ -1095,6 +1095,23 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// The keys held now (`down`) in the order the documentation gives them:
+/// "New keys are added at the end of the array, and when a key is released,
+/// everything shifts down to fill in the gap." Keys of `previous` (the last
+/// poll's, in that order) still held keep their places; newly pressed ones
+/// follow. A scan of the host's keys finds them by code, which put a key
+/// pressed after another first when its code is lower (upstream VIctory pull
+/// request #927 by BastienRodz).
+#[cfg(any(windows, test))]
+fn press_order(previous: &[u8], down: &[u8]) -> Vec<u8> {
+    previous
+        .iter()
+        .filter(|vk| down.contains(vk))
+        .chain(down.iter().filter(|vk| !previous.contains(vk)))
+        .copied()
+        .collect()
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1158,6 +1175,9 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The virtual keys held at the last poll, in the order they were
+        /// pressed ([`super::press_order`]).
+        held_keys: Vec<u8>,
     }
 
     impl Source for Host {
@@ -1204,8 +1224,10 @@ mod host {
                     .collect();
                 down.extend(held);
             }
-            down.into_iter()
-                .map(|vk| KeyState {
+            self.held_keys = super::press_order(&self.held_keys, &down);
+            self.held_keys
+                .iter()
+                .map(|&vk| KeyState {
                     // SAFETY: plain query.
                     scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
                     virtual_key: vk,
@@ -1736,5 +1758,19 @@ mod tests {
         }
         assert_eq!(walk(hub, 0x28, at), Err(READING_NOT_FOUND));
         release(at);
+    }
+
+    #[test]
+    fn held_keys_keep_their_press_order() {
+        let held = press_order(&[], b"Z");
+        assert_eq!(held, b"Z");
+        // A has a lower code than Z, but Z was held first.
+        let held = press_order(&held, b"AZ");
+        assert_eq!(held, b"ZA");
+        assert_eq!(press_order(&held, b"ABZ"), b"ZAB");
+        // Z released: the rest shift down; pressed again, it goes last.
+        let held = press_order(&held, b"A");
+        assert_eq!(held, b"A");
+        assert_eq!(press_order(&held, b"AZ"), b"AZ");
     }
 }
