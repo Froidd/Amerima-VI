@@ -1773,11 +1773,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(stage) = p.stages.first()
-            && stage.shader.translated().is_some_and(|t| t.host.approximate)
-        {
-            crate::pipeline::note_approximate(&stage.shader);
-        }
+        note_if_approximate(p);
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -2536,10 +2532,24 @@ impl State {
         crate::indirect::done(list, &bounded);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            note_if_approximate(p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+}
+
+/// After a dispatch, direct or indirect: notes a compute program whose
+/// translation is approximate (`pipeline::note_approximate`). Only direct
+/// dispatches were noted, so the run log left out every approximate
+/// program the title dispatches indirectly (the G-buffer pass
+/// e4a9f58e3acfcf7b, dispatched indirectly every world frame, never showed).
+fn note_if_approximate(p: &crate::pipeline::host::HostPipeline) {
+    if let Some(stage) = p.stages.first()
+        && stage.shader.translated().is_some_and(|t| t.host.approximate)
+    {
+        crate::pipeline::note_approximate(&stage.shader);
     }
 }
 
