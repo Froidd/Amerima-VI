@@ -3509,4 +3509,63 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
+
+    /// With occlusion queries measured (`crate::query`, `VICTORY_OCCLUSION=1`),
+    /// queries around no draws resolve to zero samples in the title's buffer
+    /// once the submission has run, not the million made up before; one whose
+    /// list dropped a draw while it was open, and one begun but never ended
+    /// (its list ends it at close), resolve as before; the rest of the
+    /// buffer is left alone.
+    #[test]
+    fn measured_occlusion_queries_reach_the_titles_buffer() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        const OCCLUSION: u32 = 0;
+        crate::query::TEST_MEASURED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let heap = crate::query::heap_for_test(0, 4);
+        crate::query::TEST_MEASURED.store(false, std::sync::atomic::Ordering::Relaxed);
+        let null = std::ptr::null();
+        let mut results = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &buffer(64), 0, null.cast(), &RESOURCE_IIDS[0], &mut results),
+            S_OK
+        );
+        let (data, size) = buffer_bytes(results).unwrap();
+        assert_eq!(size, 64);
+        // SAFETY: 64 bytes of title memory.
+        unsafe { data.write_bytes(0xAB, 64) };
+        let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed]);
+        let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+        let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+        let (mut queue, mut allocator, mut list) = (null, null, null);
+        let queue_desc = [0u32; 4];
+        assert_eq!(crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+        assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator), S_OK);
+        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list), S_OK);
+        for index in 0..2 {
+            crate::list::query_begin(list, heap, OCCLUSION, index);
+            crate::list::query_end(list, heap, OCCLUSION, index);
+        }
+        // Query 2: a draw of its own dropped on this thread.
+        crate::list::query_begin(list, heap, OCCLUSION, 2);
+        crate::draw::drop_draw();
+        crate::list::query_end(list, heap, OCCLUSION, 2);
+        // Query 3: begun, never ended in this list.
+        crate::list::query_begin(list, heap, OCCLUSION, 3);
+        crate::list::resolve_queries(list, heap, OCCLUSION, 0, 3, results, 0);
+        crate::list::resolve_queries(list, heap, OCCLUSION, 3, 1, results, 24);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        crate::host::settle_for_fence();
+        // SAFETY: the submission has run; 64 bytes of title memory.
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u64>(), 8) };
+        assert_eq!(words[..2], [0, 0], "nothing was drawn, so nothing passed");
+        assert_eq!(words[2], 1 << 20, "a query with a dropped draw answers visible");
+        assert_eq!(words[3], 1 << 20, "a query never ended answers visible");
+        assert!(words[4..].iter().all(|&w| w == 0xABAB_ABAB_ABAB_ABAB), "the rest stays: {words:x?}");
+        for object in [list, allocator, queue, heap, results] {
+            slot::<Release>(object, 0x10)(object);
+        }
+    }
 }
