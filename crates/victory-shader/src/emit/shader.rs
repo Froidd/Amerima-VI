@@ -157,9 +157,17 @@ pub const USER_VIEW_BIAS: u32 = 0x103;
 /// a spilled user-data table (the ray-tracing structure builder's), one per axis on which
 /// their group is wider than one thread.
 pub const USER_DISPATCH_THREADS: u32 = 0x105;
+/// `RootType::Other` code of a user-data dword the host computes: the thread-group id in x
+/// of the first group of this dispatch part, added to the host's (`lower/groups.rs`). A host
+/// dispatch runs at most 65,535 groups in each dimension, the console's more in x: the host
+/// runs the groups past 65,535 as further parts with this dword at their first group, and
+/// binds it as 0 everywhere else. Asked by compute programs that read the group id in x.
+pub const USER_GROUP_BASE: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil (`[earlydepthstencil]`; no `SFI0` bit).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const DOUBLES: u64 = 1 << 2;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;

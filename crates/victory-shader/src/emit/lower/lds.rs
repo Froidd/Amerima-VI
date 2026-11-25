@@ -24,6 +24,23 @@ pub(super) enum Exchanged {
     /// `0 - x` and as `(x ^ !0) + 1` alike); the loop leaves and returns the
     /// same dwords as the console's atomic.
     Sub,
+    /// `ds_write_b8`/`_b16` and their `_d16_hi` forms: the dword with the bits
+    /// `keep` clears replaced by the data (shifted into place). One exchange
+    /// per lane where two atomics (clear, then set) let lanes writing the same
+    /// part of one dword in one instruction OR their values together (a value
+    /// no lane wrote) and let a reader in between see the part cleared; as
+    /// on the console, one of such lanes' values stands. After
+    /// fxceless/victory-fork#913 (SpaghettiMaster545). `VICTORY_LDS_PART_EXCHANGE=0`:
+    /// the two atomics, as before ([`part_exchange`]).
+    Part { keep: V },
+}
+
+/// Whether LDS byte and half writes are one exchange ([`Exchanged::Part`]);
+/// `VICTORY_LDS_PART_EXCHANGE=0`: two atomics, as before (part of the shader
+/// cache's key, `victory_gpu::shader_cache`).
+pub(super) fn part_exchange() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_PART_EXCHANGE").is_none_or(|v| v != "0"))
 }
 
 impl Exchanged {
@@ -54,6 +71,10 @@ impl Lower<'_> {
         let new = match how {
             Exchanged::Float { max } => self.lds_float_pick(old, data, max),
             Exchanged::Sub => self.s.m.bin(lp, Bin::Sub, old, data),
+            Exchanged::Part { keep } => {
+                let kept = self.s.m.bin(lp, Bin::And, old, keep);
+                self.s.m.bin(lp, Bin::Or, kept, data)
+            }
         };
         let prev = self.s.m.cmpxchg(lp, p, old, new);
         let done = self.s.m.cmp(lp, pred::EQ, prev, old);

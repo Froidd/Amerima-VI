@@ -116,6 +116,10 @@ fn build() -> &'static [u8; 32] {
                     "VICTORY_WAVE_LOCAL",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
+                    "VICTORY_LDS_PART_EXCHANGE",
+                    "VICTORY_EARLY_DEPTH",
+                    "VICTORY_D16_UINT",
+                    "VICTORY_PAGE_STRADDLE",
                 ]
                 .into_iter()
                 .chain(victory_shader::emit::RDNA2_SWITCHES)

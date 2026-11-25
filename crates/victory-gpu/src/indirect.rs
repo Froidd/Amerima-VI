@@ -52,7 +52,9 @@ cbuffer Record : register(b0) {
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
     // run is left empty and costs nothing. Bit 2: a draw record of
-    // MOST_DRAW vertices or indices an instance or more runs empty.
+    // MOST_DRAW vertices or indices an instance or more runs empty. Bit 3:
+    // a dispatch record's groups past 65,535 in x go to a second record,
+    // `records` records on (`bound_split`).
     uint has_count;
     uint count_offset;
 };
@@ -122,7 +124,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // Split (bit 3): the groups past 65,535 in x, up to 65,535 more, run
+        // as a second record (below), charged with the first.
+        uint rest = ((has_count & 8u) != 0 && g.x == 65535u) ? min(src_args.Load(src_at) - 65535u, 65535u) : 0u;
+        if (rest != 0 && g.y * g.z != 0 && g.x + rest > GROUPS / (g.y * g.z)) {
+            g = uint3(0, 0, 0);
+            rest = 0;
+        }
+        cost = (g.x + rest) * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -205,6 +214,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        // Split: the second record, `records` records on, takes the groups
+        // past 65,535 in x (none where the first is not full).
+        if (kind == 2 && (has_count & 8u) != 0) {
+            uint rest = groups.x == 65535u ? min(src_args.Load(src_at) - 65535u, 65535u) : 0u;
+            dst_args.Store3(records * stride + dst_at, uint3(rest, groups.yz));
         }
         dst_args.Store3(dst_at, groups);
         for (uint off = 12; off < stride; off += 4) {
@@ -341,7 +356,26 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, (false, false)).then_some(dst)
+}
+
+/// [`bound`] for dispatch records (`kind` 2) whose groups past 65,535 in x
+/// run as a second execution (`crate::draw`, after
+/// fxceless/victory-fork#834): the scratch buffer holds the clamped
+/// records at offset 0 and, `stride * records` bytes on, as many records
+/// again with the groups past 65,535 in x of each (up to 65,535 more; 0
+/// where it asked for fewer), y and z as the first. The budget charges
+/// both, and the 2^20 groups a dispatch may run hold for the two together.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let both = bytes.checked_mul(2).filter(|&b| b <= u64::from(u32::MAX))?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(both)?);
+    clamp_into(list, c, &dst, budget, src, count, spec, (false, spec.0 == 2)).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -361,7 +395,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, (true, false)).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -376,14 +410,14 @@ fn clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-    ahead: bool,
+    ahead_split: (bool, bool),
 ) -> bool {
     let before = list.indirect_state(dst);
     // Timed apart from the execution that follows it (`VICTORY_GPU_TIMING`:
     // the waits and the pass of ours, as the kind "clamp").
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("clamp of {} records of kind {}", spec.2, spec.0));
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_with(c, &list.list, (dst, before), budget, src, count, spec, ahead_split);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -401,10 +435,26 @@ fn record_clamp_as(
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_with(c, l, (dst, before), budget, src, count, spec, (ahead, false))
+}
+
+/// [`record_clamp_as`]; `split`: dispatch records' groups past 65,535 in x
+/// go to second records after the first ([`bound_split`]).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    ahead: bool,
+    (ahead, split): (bool, bool),
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -450,7 +500,7 @@ fn record_clamp_as(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants =
-        [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1) | (u32::from(most_draw()) << 2), count_offset];
+        [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1) | (u32::from(most_draw()) << 2) | (u32::from(split) << 3), count_offset];
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
@@ -1537,12 +1587,24 @@ void main() {
         );
         assert_eq!(after_src, initial_src, "src_args must remain untouched");
 
+        // The two groups of 64 records charge the budget one after the other
+        // in whichever order the card (or WARP, on several threads) runs them,
+        // and each takes its records in lane order: the two draws that fit are
+        // the first two real ones of the group that charged first, records 1
+        // and 2 of the first group or 64 and 65 of the second
+        // (fxceless/victory-fork#849, MamaLeVrai).
+        let kept_at: Vec<usize> = (0..RECORDS as usize)
+            .filter(|&i| out_words[i * 6] == (1 << 22) && out_words[i * 6 + 1] == 16)
+            .collect();
+        assert!(
+            kept_at == [1, 2] || kept_at == [64, 65],
+            "the first two real draws of the group that charged first fit the budget, not {kept_at:?}"
+        );
         let mut kept = 0usize;
         let mut zeroed = 0usize;
         for i in 0..RECORDS as usize {
             let rec = &out_words[i * 6..(i + 1) * 6];
             if rec[0] == (1 << 22) && rec[1] == 16 {
-                assert!(i == 1 || i == 2, "the first two real draws fit the budget");
                 kept += 1;
             } else {
                 assert_eq!((rec[0], rec[1]), (0, 0), "excess draw must be zeroed");
@@ -1617,6 +1679,115 @@ void main() {
         }
         assert_eq!(rec(4), [3, 2, 74, 94]);
         assert_eq!(spent, (1 << 23) - 1 + 6, "the empty records charge nothing");
+    }
+
+    /// Counts each group it runs at `x + base + 131072 * (y + 16 * z)`.
+    const SPLIT_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer First : register(b0) { uint base; };
+RWByteAddressBuffer hits : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID) {
+    uint prev;
+    hits.InterlockedAdd(4 * (g.x + base + 131072u * (g.y + 16u * g.z)), 1, prev);
+}
+"#;
+
+    /// One dispatch record of `asked` groups through the clamp, split
+    /// (`bound_split`'s two parts, the second with its first group at
+    /// 65,535) or not: how many times each group ran, and the budget spent.
+    fn split_run(warp: &mut WarpHarness, worker: &Clamp, asked: [u32; 3], split: bool) -> (Vec<u32>, u32) {
+        const STRIDE: u32 = 12;
+        const CELLS: usize = 131_072 * 48;
+        let (src_buf, src_ptr, _) = warp.shared_buffer(64);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer((CELLS * 4) as u64);
+        let dst_buf = warp.default_uav(u64::from(STRIDE) * 2);
+        let sig = warp.signature(2, STRIDE);
+        // SAFETY: buffers are mapped with the capacities above.
+        unsafe {
+            for (k, w) in asked.into_iter().enumerate() {
+                src_ptr.cast::<u32>().add(k).write_volatile(w);
+            }
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(hits_ptr, 0, CELLS * 4);
+        }
+        assert!(record_clamp_with(
+            &warp.clamp,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (2, STRIDE, 1),
+            (false, split),
+        ));
+        // SAFETY: an open list, the worker's root signature and pipeline,
+        // live buffers; the scratch buffer is in `INDIRECT_ARGUMENT`.
+        unsafe {
+            let l = &warp.list;
+            l.SetComputeRootSignature(&worker.root);
+            l.SetPipelineState(&worker.pso);
+            l.SetComputeRootUnorderedAccessView(1, hits_gpu);
+            l.SetComputeRoot32BitConstant(0, 0, 0);
+            l.ExecuteIndirect(&sig, 1, &dst_buf, 0, None, 0);
+            if split {
+                l.SetComputeRoot32BitConstant(0, 65535, 0);
+                l.ExecuteIndirect(&sig, 1, &dst_buf, u64::from(STRIDE), None, 0);
+            }
+        }
+        warp.submit_and_wait();
+        // SAFETY: the GPU is done; mapped host memory.
+        unsafe {
+            let hits = std::slice::from_raw_parts(hits_ptr.cast::<u32>().cast_const(), CELLS).to_vec();
+            (hits, budget_ptr.cast::<u32>().read_volatile())
+        }
+    }
+
+    /// A dispatch record of more than 65,535 groups in x, split in two
+    /// parts, runs each of its groups exactly once (up to 131,070 in x),
+    /// with y and z as asked, and the budget charges them all; unsplit,
+    /// the groups past 65,535 never run (fxceless/victory-fork#834's test).
+    #[test]
+    fn warp_split_runs_every_group_of_a_wide_dispatch_once() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let worker = compile_cs(&warp.device, SPLIT_CS).expect("split worker must compile");
+        // The last: 65,535 x 16 groups fit the 2^20 a dispatch may run, the
+        // whole 70,000 x 16 does not, so neither part runs.
+        let cases: [[u32; 3]; 8] = [
+            [1, 1, 1],
+            [65_535, 1, 1],
+            [65_536, 1, 1],
+            [89_968, 1, 1],
+            [131_070, 1, 1],
+            [200_000, 1, 1],
+            [70_000, 2, 3],
+            [70_000, 16, 1],
+        ];
+        for asked in cases {
+            let (hits, spent) = split_run(&mut warp, &worker, asked, true);
+            let fits = asked[0].min(131_070) * asked[1] * asked[2] <= 1 << 20;
+            let runs = if fits { asked[0].min(131_070) } else { 0 };
+            for z in 0..3u32 {
+                for y in 0..16u32 {
+                    let row = 131_072 * (y + 16 * z) as usize;
+                    let inside = y < asked[1] && z < asked[2];
+                    for x in 0..131_072u32 {
+                        let want = u32::from(inside && x < runs);
+                        assert_eq!(hits[row + x as usize], want, "asked {asked:?}: group ({x}, {y}, {z})");
+                    }
+                }
+            }
+            assert_eq!(spent, runs * asked[1] * asked[2] * 64, "asked {asked:?}: budget");
+        }
+        // Unsplit, as before: cut at 65,535 in x.
+        let (hits, spent) = split_run(&mut warp, &worker, [89_968, 1, 1], false);
+        assert!(hits[..65_535].iter().all(|&h| h == 1));
+        assert!(hits[65_535..].iter().all(|&h| h == 0));
+        assert_eq!(spent, 65_535 * 64);
     }
 
     /// Exercises `HostList::indirect_scratch`, `bound`, the scratch buffer's
