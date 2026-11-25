@@ -86,7 +86,9 @@ shaders and emulates the one instruction.
   bringing every numbered copy up to date around each such dispatch
   (`memory.rs`). Not yet run without quarantine: the builder's results rest
   on reads that gave zeros.
-- Five shadow-mask trace programs do not translate yet.
+- Five trace programs do not translate yet (`a descriptor's address or
+  format read as data`); none of them is bound in any run on record (see the
+  map below).
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped), and there are at most 1,023 copies (`memory.rs`,
   `COPIES`): the next thing the builder needs.
@@ -95,8 +97,143 @@ shaders and emulates the one instruction.
   through an edge.
 - Cost on the GPU is unmeasured.
 
+## The chain as mapped (2026-11-25)
+
+How it was found, so it can be done again:
+
+- `victory translate --list` prints a `marks:` line for every program of
+  the chain (`victory_shader::marks`): `ray test N (bvh64 a, bvh b; nodes by
+  address)`, `spilled user data` (the builder), `memory by address N`.
+  Offline census of the 19,108 containers the title asked for, with
+  `VICTORY_HOST_WAVE=32 victory translate --validate --pipelines --list
+  --jobs 6` (33 minutes on a shared machine), then `grep marks:`.
+- Bound: `first bind ... hash=` in the logs of `m4` (current main,
+  cutscene, builder off), `fx2` (older main, into gameplay, builder off)
+  and `bvh-q1` (builder on, quarantined). Dispatched: the
+  `frame-<n>-ops.txt` of `cap-m4` (1332, 1336, 1360), `cap-m5` (1322),
+  `cap-fx2` (1371, 1399, 2169), `cap-geom5` (1575) and, builder on,
+  `cap-bvh-m1` (3419).
+
+**Evidence** below is what those files say; **inference** is marked as
+such.
+
+### The programs (evidence)
+
+| Part | Found | Translate (32-lane host) | Bound in a run | Dispatched in a captured frame |
+|---|---|---|---|---|
+| Trace programs (the ray test; every one reads its nodes by address, 40 only the 32-bit form, 24 only the 64-bit form) | 64 | 59 validate and get a host pipeline; 5 refused | 14 (13 in all three runs, `caf96a3229145fa6` in `fx2` only) | the same 14; 8 to 13 of them and 10 to 16 dispatches a frame, none dropped |
+| Builder programs (spilled user-data table) | 52 | 52, with host pipelines | 35 | every stage dropped while the builder is off: 182 to 2,716 a captured frame, 387 to 5,730 a frame in the `m4` log |
+| Other programs reading title memory by address | none among the programs resource tracking accepts | | | |
+
+Wave64 forms of the trace programs: 6 get another form for 32-lane waves
+(`0f9382de73901605`, `ca91c1392fd098a4`, `d5f6125b52723fc9`,
+`f76abe011ea678b3`: without skips; `caf96a3229145fa6`: local waves, the
+idiom, exact), one is approximate: `4e816e1ef600ddcf` (local waves, any
+mask: a count or sum over the wave used as data), never bound in a run.
+None of the 14 that run is approximate.
+
+The five refused trace programs: `002e93a6cc2aa355`, `07c93bfb77fecebb`,
+`0e64f14fae060d04`, `96ccb14ef981fd85`, `dbdbf36298727135`, all `a
+descriptor's address or format read as data`. They load a buffer view's
+descriptor from the view heap at an index they compute (`s_load_dwordx4
+s[0:3], s[6:7], s21`), mask its address out of dwords 0 and 1 and walk the
+structure there (the fork's "five shadow-mask trace programs"; P-2's "5
+compute programs that read a heap buffer view's address"). The host has
+view addresses only for constant table places (`USER_VIEW_ADDRESS`), not
+by heap slot. **None of the five is bound in any log on record** (no
+`first bind` and no `shader does not translate` for them; translation
+happens at first use): they are not what keeps these scenes dark.
+(fxceless/victory-fork #156 adds view addresses by heap slot for them;
+unreviewed.)
+
+### One frame's order (evidence: `cap-m4` 1360, builder off)
+
+The trace dispatches, all indirect, run after the G-buffer, among the
+half- and sixteenth-resolution lighting passes, and before the deferred
+light draws:
+
+| Op | Program | Writes (UAVs; `f` = DXGI format) | Read next by |
+|---|---|---|---|
+| 3304, 3780 | `6d7fe7745ab9c6d8` (7 tests) | 1280x720 R32_UINT (packed light), R16G16_FLOAT, R16_UINT; reads the 2560x1440 normals and depth | `0873f80dd84a3c5c` (trace), then about 20 compute passes as SRV |
+| 3801 | `3592426e3e9142d8` (8) | 2304x576 R16_FLOAT | mesh/pixel draws |
+| 3816 | `f22a76fcb967ee59` (5) | buffers of 1280x720 x 4, x 8, x 24 bytes | `b58eb3ca6ee46427`, compute passes |
+| 3849 | `32ed072b9f845048` (2) | a 3,072-byte buffer | about 20 draws |
+| 4029, 4098 | `0873f80dd84a3c5c` (3) | a 1280x720 x 12-byte buffer | about 25 compute passes |
+| 4058 | `36f04a4ed0ad1d9b` (4) | 32x16 R16_FLOAT | compute passes |
+| 4104 | `b58eb3ca6ee46427` (8) | 1280x2560 R16_FLOAT | compute passes |
+| 4108, 4129 | `f607780aa8e502d0` (2) | a 160 KiB buffer | compute passes |
+| 5635 | `559d9f0184e15fe3` (2) | two 4096x3640 R8_UINT and a 15360x180 R32_UINT: the shadow-mask atlas and table (`capture.rs` describes the table) | `307e048e4cdd99d4`, then the light draws (vertex programs `25ebc92075b62822`, `1d7b30217b395cd8`, `72c739b61097456d` with many pixel programs) |
+
+Other frames add `a1b20bc47e3c9597`, `17829ac71aab4e8d`,
+`e8c962358d862e3f`, `afeea48bbb9913ad` (each 1280x720 R16_UINT), and
+`caf96a3229145fa6` (`fx2` 1399). Dropped in the same frames, besides the
+builder: the wave64 LDS programs whose host pipeline is refused
+(`02384a60fda6f2d0` near the start, `369cbe906ea72764`, and
+`2da4beb386509b77`, `2cc4c197ee29e291` between the two `6d7fe7745ab9c6d8`
+dispatches, among passes writing 160x90 R32_UINT packed light and 480x270
+targets), `f133e35efed2a48a` (after the traces), and in gameplay-side
+frames (`cap-geom5` 1575, `cap-bvh-m1` 3419; `fx2` log "dropped
+1.0/frame") `5dc3b25986622949` and `6f225b641c5b0708`, just before the
+traces among 64x64, 512x512 and 3x3 passes.
+
+With the builder on (`cap-bvh-m1` 3419), 1,476 builder dispatches a frame:
+per-object stages from before the traces to the end of the frame, and
+single dispatches of the top-level stages (`f94e5d8bf4e1cf05`,
+`190fbf0ebe040169`, `35e51bb27a463294`, `c85822de2e41cfaa`, ...) at the
+very end, after the traces. So a frame's traces walk what the builder made
+the frame before.
+
+The `fx2` gameplay frame 2169 (an interior) has none of the trace
+programs and none of the light draws above; why is not known (a capture
+that cuts the frame elsewhere, or another path in gameplay).
+
+### What keeps the light black, ranked
+
+1. **The irradiance-cache programs are refused** (others own them):
+   `5dc3b25986622949`, `6f225b641c5b0708` (`a wave sum of doubles where
+   not every lane runs`). *Evidence*: dropped in each captured frame that
+   has them and about once a frame in `fx2`'s gameplay log; in `m4`'s
+   cutscene they are refused once and not dispatched again. *Inference*: that they are the cache's shading, from
+   #156's description (unverified) and their shape (15 image stores, 3D
+   and cube textures, sums of doubles, no ray test). If so, indirect light
+   read from the cache is zero whatever the traces do. They need no
+   builder: the first thing to try.
+2. **The wave64 LDS programs without a host pipeline** (others own them):
+   `2da4beb386509b77` and `2cc4c197ee29e291` sit inside the sixteenth-
+   resolution packed-light passes between the trace dispatches;
+   `02384a60fda6f2d0`, `369cbe906ea72764` and `6b82bc7d22016cb5` are
+   dropped too. *Evidence*: dropped every frame. *Inference*: that
+   2da4/2cc4 resolve or filter the traced light.
+3. **The builder is off, so the traces walk structures nobody builds this
+   run.** *Evidence*: the 14 trace programs run every frame with every
+   builder stage dropped; the builder's top-level stages run after the
+   traces when it is on. *Inference*: the dynamic structures and the
+   top level that names the static ones are the builder's, so with it off
+   rays find nothing or stale nodes. Not known: whether the static world's
+   shipped structures are reachable without it (#156 claims static-world
+   shadows with the builder off, unverified). Needs the builder on with
+   title memory by address that holds (`memory.rs`, the memory agent).
+4. **`f133e35efed2a48a`** (`a lane mask exchanged where not every lane
+   runs`, others own it), dropped after the traces in some frames.
+5. Not in the way in these scenes: the five refused trace programs (never
+   bound) and the one approximate trace program (never bound).
+
+The shortest list for a first ray-traced light, in dependency order:
+(a) the two irradiance-cache programs translated; (b) 2da4/2cc4 with host
+pipelines; (c) then a capture that dumps the trace programs' UAV textures
+(no such switch exists: `VICTORY_DUMP_TARGETS` covers render targets
+only), to see whether the traced light is non-zero with the builder off;
+(d) if it is zero, the builder on with memory by address that holds.
+
+Not verified: no title run was made for this map; the scenes are the
+opening cutscene and the start of gameplay; frames of an older main
+(`fx2`, `geom5`, `bvh-m1`) may differ from current main in what is
+dropped.
+
 ## Where to look
 
+- `crates/victory-shader/src/marks.rs`: how `translate --list` finds the
+  programs of the chain.
 - `crates/victory-shader/src/bvh.rs`: the reference for the node test.
 - `crates/victory-shader/src/emit/lower.rs`: the lowering of the two
   instructions and of memory by address (`Lower::memory`).
