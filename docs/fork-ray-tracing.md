@@ -295,6 +295,20 @@ that cuts the frame elsewhere, or another path in gameplay).
    title memory by address that holds (`memory.rs`): it holds since the
    evening of 2026-11-25 (see Known gaps); what is in the way now is the
    title stopping in those runs and the frame time.
+   *Evidence (run `rtl-d1`, builder off, 900 s through the opening into
+   the room, 2026-11-25)*: the trace programs' dispatches ask for title
+   memory by address 16 times a frame, and in 90 logged frames (outdoor
+   shots, interiors, the room) not one lane of them touched a page by
+   address: no fault, no page named, no copy numbered. With the builder
+   off the traces never fetch a node: the structure they start from is
+   not there (no root constant is a title address either). So the shipped
+   static structures are not reached without the builder, and every
+   traced term is "no hit". (The 1280x720 R11G11B10 target found zero at
+   a frame's end in `rtl-c1` is written by indirect tile passes,
+   44fdeb707f882b7d and 03c01507703d7449, whose tile classification
+   2b17036bf3a1d615/f8a6133bfedc5759 runs; a frame's end shows only the
+   last state of a target, which says nothing of what the pass wrote
+   in between: not followed further.)
 4. **`f133e35efed2a48a`** (`a lane mask exchanged where not every lane
    runs`, others own it), dropped after the traces in some frames.
 5. Not in the way in these scenes: the five trace programs that were
