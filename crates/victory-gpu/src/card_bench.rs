@@ -194,3 +194,116 @@ fn card_bench_copies_up() {
         println!("copies up, {RANGES} ranges of {} KiB, {how}: {ms:.2} ms", RANGE >> 10);
     }
 }
+
+/// Every thread reads a table at an index of its own, as translated shaders
+/// read the tables by view heap slot (`descriptor::host`: strides, kinds,
+/// addresses), eight reads each, the indices spread over the whole table.
+const SPREAD: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0)"
+cbuffer Size : register(b0) { uint entries; };
+ByteAddressBuffer table : register(t0);
+RWByteAddressBuffer sums : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint x = id.x * 2654435761u + 12345u;
+    uint sum = 0;
+    [unroll]
+    for (uint k = 0; k < 8; k++) {
+        x = x * 1664525u + 1013904223u;
+        sum += table.Load((x % entries) * 4u);
+    }
+    if (sum == 0x7fffffffu) sums.Store(0, sum);
+}
+"#;
+
+/// A buffer of `size` bytes in a heap of `heap` (properties), common.
+fn buffer_in(heap: &D3D12_HEAP_PROPERTIES, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    let host = host()?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain buffer creation.
+    unsafe { host.device.CreateCommittedResource(heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer) }.ok()?;
+    buffer
+}
+
+/// Tables read divergently by every thread (1M threads, 8 reads each) from
+/// the upload heap (where the tables by view heap slot are), from memory
+/// the CPU maps write-back (where small title buffers' copies are), from
+/// the card's own memory, and from the card's memory the CPU writes
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR) where the device has it.
+#[test]
+#[ignore = "a measurement on the host adapter: run with --ignored --nocapture"]
+fn card_bench_tables() {
+    let Some(host) = host() else {
+        return;
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: the struct the feature names, of its size.
+    let gpu_upload = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
+        )
+    }
+    .is_ok()
+        && options.GPUUploadHeapSupported.as_bool();
+    println!("GPU upload heap (resizable BAR): {gpu_upload}");
+    let spread = compile(&host.device, SPREAD);
+    let Some(sums) = host.uav_buffer(256) else {
+        return;
+    };
+    // SAFETY: a live buffer.
+    let sums = unsafe { sums.GetGPUVirtualAddress() };
+    let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let card_cpu = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+    let mapped = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    };
+    for entries in [1u32 << 16, 1 << 20] {
+        let size = u64::from(entries) * 4;
+        let mut kinds = vec![
+            ("upload heap", buffer_in(&upload, size, D3D12_RESOURCE_STATE_GENERIC_READ)),
+            ("mapped write-back", buffer_in(&mapped, size, D3D12_RESOURCE_STATE_COMMON)),
+            ("the card's memory", buffer_in(&card, size, D3D12_RESOURCE_STATE_COMMON)),
+        ];
+        if gpu_upload {
+            kinds.push(("the card's memory the CPU writes", buffer_in(&card_cpu, size, D3D12_RESOURCE_STATE_GENERIC_READ)));
+        }
+        for (name, table) in kinds {
+            let Some(table) = table else {
+                println!("{name}: no buffer");
+                continue;
+            };
+            // SAFETY: a live buffer.
+            let at = unsafe { table.GetGPUVirtualAddress() };
+            let ms = timed(|list| {
+                // SAFETY: an open list; the pass's own root signature and
+                // pipeline; live buffers; every index lies in the table.
+                unsafe {
+                    list.list.SetComputeRootSignature(&spread.root);
+                    list.list.SetPipelineState(&spread.pso);
+                    list.list.SetComputeRoot32BitConstants(0, 1, (&raw const entries).cast(), 0);
+                    list.list.SetComputeRootShaderResourceView(1, at);
+                    list.list.SetComputeRootUnorderedAccessView(2, sums);
+                    list.list.Dispatch((1 << 20) / 64, 1, 1);
+                }
+            });
+            println!("table of {} KiB, 1M threads x 8 reads, {name}: {ms:.2} ms", size >> 10);
+        }
+    }
+}

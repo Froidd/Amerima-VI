@@ -176,7 +176,9 @@ of `VICTORY_CARD_BUFFERS_MIN_MB`, 1, or more on the card, up to
 reads and remappings wait for each other only where their bytes meet),
 `VICTORY_INDIRECT_WINDOW=0` (indirect draws that walk an argument buffer
 read records clamped a window at a time, S-8), `VICTORY_INDIRECT_CARD_BUDGET=0`
-(the clamp's budget in the card's memory, S-8), `VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
+(the clamp's budget in the card's memory, S-8), `VICTORY_SLOT_TABLES_CARD=0`
+(the tables by view heap slot in the card's memory the CPU writes, where
+the device has it, S-10), `VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
 2026-11-25 where `emit/bitcode/converge.rs` proves its barriers, as the
 other wave64 forms that add barriers; `=1` the unproved forms).
 `VICTORY_SHADER_OPT=0` turns the shader clean-up passes off.
