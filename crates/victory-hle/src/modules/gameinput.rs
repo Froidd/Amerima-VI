@@ -330,15 +330,18 @@ struct Slot {
     latch: Latch,
 }
 
-/// Whether presses are latched ([`Latch`]): only with
-/// `VICTORY_INPUT_LATCH=1`. Off by default, since it departs from what the
-/// real `GetCurrentReading` returns.
+/// Whether presses are latched ([`Latch`]): yes unless
+/// `VICTORY_INPUT_LATCH=0`. It departs from what the real
+/// `GetCurrentReading` returns, so upstream has it opt-in; here it is the
+/// default since 2026-11-25, because the title runs at a few frames a second
+/// in the world, where a quick press falls between two of its reads (a
+/// 15-minute play session kept 16 such presses, run `play-2`).
 fn latch_enabled() -> bool {
     latch_asked(std::env::var_os("VICTORY_INPUT_LATCH").as_deref())
 }
 
 fn latch_asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+    value.is_none_or(|v| v != "0")
 }
 
 /// A title that reads only the current state once a frame misses a tap that
@@ -1549,9 +1552,9 @@ mod tests {
 
     #[test]
     fn the_latch_is_off_unless_asked_for() {
-        assert!(!latch_asked(None));
+        assert!(latch_asked(None));
         assert!(!latch_asked(Some("0".as_ref())));
-        assert!(!latch_asked(Some("".as_ref())));
+        assert!(latch_asked(Some("".as_ref())));
         assert!(latch_asked(Some("1".as_ref())));
     }
 

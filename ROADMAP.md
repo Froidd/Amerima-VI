@@ -269,7 +269,8 @@ what the card writes into linear textures going back to title memory
 (`VICTORY_TEXTURE_BACK`, P-9) the user reports that it works: the character
 and the boat behave in the water. The run also carried the fork's relay
 re-fetch, the indirect record limit, the self-copy guard, the efficiency
-mode opt-out and upstream's input changes with `VICTORY_INPUT_LATCH=1`.
+mode opt-out and upstream's input changes with `VICTORY_INPUT_LATCH=1`
+(the default since then; `=0` goes back).
 The view under water is right too (the user's report). The log: about 28
 textures and 12 MB brought back a frame, 189 ms a frame median over the
 session (127-1,164), no device removal; the input latch kept 16 taps.
