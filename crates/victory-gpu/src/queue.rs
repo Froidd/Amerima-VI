@@ -160,12 +160,16 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
+        #[cfg(feature = "diagnostics")]
+        let _origin = crate::submits::origin(crate::submits::title(queue(this).kind));
         host.execute_late(taken, order);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        let _origin = crate::submits::origin(crate::submits::title(queue(this).kind));
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
@@ -241,6 +245,8 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        let _origin = crate::submits::origin(crate::submits::title(queue(this).kind));
         host.execute(&now);
     }
     if cut < lists.len() {
@@ -307,6 +313,91 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 #[cfg(windows)]
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Whether held parts that become free one after another run as one host
+/// submission ([`Together`]; on by default, `VICTORY_HELD_TOGETHER=0` runs
+/// each alone, as before).
+///
+/// The title's four compute queues each submit their lists one at a
+/// time, each behind a wait for a value another queue's list writes when
+/// it is done; we hold them and run each part when its value is there,
+/// and every part was a host submission of its own, waited for (frame
+/// 1,521 of `speed-card-r2-s8`: 44 parts run from what queues held, most
+/// of one list, against 42 submissions the title made). The value a held
+/// part waits for is mostly one the part just run writes at the bottom
+/// of its pipe: its lists say so when they are recorded. So a part whose
+/// waits the parts already taken will meet goes into the same host
+/// submission behind them: the card runs them in that order on its one
+/// queue, as it ran them one after another before, and their values are
+/// written in that order once the submission has run, before anything
+/// else looks. What is not known (a timestamp, a wait for a fence, a
+/// signal of the title's, a value no taken part writes) runs what is
+/// taken first, as before.
+#[cfg(windows)]
+fn together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_TOGETHER").is_none_or(|v| v != "0"))
+}
+
+/// Held parts taken to run as one host submission ([`together`]).
+#[cfg(windows)]
+#[derive(Default)]
+struct Together {
+    parts: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+}
+
+#[cfg(windows)]
+impl Together {
+    /// Whether the bottom-of-pipe writes of the parts taken, done in order,
+    /// leave `wait` met: the last of them that touches its place decides.
+    fn meets(&self, wait: &crate::list::ValueWait) -> bool {
+        let mut last = None;
+        for (lists, order) in &self.parts {
+            for &i in order {
+                if let Some(met) = lists[i].host().writes_meet(wait) {
+                    last = Some(met);
+                }
+            }
+        }
+        last == Some(true)
+    }
+
+    /// Runs the parts taken as one host submission and waits for it; their
+    /// host lists are used again. Whether there were any.
+    fn run(&mut self, forcing: bool) -> bool {
+        if self.parts.is_empty() {
+            return false;
+        }
+        let parts = std::mem::take(&mut self.parts);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::PartsRunTogether, parts.len() as u64 - 1);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = forcing;
+        let ran = match crate::host::host() {
+            Some(host) => {
+                #[cfg(feature = "diagnostics")]
+                let _origin = crate::submits::origin(if forcing {
+                    crate::submits::HELD_AT_PRESENT
+                } else {
+                    crate::submits::HELD
+                });
+                let runs: Vec<&crate::host::HostList> = parts
+                    .iter()
+                    .flat_map(|(lists, order)| order.iter().map(|&i| lists[i].host()))
+                    .collect();
+                host.execute(&runs);
+                true
+            }
+            None => false,
+        };
+        if ran {
+            for (lists, order) in parts {
+                crate::list::recycle(lists, &order);
+            }
+        }
+        true
+    }
+}
+
 /// Runs what waiting queues hold as far as their fences have been reached,
 /// each queue's in the order it was given. With `force`, bypass waits only
 /// after running all ready work. Called after a signal or a submission
@@ -318,6 +409,8 @@ pub(crate) fn release_held(force: bool) {
     }
     let _one = lock(&RELEASING);
     let mut forcing = false;
+    let mut taken = Together::default();
+    let batching = together() && !crate::host::late();
     loop {
         let queues = lock(&WAITING).clone();
         if queues.is_empty() {
@@ -334,7 +427,11 @@ pub(crate) fn release_held(force: bool) {
                     Some(&Held::Wait(fence, value, _)) if !forcing && !fence_met(fence, value) => {
                         break;
                     }
-                    Some(Held::Value(wait)) if !forcing && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !forcing && !value_met(wait) && !taken.meets(wait) => break,
+                    // A signal is set when what is before it has run.
+                    Some(Held::Signal(..)) => {
+                        taken.run(forcing);
+                    }
                     Some(_) => {}
                 }
                 match held.remove(0) {
@@ -379,16 +476,32 @@ pub(crate) fn release_held(force: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
+                        if batching && !forcing {
+                            // Run with the parts taken before it, later.
+                            taken.parts.push((lists, order));
+                        } else if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
+                            #[cfg(feature = "diagnostics")]
+                            let _origin = crate::submits::origin(if forcing {
+                                crate::submits::HELD_AT_PRESENT
+                            } else {
+                                crate::submits::HELD
+                            });
                             host.execute_late(lists, order);
                         } else {
+                            taken.run(forcing);
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
+                                #[cfg(feature = "diagnostics")]
+                                let _origin = crate::submits::origin(if forcing {
+                                    crate::submits::HELD_AT_PRESENT
+                                } else {
+                                    crate::submits::HELD
+                                });
                                 match crate::host::host() {
                                     Some(host) => {
                                         host.execute(&runs);
@@ -428,12 +541,17 @@ pub(crate) fn release_held(force: bool) {
             }
         }
         if !moved {
+            // What the taken parts write may free more.
+            if taken.run(forcing) {
+                continue;
+            }
             if !force || forcing {
                 break;
             }
             forcing = true;
         }
     }
+    taken.run(forcing);
 }
 
 /// Whether a queue may pass `wait`: memory holds the value, or, with
@@ -597,6 +715,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        let _origin = crate::submits::origin(if this.is_null() {
+            crate::submits::OTHER
+        } else {
+            crate::submits::title(queue(this).kind)
+        });
         host.execute(&host_lists);
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence

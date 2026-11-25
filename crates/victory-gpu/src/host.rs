@@ -77,6 +77,12 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The last submission the host has seen finish ([`FINISHED`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -3290,7 +3296,12 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`relay`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `relay`).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    ///
+    /// `start` (diagnostics, `crate::submits`): a list that stamps the
+    /// submission's start, run just ahead of the copies up if there are
+    /// any (and taken), so that the stamps time the card's work, not our
+    /// recording of it.
+    fn card_before(&self, runs: &[&HostList], flown: bool, start: &mut Option<ID3D12CommandList>) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -3421,7 +3432,10 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    match start.take() {
+                        Some(start) => self.queue.ExecuteCommandLists(&[Some(start), Some(list.cast()?)]),
+                        None => self.queue.ExecuteCommandLists(&[Some(list.cast()?)]),
+                    }
                     Ok(())
                 })()
             };
@@ -4394,9 +4408,30 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        let card = self.card_before(runs, flown);
+        // Diagnostics: the card's busy and idle time per submission
+        // (`crate::submits`).
+        #[cfg(feature = "diagnostics")]
+        let stamped = if timing() { None } else { crate::submits::begin(&self.queue) };
+        #[cfg(feature = "diagnostics")]
+        let mut start = stamped.and_then(|slot| crate::submits::stamp(slot, crate::submits::START));
+        #[cfg(not(feature = "diagnostics"))]
+        let mut start = None;
+        let card = self.card_before(runs, flown, &mut start);
+        #[cfg(feature = "diagnostics")]
+        if let Some(slot) = stamped {
+            lists.insert(0, crate::submits::stamp(slot, crate::submits::LISTS));
+            // No copies up: the start goes just before the lists.
+            if let Some(start) = start {
+                lists.insert(0, Some(start));
+            }
+            lists.push(crate::submits::stamp(slot, crate::submits::LISTS_END));
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(slot) = stamped {
+            lists.push(crate::submits::stamp(slot, crate::submits::END));
         }
         phase.end(Phase::Card);
         let prepared = std::time::Instant::now();
@@ -4413,7 +4448,12 @@ impl Host {
             }
             phase.end(Phase::Send);
             let back = declared_writes(runs);
-            let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            let writes: Vec<_> = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            #[cfg(feature = "diagnostics")]
+            match stamped {
+                Some(slot) => crate::submits::sent(slot, this_submission, runs.len(), !back.is_empty() || !writes.is_empty(), 0),
+                None => crate::submits::unstamped(runs.len(), !back.is_empty() || !writes.is_empty(), 0),
+            }
             phase.end(Phase::Tail);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -4546,10 +4586,17 @@ impl Host {
         // shader writes, no value written when it is done. The wait for
         // such a one is only for order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if back.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        let nothing_back = back.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty());
+        #[cfg(feature = "diagnostics")]
+        if nothing_back {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        match stamped {
+            Some(slot) => crate::submits::sent(slot, 0, runs.len(), !nothing_back, gpu.as_micros() as u64),
+            None => crate::submits::unstamped(runs.len(), !nothing_back, gpu.as_micros() as u64),
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         for list in runs {
@@ -5643,6 +5690,26 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// What this list's bottom-of-pipe writes (done once it has run) do to
+    /// `wait`: `Some(true)` if one writes a value at its very place that
+    /// meets it, `Some(false)` if one touches its place in another way (a
+    /// timestamp, another width: not known), `None` if none touches it. The
+    /// last write to the place decides, as when they are done in order.
+    pub(crate) fn writes_meet(&self, wait: &crate::list::ValueWait) -> Option<bool> {
+        let (address, bytes) = wait.place();
+        let mut found = None;
+        for (at, what, n) in &self.deferred().writes {
+            if *at >= address + bytes || address >= *at + *n {
+                continue;
+            }
+            found = Some(match what {
+                crate::queue::Written::Value(v) if *at == address && *n >= bytes => wait.holds_for(*v),
+                _ => false,
+            });
+        }
+        found
+    }
+
     /// The list's buffers for `crate::indirect::window_check`.
     pub(crate) fn window_check(&self) -> Option<&crate::indirect::WindowCheck> {
         self.window_check.get_or_init(crate::indirect::WindowCheck::new).as_ref()
@@ -6713,10 +6780,16 @@ impl Host {
             copy.close();
             match slot {
                 Some(i) => {
+                    #[cfg(feature = "diagnostics")]
+                    let _origin = crate::submits::origin(crate::submits::PRESENT);
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
                 }
-                None => self.execute(&[copy]),
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    let _origin = crate::submits::origin(crate::submits::PRESENT);
+                    self.execute(&[copy])
+                }
             }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {

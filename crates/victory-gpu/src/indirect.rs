@@ -363,6 +363,10 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
+    // Timed apart from the execution that follows it (`VICTORY_GPU_TIMING`:
+    // the waits and the pass of ours, as the kind "clamp").
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("clamp of {} records of kind {}", spec.2, spec.0));
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
