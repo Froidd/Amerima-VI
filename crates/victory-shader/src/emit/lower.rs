@@ -4710,8 +4710,16 @@ impl<'a> Lower<'a> {
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
-            // The source sits in the address field.
+            // The source sits in the address field. A source lane outside EXEC gives 0
+            // (measured on RDNA2, gfx1036, by Leonida: ubiquitarianism/leonida).
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
+            let x = match guard {
+                Some(g) => {
+                    let z = self.s.m.i32(0);
+                    self.s.m.select(c, g, x, z)
+                }
+                None => x,
+            };
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let src = if offset & 0x8000 != 0 {
@@ -6903,7 +6911,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -6917,7 +6925,7 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -7012,12 +7020,41 @@ impl<'a> Lower<'a> {
             self.read_lane(x, src)
         };
         let mut enable = None;
+        // A source lane outside EXEC (measured on RDNA2, gfx1031, 14,412 cases, by Leonida:
+        // ubiquitarianism/leonida docs/shader_validation.md): without fetch-inactive DPP16
+        // gives 0 with bound_ctrl and leaves the lane unwritten without, DPP8 gives 0; with
+        // fetch-inactive the source's register as it is.
+        let (fi, zero_inactive) = match dpp {
+            Dpp::Lanes { fi, .. } => (fi, true),
+            Dpp::Row { fi, bound_ctrl, .. } => (fi, bound_ctrl),
+        };
+        if let Some(g) = guard
+            && !fi
+        {
+            let i32t = self.s.t.i32;
+            let gi = self.s.m.cast(c, Cast::ZExt, g, i32t);
+            let at = if mesh_quad {
+                self.quad_pick(gi, src)
+            } else {
+                self.read_lane(gi, src)
+            };
+            let z = k(self, 0);
+            let on = self.s.m.cmp(c, pred::NE, at, z);
+            if zero_inactive {
+                r = self.s.m.select(c, on, r, z);
+            } else {
+                enable = Some(on);
+            }
+        }
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(match enable {
+                    Some(e) => self.s.m.bin(c, Bin::And, e, inside),
+                    None => inside,
+                });
             }
         }
         if let Some((rows, banks)) = masks {
