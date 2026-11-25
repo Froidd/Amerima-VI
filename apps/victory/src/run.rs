@@ -20,12 +20,14 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    let build = victory_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    apply_title_patches(&mut prepared, build)?;
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -315,9 +317,143 @@ impl LoaderLock {
     }
 }
 
+/// One title-code patch for [`victory_loader::PreparedImage::patch`], with
+/// the name the run logs.
+#[cfg(windows)]
+type TitlePatch = (String, u32, Vec<u8>, Vec<u8>);
+
+/// Makes the known build's code patches in the prepared copy, then any
+/// given by hand, and logs each. The bytes each expects must all be there
+/// before any is written (a patch for another build of the title is an
+/// error and changes nothing), and a patched copy has a file name of its
+/// own. After fxceless/victory-fork#798 (Kyle S).
+#[cfg(windows)]
+fn apply_title_patches(
+    prepared: &mut victory_loader::PreparedImage,
+    build: Option<&victory_game::KnownBuild>,
+) -> Result<()> {
+    let patches = title_patches(
+        build,
+        // `VICTORY_TITLE_PATCHES=0`: none of the known build's patches (for
+        // whoever brings the title's FSR 4 path up).
+        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0"),
+        // `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`: more, for
+        // experiments; each checked like the known ones.
+        &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
+    )?;
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let runs: Vec<_> = patches
+        .iter()
+        .map(|(_, rva, old, new)| (*rva, old.clone(), new.clone()))
+        .collect();
+    prepared
+        .patch(&runs)
+        .context("title patches (VICTORY_TITLE_PATCHES=0 leaves the known build's out)")?;
+    for (name, rva, old, new) in &patches {
+        println!(
+            "title patch    +{rva:#x} {name}: {} -> {}",
+            hex(old),
+            hex(new)
+        );
+    }
+    Ok(())
+}
+
+/// The patches a run makes: the known build's when `known` (none for an
+/// unknown build), then those of `spec`, `<rva>:<old hex>:<new hex>`
+/// entries separated by commas.
+#[cfg(windows)]
+fn title_patches(
+    build: Option<&victory_game::KnownBuild>,
+    known: bool,
+    spec: &str,
+) -> Result<Vec<TitlePatch>> {
+    let mut patches = Vec::new();
+    if known {
+        for p in build.map_or(&[][..], |b| b.patches) {
+            patches.push((
+                p.name.to_owned(),
+                p.rva,
+                p.expect.to_vec(),
+                p.write.to_vec(),
+            ));
+        }
+    }
+    for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
+        let parts: Vec<&str> = one.split(':').collect();
+        anyhow::ensure!(
+            parts.len() == 3,
+            "VICTORY_TITLE_PATCH entry is not <rva>:<old>:<new>: {one}"
+        );
+        let rva = parts[0].trim();
+        let rva = rva
+            .strip_prefix("0x")
+            .or_else(|| rva.strip_prefix("0X"))
+            .unwrap_or(rva);
+        let rva = u32::from_str_radix(rva, 16)
+            .with_context(|| format!("VICTORY_TITLE_PATCH entry's RVA: {one}"))?;
+        patches.push((
+            "VICTORY_TITLE_PATCH".to_owned(),
+            rva,
+            from_hex(parts[1])?,
+            from_hex(parts[2])?,
+        ));
+    }
+    Ok(patches)
+}
+
+/// Bytes as lower-case hex.
+#[cfg(windows)]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bytes from hex digits.
+#[cfg(windows)]
+fn from_hex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    anyhow::ensure!(
+        s.is_ascii() && s.len().is_multiple_of(2),
+        "not an even number of hex digits: {s}"
+    );
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).with_context(|| format!("not hex: {s}")))
+        .collect()
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn title_patches_come_from_the_build_and_the_switch() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        let known = super::title_patches(Some(build), true, "").unwrap();
+        assert_eq!(known.len(), build.patches.len());
+        assert!(
+            super::title_patches(Some(build), false, "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(super::title_patches(None, true, " ").unwrap().is_empty());
+
+        let extra = super::title_patches(None, true, "0x1A2b:9090:cc90, 30:00:01").unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0].1, 0x1a2b);
+        assert_eq!(extra[0].2, [0x90, 0x90]);
+        assert_eq!(extra[0].3, [0xcc, 0x90]);
+        assert_eq!(extra[1].1, 0x30);
+        assert_eq!(super::hex(&extra[0].3), "cc90");
+        let both = super::title_patches(Some(build), true, "30:00:01").unwrap();
+        assert_eq!(both.len(), build.patches.len() + 1);
+
+        for bad in ["30:00", "zz:00:01", "30:0:01", "30:00:0g", "30:é0:01"] {
+            assert!(super::title_patches(None, true, bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
