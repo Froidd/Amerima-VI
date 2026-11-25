@@ -200,48 +200,79 @@ pub fn run(
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
-    let total = Mutex::new(Tally::default());
     let dump = FailDump::from_env();
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let dump = dump.as_ref();
-                            translate(job, entry.path(), &seen, dump, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+    // One tally and one set of checks per worker, made once: a host device
+    // and a validator per file made a folder of single containers (a run's
+    // `shader-requests`) translate on one thread at a time, most of it
+    // spent making devices.
+    let workers: Vec<Mutex<(Tally, Checks)>> = (0..threads.max(1))
+        .map(|_| {
+            Mutex::new((
+                Tally {
+                    list,
+                    ..Tally::default()
+                },
+                Checks {
+                    keep: (!pairs.is_empty()).then(|| kept.clone()),
+                    validator: validate
+                        .then(|| Validator::load(dll.as_deref()).ok())
+                        .flatten(),
+                    host: pipelines
+                        .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                        .flatten(),
+                },
+            ))
+        })
+        .collect();
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
+        .filter(|e| e.file_type().is_file() && e.metadata().map_or(0, |m| m.len()) <= MAX_FILE)
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    // Files of one container are shared out among the workers; a file of
+    // several (an engine archive) is left for after, when its containers
+    // are shared out among them.
+    let next = AtomicUsize::new(0);
+    let several = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for worker in &workers {
+            s.spawn(|| {
+                let (t, checks) = &mut *lock(worker);
+                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Ok(data) = std::fs::read(path) else {
+                        continue;
+                    };
+                    match &sources(&data)[..] {
+                        [] => {}
+                        [one] => translate(one, path, &seen, dump.as_ref(), t, checks),
+                        _ => lock(&several).push(path),
+                    }
                 }
             });
         }
+    });
+    for path in several.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for worker in workers.iter().take(jobs.len()) {
+                s.spawn(|| {
+                    let (t, checks) = &mut *lock(worker);
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, path, &seen, dump.as_ref(), t, checks);
+                    }
+                });
+            }
+        });
     }
-    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut t = Tally::default();
+    for worker in workers {
+        t.merge(worker.into_inner().unwrap_or_else(|e| e.into_inner()).0);
+    }
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -507,6 +538,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         None
                     }
                 };
+                // The programs of the title's ray tracing, found by what
+                // they use (`victory_shader::marks`).
+                let marks = victory_shader::marks::Marks::of(&p, &program, res.as_ref());
+                if t.list && marks.any() {
+                    t.lines.push(format!("{} {:?}  marks: {marks}", example(), p.stage));
+                }
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
                 let mut raised = None;

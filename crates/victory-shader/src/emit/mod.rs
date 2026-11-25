@@ -112,6 +112,8 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod wave_local_tests;
+#[cfg(all(test, windows))]
+mod wave_wide_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -123,7 +125,8 @@ pub use sampler::StaticSampler;
 pub use lower::{host_max_wave, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_KIND_UAV,
+    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS,
+    SLOT_KIND_UAV,
     SLOT_KINDS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_RECORDS, set_view_heap_limit, slot_kind,
 };
@@ -433,12 +436,24 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
+        // Before the approximate forms only when asked for (`VICTORY_WAVE_WIDE=1`), for a
+        // console wave run as two host waves: this form puts group barriers inside branches
+        // and loops, and runs 121-124 lost the card in a submission of two programs that had
+        // just moved to it (`ptfx_CS_lightAtlas_Sprite` and `_Trail`; the block closing a loop
+        // left per lane counted as one every lane runs). Otherwise last of all, for the
+        // programs no other form translates ([`wide_last`]). The 32-lane programs' form
+        // below, which has no barrier, stays on.
         let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let deep_form = std::cell::OnceCell::new();
+        let deep = || deep_form.get_or_init(|| if deep_on { form(ir::without_skips(p, true)) } else { None });
+        // the program the wave-wide form starts from: the one with the fewest branches left
+        let wide_base = || {
+            [deep().as_ref().map(|f| &f.0), forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)]
+                .into_iter()
+                .flatten()
+                .next()
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -448,9 +463,7 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                if let Some((p, st, io, res)) = deep() {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -460,19 +473,11 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on {
-                    let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
-                    ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why);
-                        report("wave-wide branches", &again);
-                        if done(&again) {
-                            return won("wave-wide branches", None, again);
-                        }
+                if wide_on && let Some(base) = wide_base() {
+                    let again = widen(c, native, base, why);
+                    report("wave-wide branches", &again);
+                    if done(&again) {
+                        return won("wave-wide branches", None, again);
                     }
                 }
                 if strict {
@@ -524,6 +529,16 @@ pub fn emit(
                 }
             }
         }
+        // (not for a program translated for 64-lane waves: those the host cannot run are
+        // dropped, not refused, and stay as they are until a title run says the form holds)
+        let refused = matches!(&original, Err(ShaderError::Unsupported { .. }));
+        if refused && wide_last() && let Some(base) = wide_base() {
+            let again = widen(c, native, base, why);
+            report("wave-wide branches", &again);
+            if done(&again) {
+                return won("wave-wide branches", None, again);
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -557,6 +572,26 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// Whether a console wave64 compute program refused for a host of 32-lane waves (code that
+/// needs every lane where not every lane runs) that no other form translates gets the
+/// wave-wide form ([`widen`]) last of all: unless `VICTORY_WAVE_WIDE` says otherwise (`0`:
+/// never; `1`: before the approximate forms instead, for every program the cascade takes).
+///
+/// Its group barriers stand only in blocks every thread of the group runs as often as every
+/// other: a group of one console wave, whose two host waves exchange the decision of every
+/// branch around a meeting and so go the same way; the lowering refuses an exchange anywhere
+/// else (`lower::all_lane_blocks`, which since 2026-11-25 leaves out the block that closes a
+/// loop the lanes leave one by one: the shape found behind the hang of runs 121-124). The
+/// programs it takes this way were refused before (offline, 2026-11-25: the five whose wave
+/// sums of doubles count the lanes in lane branches and in a loop the lanes leave apart).
+/// shortcut: a thread the iteration limit takes out of a loop closed by a plain jump leaves the
+/// program there, before barriers the others may still meet at (as in every form that
+/// exchanges). The limit is for loops that run away on data the host has not got; the console
+/// cuts no loop short.
+fn wide_last() -> bool {
+    std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0" && v != "1")
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

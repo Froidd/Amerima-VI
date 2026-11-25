@@ -689,3 +689,35 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+/// `victory translate --list` finds the programs that walk the structures
+/// by their marks: how many ray tests, and whether their nodes are a bound
+/// buffer or title memory by address. The same program without the
+/// instruction is not marked.
+#[test]
+fn a_program_with_the_ray_test_is_marked_with_where_its_nodes_are() {
+    use crate::marks::Marks;
+    let marks = |words: &[u32]| {
+        let native = native(words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+        (Marks::of(&native, &p, Some(&res)), Marks::of(&native, &p, None))
+    };
+    let (table, untracked) = marks(&program(true, Descriptor::Table));
+    assert_eq!(table.to_string(), "ray test 1 (bvh64 1, bvh 0; nodes in a bound buffer)");
+    assert_eq!(
+        untracked.to_string(),
+        "ray test 1 (bvh64 1, bvh 0; nodes not traced), memory by address unknown"
+    );
+    let (numbers, _) = marks(&program(false, WHOLE));
+    assert_eq!(numbers.to_string(), "ray test 1 (bvh64 0, bvh 1; nodes by address)");
+    assert!(numbers.any() && !numbers.spilled);
+
+    let mut words = program(true, Descriptor::Table);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).unwrap();
+    words.drain(at..at + 5);
+    let (none, _) = marks(&words);
+    assert!(!none.any(), "{none:?}");
+    assert_eq!(none.to_string(), "");
+}
