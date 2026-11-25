@@ -592,6 +592,10 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
+        if d.SampleDesc.Count == 1 && d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            let state = copy.state.load(Relaxed);
+            texel_census(host, texture, state, frame, *resource as crate::object::This, &d);
+        }
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
@@ -601,6 +605,93 @@ pub(crate) fn dump_targets(frame: u64) {
         if d.Format == DXGI_FORMAT_R32_FLOAT && d.MipLevels > 1 && d.DepthOrArraySize == 1 {
             mip_values(host, texture, state, frame, *resource as crate::object::This, &d);
         }
+    }
+}
+
+/// Bytes a texel of `format` takes, for the formats the title's lighting
+/// writes; None for the others (block-compressed, planar, unknown).
+fn texel_bytes(format: u32) -> Option<usize> {
+    Some(match format {
+        1..=4 => 16,
+        6..=8 => 12,
+        9..=22 => 8,
+        23..=47 => 4,
+        48..=60 => 2,
+        61..=65 => 1,
+        87..=93 => 4,
+        _ => return None,
+    })
+}
+
+/// The texels that are not all zero in `rows` (`depth` slices of `height`
+/// rows of `width` texels of `bytes` bytes, rows `pitch` bytes apart, slices
+/// `pitch * height` apart): their count, and the count per slice for up to
+/// 64 slices.
+fn nonzero_texels(rows: &[u8], width: usize, height: usize, depth: usize, pitch: usize, bytes: usize) -> (u64, Vec<u64>) {
+    let mut slices = Vec::new();
+    let mut all = 0;
+    for z in 0..depth {
+        let mut n = 0;
+        for y in 0..height {
+            let at = (z * height + y) * pitch;
+            let Some(row) = rows.get(at..at + width * bytes) else { break };
+            n += row.chunks_exact(bytes).filter(|t| t.iter().any(|&b| b != 0)).count() as u64;
+        }
+        all += n;
+        if z < 64 {
+            slices.push(n);
+        }
+    }
+    (all, slices)
+}
+
+/// With `VICTORY_DUMP_TARGETS`: for a texture the frame wrote, how many of
+/// its first level's texels hold anything but zeros, logged, for 2D and 3D
+/// textures alike (the irradiance cache is 3D; a picture of a 2D one does
+/// not say whether a dark texel is zero): whether the traced light and the
+/// cache hold values, as a number to compare between runs.
+fn texel_census(host: &crate::host::Host, texture: &ID3D12Resource, state: u32, frame: u64, resource: crate::object::This, d: &D3D12_RESOURCE_DESC) {
+    let Some(bytes) = texel_bytes(d.Format.0 as u32) else { return };
+    let Ok(list) = host.new_list() else { return };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: an open list of ours and a live texture.
+    let read = unsafe {
+        if state != copy {
+            list.list.ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+        }
+        let read = read_back(&host.device, &list.list, texture);
+        if state != copy {
+            list.list.ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+        }
+        read
+    };
+    list.close();
+    host.execute(&[&list]);
+    let Some((buffer, footprint)) = read else { return };
+    let f = footprint.Footprint;
+    let (w, h, depth, pitch) = (f.Width as usize, f.Height as usize, f.Depth.max(1) as usize, f.RowPitch as usize);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the footprint's slices.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h * depth);
+        let (nonzero, slices) = nonzero_texels(rows, w, h, depth, pitch, bytes);
+        buffer.Unmap(0, None);
+        let total = (w * h * depth) as u64;
+        tracing::info!(
+            frame,
+            ?resource,
+            size = format_args!("{w}x{h}x{depth}"),
+            format = d.Format.0,
+            dimension = d.Dimension.0,
+            nonzero,
+            of = total,
+            slices = ?(depth > 1).then_some(slices),
+            "texel census of a texture the frame wrote (first level)"
+        );
     }
 }
 
@@ -1172,6 +1263,24 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// The census counts texels with any byte set, per slice, inside the
+    /// row pitch's padding and not in it.
+    #[test]
+    fn the_texel_census_counts_texels_that_are_not_zero() {
+        // Two slices of 3x2 texels of 2 bytes, rows 8 bytes apart (2 bytes
+        // of padding, set to show they are not counted).
+        let mut rows = vec![0u8; 8 * 2 * 2];
+        rows[6] = 0xff;
+        rows[7] = 0xff;
+        rows[1] = 1; // slice 0, row 0, texel 0
+        rows[8 + 4] = 1; // slice 0, row 1, texel 2
+        rows[16 + 8 + 3] = 9; // slice 1, row 1, texel 1
+        assert_eq!(super::nonzero_texels(&rows, 3, 2, 2, 8, 2), (3, vec![2, 1]));
+        assert_eq!(super::texel_bytes(10), Some(8), "R16G16B16A16_FLOAT");
+        assert_eq!(super::texel_bytes(42), Some(4), "R32_UINT");
+        assert_eq!(super::texel_bytes(71), None, "BC1");
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

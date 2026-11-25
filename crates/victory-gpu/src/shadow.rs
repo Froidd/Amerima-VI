@@ -1735,6 +1735,12 @@ impl Shadow {
         shadow
     }
 
+    /// Whether shaders reach title memory itself through this "copy"
+    /// ([`Shadow::placed`], [`section_piece`]).
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -2011,6 +2017,60 @@ impl Shadow {
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
         }
         written
+    }
+
+    /// Title memory by address (`crate::memory`): a list's shaders stored
+    /// into `[address, address + len)` of the copy through pages no range
+    /// declared written, so no snapshot tells their bytes from the title's.
+    /// Title memory takes the copy's bytes where the two differ, in the
+    /// 64 KiB pages the title has not written since the copy last took them
+    /// (there the copy is the title's bytes plus the shaders'); in a page the
+    /// title wrote since, the title's bytes stand, as the next refresh would
+    /// make them. A copy that is not write-watched, in place, in the card's
+    /// memory, or with ranges declared written that are not handed back yet
+    /// is left alone. Returns the bytes written.
+    /// shortcut: a byte the shaders wrote that the title also wrote in the
+    /// same page since the copy took it is lost, as is everything such a
+    /// list stored there that a later refresh overwrote first.
+    pub(crate) fn catch_up(&self, address: usize, len: usize) -> usize {
+        if self.place.is_some() || self.card.is_some() || self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to || self.writes_pending() {
+            return 0;
+        }
+        let Some((_, written)) = crate::watch::writes(from, to, true) else {
+            return 0;
+        };
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let base = start / PAGE;
+        let mut title = vec![0u8; PAGE];
+        let mut bytes = 0;
+        for page in from / PAGE..to.div_ceil(PAGE) {
+            let write = written.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+            let took = copied.get(page - base).copied().unwrap_or(0);
+            if took == 0 || write > took {
+                continue;
+            }
+            let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            let title = &mut title[..b - a];
+            if !crate::host::read_into(a as *const u8, title) {
+                continue;
+            }
+            // SAFETY: inside the mapping; only the submitting thread writes it.
+            let host = unsafe { std::slice::from_raw_parts(self.data.add(a - start), b - a) };
+            let Some(first) = first_difference(host, title) else {
+                continue;
+            };
+            let last = last_difference(host, title).unwrap_or(first);
+            let n = last + 1 - first;
+            crate::watch::writing(a + first, n);
+            crate::host::write_mapped((a + first) as *mut u8, host[first..].as_ptr(), n);
+            bytes += n;
+        }
+        bytes
     }
 
     /// Offsets `[from, to)` of the copy are compared with the snapshot: for
@@ -2827,6 +2887,18 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         crate::host::retire(shadow);
     }
     n
+}
+
+/// A buffer placed at `offset` of a section of physical pages opened as a
+/// heap, over `len` bytes of it (`crate::memory`'s pieces of the page pool):
+/// shaped as an in-place copy, so that what binds or views a copy takes it,
+/// and what brings a copy up to date or copies it back does nothing. It is
+/// of no one title address (the section's bytes show at several); `start`
+/// is only what its span says. Not entered in the tables of copies.
+pub(crate) fn section_piece(buffer: ID3D12Resource, heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap, start: u64, len: u64) -> Arc<Shadow> {
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Arc::new(Shadow::placed(crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, start, len, true))
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
