@@ -39,6 +39,14 @@ runs of this tree on 2026-11-24:
   translations cached, `victory precompile` with the containers each run
   asks for kept in `<cache>/shader-requests`, `VICTORY_D3D12_ADAPTER`,
   `VICTORY_NULL_VIEW`, this roadmap, `AGENTS.md` and `scripts/run-game.sh`.
+- From victory-gta6's open pull requests (261 on 2026-11-25, from dozens
+  of accounts, none reviewed there), the correct, tested and self-contained
+  ones outside the areas in progress, by cherry-pick (`-x`, the PR number in
+  each message, what was adapted): system API and loader fixes, command
+  line and capture diagnostics, GPU back-end fixes (barriers, null and
+  oversized constant views, queue release, pipeline library saves) and
+  translator fixes with their card tests. Each was read before it was
+  built; dependency, build-script, CI and script changes were refused.
 - The old tree is tag `pre-fxceless-base`: r4tedx's tester integration
   branch with the wave64 console flow, the 1440p present fallback and our
   work on it. Nothing there is needed to build or run this tree; look there
@@ -142,7 +150,7 @@ logs print for its program.
 | Approximate wave64 programs | `dispatch of a wave64 program translated approximately` lines, once per program; the last one's `programs=` is how many the run dispatched. Offline: the `wave64` lines of `translate --list` (form per program, the approximate ones by what keeps them from an exact form) |
 | Per-pipeline GPU time | `VICTORY_GPU_TIMING=1`: ms per frame, command count and the longest command per pipeline |
 | Device removal | `VICTORY_D3D12_DRED=1` names the commands that ran; costly, keep it off otherwise |
-| Pictures | `VICTORY_CAPTURE=<dir>`: frames whose number is a power of two; `VICTORY_CAPTURE_FRAMES=<n,...>` named frames; `VICTORY_CAPTURE_WORLD=1` frames counted from the first frame of 500 draws or more, `VICTORY_CAPTURE_WORLD_ALSO=<n,...>` more of those; `VICTORY_CAPTURE_BUSY=<n,...>` the frame after the nth frame of 500 draws or more (the opening's loading screens run at 30 fps for a time that changes from run to run, so only this count finds a shot again: the room after the opening is at about 150 to 290, play from 240 to 320); `frame-<n>-ops.txt` lists the frame's passes |
+| Pictures | `VICTORY_CAPTURE=<dir>`: frames whose number is a power of two; `VICTORY_CAPTURE_FRAMES=<n,...>` named frames; `VICTORY_CAPTURE_WORLD=1` frames counted from the first frame of 500 draws or more, `VICTORY_CAPTURE_WORLD_ALSO=<n,...>` more of those; `VICTORY_CAPTURE_BUSY=<n,...>` the frame after the nth frame of 500 draws or more (the opening's loading screens run at 30 fps for a time that changes from run to run, so only this count finds a shot again: the room after the opening is at about 150 to 290, play from 240 to 320); a file named `now` put in the capture folder captures the next three frames; `frame-<n>-ops.txt` lists the frame's passes |
 | What indirect draws ran | `frame-<n>-args.txt` beside the listing: the record each indirect draw and dispatch read (group or vertex counts), as title memory holds it at the frame's end |
 | Whether a pass read old bytes | `VICTORY_STALE_CHECK=1` with listed frames: `frame-<n>-stale.txt`, the ranges whose host copy is not title memory's bytes right after it was brought up to date |
 | Every render target | `VICTORY_DUMP_TARGETS=1` with the frames above |
@@ -216,9 +224,9 @@ putting your name on it.
 |---|---|---|---|
 | T-1 | Three 30-minute runs with `VICTORY_SHADER_LOOP_LIMIT=32`; note every device removal and title crash | a list with frame, command and pipeline | todo |
 | T-2 | A scripted world entry from a fresh data folder (`VICTORY_KEYS` through first boot), so measured runs do not share a save | `scripts/` has it; three runs in a row reach the world | todo |
-| T-3 | The title's watchdog on long loads: the old tree had `VICTORY_NO_WATCHDOG` (loader hooks); bring it over if a load is killed here | a long load survives, or it is shown not to be needed | todo |
+| T-3 | The title's watchdog on long loads: the old tree had `VICTORY_NO_WATCHDOG` (loader hooks); bring it over if a load is killed here | a long load survives, or it is shown not to be needed | doing: the switch is back (fork PR #364, the old tree's `hooks.rs`), opt-in; no run has needed it yet |
 | T-4 | About 24 GB of memory in use during play (README) | where it goes is known | todo |
-| T-5 | Lints this fork lets through in `Cargo.toml` (`undocumented_unsafe_blocks` and style lints) | the allows are gone | todo |
+| T-5 | Lints this fork lets through in `Cargo.toml` (`undocumented_unsafe_blocks` and style lints) | the allows are gone | doing: `undocumented_unsafe_blocks` and five style lints are on (fork PRs #30, #43); `type_complexity`, `needless_range_loop` and `collapsible_match` still allowed (#100 left out: newer code, tests mostly, trips them) |
 
 ### Later
 

@@ -146,6 +146,13 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    // A pipeline `VICTORY_SKIP_PIPELINES` names is not started early
+    // either: the early list keeps what an earlier run drew with, skipped
+    // or not, and the host compile the skip avoids would run here.
+    #[cfg(windows)]
+    if super::skipped_shader(&p.shaders).is_some() {
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -307,6 +314,9 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // A worker translates the pipeline's programs: as much stack
+                // as `victory precompile` gives the same work.
+                .stack_size(crate::shader_cache::TRANSLATOR_STACK)
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.

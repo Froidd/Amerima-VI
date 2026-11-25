@@ -75,6 +75,7 @@ fn translated(native: &NativeProgram) -> Result<(HostShader, Option<String>), Sh
     let c = Container {
         digest: [0; 16],
         version: (1, 0),
+        size: 0,
         parts: Vec::new(),
     };
     let was = lower::TEST_HOST_WAVE.replace(Some(32));

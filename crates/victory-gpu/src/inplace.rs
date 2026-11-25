@@ -696,7 +696,8 @@ fn describe(heap: &ID3D12Heap) -> String {
 /// (committed, read-write, write-watched): a part of it opened.
 unsafe fn private(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 64 * K64;
-    // SAFETY (the whole function): the allocation below, `SIZE` bytes.
+    // SAFETY: the whole function stays inside the allocation made below, and
+    // that allocation is `SIZE` bytes and released at the end of the block.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if base.is_null() {
@@ -763,8 +764,8 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 /// pages: reserved (as it is made today) and committed.
 unsafe fn section(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 32 * K64;
-    // SAFETY (the whole function): the sections, placeholder and views
-    // made below.
+    // SAFETY: the whole function works on the sections, placeholder and views
+    // it makes below, and closes or releases each of them in the block.
     unsafe {
         let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -839,7 +840,8 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
     let bytes = mb << 20;
     let shared = || memory().map_or(0, |m| m[3] >> 20);
     let ms = |speed: Option<f64>| speed.map_or("?".to_owned(), |ms| format!("{ms:.1}"));
-    // SAFETY (the whole function): the allocation and the section below.
+    // SAFETY: the whole function works on the allocation and the section it
+    // makes below, and frees each of them in the block.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if !base.is_null() {
@@ -1258,8 +1260,16 @@ mod tests {
             rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
             assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
             drop(placed);
-            // Half of it decommitted: turned down, the host not asked.
-            assert_ne!(mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT), 0);
+            // Half of it decommitted: turned down, the host not asked. The
+            // WARP device is one per process, shared with the other tests
+            // running at the same time; while it is busy the runtime lets
+            // the heap go a moment later, and until then Windows refuses
+            // the decommit (error 87). Ask again for a while.
+            let asked = std::time::Instant::now();
+            while mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) == 0 {
+                assert!(asked.elapsed().as_secs() < 5, "the pages stay held after their heap is gone");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }

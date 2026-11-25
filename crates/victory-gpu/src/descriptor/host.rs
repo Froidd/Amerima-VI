@@ -13,6 +13,65 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) struct BufferRanges<T> {
+    passes: u64,
+    pub(crate) by_slot: std::collections::HashMap<u32, (T, u64, u64)>,
+}
+
+/// The directly indexed buffer views of one heap, with the host copies
+/// they retain between passes. Dropping the heap releases those copies.
+pub(crate) struct BufferViews<T> {
+    slots: Mutex<std::collections::BTreeSet<u32>>,
+    changed: Mutex<std::collections::HashSet<u32>>,
+    ranges: Mutex<BufferRanges<T>>,
+}
+
+impl<T> BufferViews<T> {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::default(),
+            changed: Mutex::default(),
+            ranges: Mutex::new(BufferRanges {
+                passes: 0,
+                by_slot: Default::default(),
+            }),
+        }
+    }
+
+    fn written(&self, index: u32, buffer: bool) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer {
+            slots.insert(index);
+        } else if !slots.remove(&index) {
+            return;
+        }
+        self.changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(index);
+    }
+
+    pub(crate) fn begin_pass(&self) -> (Vec<u32>, std::sync::MutexGuard<'_, BufferRanges<T>>) {
+        let mut kept = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = std::mem::take(&mut *self.changed.lock().unwrap_or_else(|e| e.into_inner()));
+        // A view may go stale without a write. Revisit all slots in a
+        // fresh heap and every 16 passes thereafter.
+        let slots = if kept.passes.is_multiple_of(16) {
+            kept.by_slot.clear();
+            self.slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            changed.into_iter().collect()
+        };
+        kept.passes = kept.passes.wrapping_add(1);
+        (slots, kept)
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -65,14 +124,7 @@ pub(crate) struct HostHeap {
     /// upload buffer of two dwords (low, then high) per slot, its GPU
     /// address and its mapping.
     addresses: Option<(ID3D12Resource, u64, usize)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    pub(crate) buffers: BufferViews<std::sync::Arc<crate::shadow::Shadow>>,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
     /// are due: such a texture is uploaded when a draw reads it through a
@@ -706,8 +758,7 @@ impl HostHeap {
             strides,
             kinds,
             addresses,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: BufferViews::new(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -1067,19 +1118,6 @@ impl HostHeap {
         }
     }
 
-    /// The title slots that hold buffer views.
-    pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
-    }
-
-    /// The title slots whose buffer view was written, or went, since the
-    /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
-    }
-
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
@@ -1172,19 +1210,7 @@ impl HostHeap {
                 at.add(1).write_volatile((address >> 32) as u32);
             }
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            true
-        } else {
-            buffers.remove(&index)
-        };
-        if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
-        }
+        self.buffers.written(index, stride.is_some());
         stale
     }
 
@@ -1214,6 +1240,11 @@ impl HostHeap {
             null_for(view, self.cpu(index));
         }
         self.keep(index, kept.flatten());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_texture(&self, index: usize) -> Option<ID3D12Resource> {
+        self.kept.lock().unwrap()[index].clone()
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -1348,7 +1379,7 @@ impl HostHeap {
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
-            SizeInBytes: size.next_multiple_of(256),
+            SizeInBytes: constant_bytes(size),
         };
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
@@ -1996,6 +2027,14 @@ fn twin_uav(
     Some(desc)
 }
 
+/// The bytes of the host's constant buffer view for a title's of `size`:
+/// whole 256s, and at most the 64 KiB a shader can index. The host removes
+/// the device for a larger view, and the title's heap holds such sizes in
+/// slots it does not use.
+fn constant_bytes(size: u32) -> u32 {
+    crate::descriptor::constant_staging_bytes(size).next_multiple_of(256)
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -2003,6 +2042,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if address == 0 || size == 0 {
+                return None;
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
@@ -2014,7 +2056,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
-                SizeInBytes: size.next_multiple_of(256),
+                SizeInBytes: constant_bytes(size),
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
@@ -2376,6 +2418,40 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn directly_indexed_buffer_ranges_follow_the_heap_lifetime() {
+        use std::sync::Arc;
+
+        let mut views = Box::new(BufferViews::new());
+        views.written(3, true);
+        views.written(7, true);
+        let (slots, mut pass) = views.begin_pass();
+        assert_eq!(slots, [3, 7]);
+        let shadow = Arc::new(());
+        let weak = Arc::downgrade(&shadow);
+        pass.by_slot.insert(7, (shadow, 16, 48));
+        drop(pass);
+        for _ in 1..16 {
+            views.written(3, true);
+            assert_eq!(views.begin_pass().0, [3]);
+            assert!(weak.upgrade().is_some());
+        }
+        let (slots, mut pass) = views.begin_pass();
+        assert_eq!(slots, [3, 7]);
+        assert!(weak.upgrade().is_none());
+
+        let shadow = Arc::new(());
+        let weak = Arc::downgrade(&shadow);
+        pass.by_slot.insert(7, (shadow, 32, 48));
+        drop(pass);
+        // The new heap's tracking state occupies exactly the old address.
+        *views = BufferViews::new();
+        assert!(weak.upgrade().is_none());
+        let (_, pass) = views.begin_pass();
+        assert!(pass.by_slot.is_empty());
+        assert_eq!(pass.passes, 1);
+    }
+
     /// A buffer view's record count is the console descriptor's: elements of a structured
     /// or typed view, bytes of a raw one; the kind of a texture view is its dimension's.
     #[test]
@@ -2466,6 +2542,35 @@ mod tests {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// A constant buffer view larger than the host takes is cut to what it
+    /// takes: the device, which such a view removes, stays.
+    #[test]
+    fn an_oversized_constant_buffer_view_leaves_the_device_alive() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        // SAFETY: a plain device query.
+        let alive = || unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+        // Made first: an allocation that fails on a removed device must not
+        // end the test early.
+        let (buffer, _) = host.upload_buffer(1 << 20).expect("an upload buffer");
+        let memory = vec![0u8; 2 << 20];
+        let at = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        for size in [969_472u32, 896_256] {
+            assert!(make(&View::Constant(at, size), heap.cpu(0)).is_some());
+            assert!(alive(), "a view of {size} bytes");
+        }
+        // SAFETY: a live upload buffer.
+        heap.constant_at(1, unsafe { buffer.GetGPUVirtualAddress() }, 969_472);
+        assert!(alive(), "a view of the list's own memory");
+        assert_eq!(constant_bytes(480), 512);
+        assert_eq!(constant_bytes(64 << 10), 64 << 10);
+        assert_eq!(constant_bytes(u32::MAX), 64 << 10);
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
@@ -2700,5 +2805,21 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn null_cbv_does_not_allocate_shadow_at_zero() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        assert!(make(&View::Constant(0, 0), heap.cpu(0)).is_none());
+        assert!(make(&View::Constant(0, 256), heap.cpu(0)).is_none());
+        assert!(make(&View::Constant(0x1000, 0), heap.cpu(0)).is_none());
+        // Making through `make_at` falls back to `null_for` (canonical null CBV)
+        // without keeping a bogus VA-0 shadow buffer.
+        heap.make_at(0, &View::Constant(0, 0));
+        assert!(heap.kept.lock().unwrap()[0].is_none());
+        heap.constant_at(1, 0, 0);
+        assert!(heap.kept.lock().unwrap()[1].is_none());
     }
 }
