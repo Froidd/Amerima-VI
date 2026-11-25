@@ -6396,6 +6396,28 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        // The same numbers for the overlay (`VICTORY_OVERLAY`, F10): stored
+        // for its thread, nothing waited for.
+        crate::overlay::frame(
+            hwnd,
+            crate::overlay::Frame {
+                fps,
+                ms,
+                preparing: cpu,
+                copies: [copy_ms, copy_mb],
+                textures: [texture_ms, texture_mb],
+                card: gpu,
+                back: [back_ms, back_mb],
+                draws,
+                dropped,
+                making: crate::pipeline::making(),
+                in_air: LINE.try_lock().ok().map(|l| l.lists),
+                #[cfg(feature = "diagnostics")]
+                drops: drops.iter().take(3).map(|(why, n)| (why.clone(), *n as f64 / frames)).collect(),
+                #[cfg(feature = "diagnostics")]
+                slow: [slow[0] as f64 / frames, slow[1] as f64 / 1e3 / frames, slow[2] as f64 / 1e3],
+            },
+        );
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(

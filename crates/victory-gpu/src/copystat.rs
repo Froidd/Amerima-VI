@@ -1303,7 +1303,9 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (rank, (kind, ms, share, n, longest, what)) in ranked(&by, frames, 20).into_iter().enumerate() {
+    let rows = ranked(&by, frames, 20);
+    crate::overlay::slowest(rows.iter().take(3).map(|r| (r.1, r.5.clone())).collect());
+    for (rank, (kind, ms, share, n, longest, what)) in rows.into_iter().enumerate() {
         tracing::info!(
             "  the card's time by pipeline (timing run) #{}: {ms:.2} ms a frame ({:.1} %), {n:.1} commands a frame, the \
              longest {longest:.2} ms, {kind}: {what}",
