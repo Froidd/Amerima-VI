@@ -603,14 +603,41 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>,
+    /// When it was had (for [`REMAPS`]).
+    std::time::Instant,
+);
+
+/// Since the last frame-rate line: changes of title memory's mapping by
+/// the runtime ([`title_memory_remapping`]), the microseconds it waited
+/// for reads in place to end, the microseconds it held the mapping alone,
+/// and the longest of those. Beside the texture refreshes' wait for the
+/// mapping to hold still: whether that wait is a few long changes or many
+/// short ones.
+pub static REMAPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held = self.1.elapsed().as_micros() as u64;
+        REMAPS[2].fetch_add(held, Relaxed);
+        REMAPS[3].fetch_max(held, Relaxed);
+    }
+}
 
 /// The runtime is about to map, unmap or move physical pages of title
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
-    Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let guard = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let had = std::time::Instant::now();
+    REMAPS[0].fetch_add(1, Relaxed);
+    REMAPS[1].fetch_add((had - asked).as_micros() as u64, Relaxed);
+    Remapping(guard, had)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).

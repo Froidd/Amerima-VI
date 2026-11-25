@@ -4829,9 +4829,15 @@ impl HostList {
         self.note(what, Some(range));
     }
 
+    ///
+    /// With `VICTORY_GPU_TIMING` the texts are kept and a timestamp goes
+    /// before each command, device-removed data on or not: the table of the
+    /// card's time by pipeline is made of them. It was empty in timing runs
+    /// without `VICTORY_D3D12_DRED` (the texts were kept only with it),
+    /// which left only the sums by submission.
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_on() && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -4844,12 +4850,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5733,11 +5741,22 @@ impl Meter {
         {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            let [turns, busy, detiled, detiling] =
+                [0, 1, 2, 3].map(|i| crate::texture::LOCK_TURNS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [remaps, remap_wait, remap_held, remap_longest] =
+                [0, 1, 2, 3].map(|i| crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64);
             if all >= 1.0 {
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                     hold still (the runtime remapping it; {busy:.0} of {turns:.0} reads in place waited), {:.1} ms detiling \
+                     {detiled:.0} textures; the rest is reading and hashing. The runtime changed the mapping {:.0} times a frame, \
+                     waiting {:.1} ms for reads in place to end and holding it {:.1} ms, the longest {:.1} ms",
+                    detiling / 1000.0,
+                    remaps / frames,
+                    remap_wait / 1000.0 / frames,
+                    remap_held / 1000.0 / frames,
+                    remap_longest / 1000.0
                 );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
