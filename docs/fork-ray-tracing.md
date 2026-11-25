@@ -68,6 +68,44 @@ shaders and emulates the one instruction.
    also keeps the builder's stores out of title memory, for a first test). A
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
+6. **Dispatches counted in threads** (2026-11-25). The builder dispatches
+   through `DispatchX(x, y, z, flags)` with flag 0x20 at four of its sites
+   (`0x20` and `0x8020`; found by the study of ubiquitarianism/leonida,
+   `docs/d3d12_command_objects.md`), which AMD's register definitions (Mesa's
+   public headers) name `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS`:
+   x, y, z are thread counts, the hardware launches ceil(count / group)
+   groups and the threads past the count do not run (0x8000 reads as
+   `CS_W32_EN`, wave32). We took them as group counts, so such a dispatch
+   ran up to a group's size times too many threads (64 to 1,024 times),
+   whose stores past the builder's arrays landed in the title memory after
+   them: the likeliest cause of the pointers of -1 below (fxceless/victory-fork#646
+   came to the same reading on an AMD card). Now the host launches the
+   groups that hold the threads (`draw::thread_groups`) and passes the
+   count of an axis the last group cuts in a user-data dword
+   (`USER_DISPATCH_THREADS`); the builder's programs leave the threads past
+   it out (`emit/lower/threads.rs`, after #646's design): a program without
+   a group barrier sends them to its end at the start (exact); one with
+   barriers (11 of the 52: the bitonic sorts, `RadixCount`, `RadixAlloc`,
+   `PrefixSum1024`-`4096`, `LeafRehydration`) or with two host waves that
+   exchange keeps them for the barriers without memory effects and without
+   a bit in any mask, vote or reduction. Card test: `emit/threads_tests.rs`
+   (three groups of 64, counts 150, 129, 1 and 64, wave32 and wave64, with
+   and without barriers: exactly the counted threads store). Indirect
+   dispatches take group counts from memory; their signatures carry no flag
+   as far as runs have shown (logged once per signature in diagnostics
+   builds).
+7. **The builder's stages by name.** Each builder program's container
+   names its module in its debug-name part (`ILDN`:
+   `...\XboxBvhBuilder\InitHeaders.pdb`); the logs (the builder warning,
+   "DispatchX by flags", the wrapper below) and `translate --list` (`;
+   stage <name>` after the builder's marks) give it. The table in "The
+   builder's 53 stages" below.
+8. **A log of what the title asks of the builder DLL**
+   (`VICTORY_BVH_WRAP=1`, diagnostics: `victory-hle/src/modules/bvh.rs`).
+   Our resolver serves the DLL's seven exports, logs each call's
+   descriptions decoded (counts, bottom or top level, flags, triangles,
+   instances, sizes, addresses; never the memory's contents) and forwards it
+   to the DLL unchanged.
 
 ## Known gaps
 
@@ -179,7 +217,7 @@ ours give every one of the 53 names below. A diagnostics build logs each
 builder pipeline as it is made ("a pipeline of the ray-tracing structure
 builder", debug level) with `#n` and the name, and the line saying the
 builder stays off names the stages that have no host pipeline the same
-way (`pipeline.rs`, `stage_name`). ConstructBVH4 is the one program of
+way (`pipeline.rs`, `module_name`; `stage_name` names a title pipeline's stage in "DispatchX by flags" and the indirect-signature line). ConstructBVH4 is the one program of
 the title with loads marked glc (bottom-up: the last child to arrive reads
 its siblings' boxes), which read through globally coherent views since
 2026-11-25 (`lower::COHERENT`).
@@ -239,6 +277,14 @@ its siblings' boxes), which read through globally coherent views since
 | 51 | Box32Rehydration | `28918b7150a7aad5` |
 | 52 | CopyAndCompactBVH | `b0fc38d36f25b863` |
 | 53 | GetBVHCompactedSize | `162216b9cfd91aaf` |
+
+Eleven of the 52 programs have `s_barrier`s (counted in their code):
+the four bitonic pre- and inner sorts (12 each), `RadixCount` (2),
+`RadixAlloc` (17), `PrefixSum1024`, `2048`, `4096` and `LeafRehydration`
+(1 each); the threads past a dispatch's thread count stay in those
+(`emit/lower/threads.rs`). The "top-level stages at the very end" of
+`cap-bvh-m1` below are `ResetToIndexBuffer`, `LoadInstances`,
+`SplitInstances` and `CalculateMortonCodes64`.
 
 ## The chain as mapped (2026-11-25)
 
@@ -399,7 +445,73 @@ opening cutscene and the start of gameplay; frames of an older main
 (`fx2`, `geom5`, `bvh-m1`) may differ from current main in what is
 dropped.
 
-## Where to look
+## Building the structures ourselves: what it would take
+
+For the decision between making the title's builder path work and serving
+the DLL's exports with a builder of our own (as ubiquitarianism/leonida
+does; nothing of theirs has run against the title's traces in a world
+frame). Known from public sources and their study; **inference** marked.
+
+**What the layout is** (DagorEngine's public XDXR software traversal
+header, checked by Leonida against 272,864 shipped streams and byte for
+byte against the DLL's rehydration on 8 structures):
+
+- a 64-byte header at the structure's start: flags (version 6 in the low
+  16 bits; 0x80000000 bottom level, 0x10000 compressed, 0x20000 offline,
+  0x1000000 dehydrated), size in 64-byte units less one, crc, element
+  count, scene bounds, offsets of nodes, primitive remap, elements and
+  parents, **the root node pointer at +0x30**, compression parameters;
+- node pointers: type in bits 2:0 (0-3 triangle leaves, 4 BOX16, 5 BOX32,
+  6 instance, 7 AABB), the 64-byte unit above; BOX32 128 bytes (4
+  children, 4 boxes of 6 floats), BOX16 64 bytes (halves rounded
+  outward), an empty slot a child of -1 with min > max;
+- a 64-byte leaf: 4 vertices, geometry index and flags, base primitive,
+  second primitive, a barycentric remap byte per leaf type;
+- a 128-byte instance record (top-level leaf): object-to-world 3x4, id
+  and mask, contribution and flags, the bottom level's root pointer with
+  bit 31 for an identity rotation, the bottom level's address >> 8,
+  world-to-object 3x4, instance index, parent;
+- prebuild sizes from the layout: at most (3N - 2) / 4 inner nodes for N
+  elements, header + parent table (a dword per 64-byte unit) + elements +
+  nodes (+ one spare unit for BOX16), as Leonida's `XdxrLayout`.
+
+Our traces find a structure the same way (`bvh.rs`: the descriptor's
+base in 256-byte units, `rootNodePtr` read at +0x30, nodes at
+`base * 256 + (ptr & ~7) * 8`), so a structure written in this layout at
+the title's `DestAccelerationStructureData` is what they walk.
+
+**What it would take here** (estimates for our tree):
+
+1. The seven exports served by our own module instead of forwarded
+   (`modules/bvh.rs` already decodes every description): 0.5 day.
+2. Prebuild information from the layout formula, CPU only: 0.5 day.
+3. Builds and updates on the card: one host compute program (HLSL
+   compiled offline, or DXIL from Rust as we emit) reading vertices,
+   indices and instance descriptions by title address and writing the
+   header, leaves, nodes and parents at the destination's host copy; a
+   Morton sort and a radix tree (Leonida: 0.17 ms per 1k triangles,
+   5.5-6 ms per million on an RTX 5090); refit for `PERFORM_UPDATE`;
+   copies and compaction by the header's size; postbuild sizes written
+   where the title asks (its CPU reads them back: the copy back must carry
+   them, which quarantine does not). 4-8 days with tests against a CPU
+   reference.
+4. Rehydration of the shipped static structures (dehydrated, offline
+   built: leaves keep primitive references only, vertices in a leaf frame
+   from `compressionParams`): rebuild leaves from the source geometry the
+   description carries, bounds bottom-up, as Leonida's 550-line CPU
+   reference does (byte-exact against the DLL on 8 samples); or keep the
+   DLL's three rehydration stages (`DecompressHeader`,
+   `LeafRehydration`, `Box16`/`Box32Rehydration`) for that call alone.
+   3-5 days; a top-level instance over a compressed bottom level must fold
+   the leaf frame into world-to-object (open at Leonida, unverified).
+5. What it saves: the 53 programs and their 560-1,476 dispatches a frame,
+   and most of the 13-15 GB of copies the builder's walks by address pull
+   in (the traces would still read nodes by address, but only nodes).
+6. What it risks: the title reading builder-internal data we would not
+   write (counters, the partitioned `PT_` top-level path, the KDOP and
+   apex-point data); the wrapper's log says which results the title asks
+   for (postbuild types) but not what else its CPU reads.
+
 
 - `crates/victory-shader/src/marks.rs`: how `translate --list` finds the
   programs of the chain.

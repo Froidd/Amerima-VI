@@ -188,7 +188,9 @@ fn watch(base: usize, size: usize) {
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
-    !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+    // (a DLL a module wraps is mapped too: the module forwards to it)
+    !host.allows(dll)
+        && (victory_hle::modules::bvh::wraps(dll) || !victory_hle::registry().iter().any(|m| m.serves(dll)))
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
