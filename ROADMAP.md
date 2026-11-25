@@ -219,6 +219,13 @@ putting your name on it.
 
 ### Speed
 
+Run `speed-main-m10` (2026-11-25, main with the texture budget, S-8 and
+the by-address work merged; alone on the card, 1,200 s, default switches):
+through the opening into the first room, no device removal, faces textured
+in every shot; the room 290-315 ms a frame at 4,720 draws (preparing 80,
+of it copies 53 ms / 207 MB; GPU 160; copying back 38 ms / 80 MB), the 5k
+shots 308 ms.
+
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
 (10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
