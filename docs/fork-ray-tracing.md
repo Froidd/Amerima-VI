@@ -433,7 +433,73 @@ opening cutscene and the start of gameplay; frames of an older main
 (`fx2`, `geom5`, `bvh-m1`) may differ from current main in what is
 dropped.
 
-## Where to look
+## Building the structures ourselves: what it would take
+
+For the decision between making the title's builder path work and serving
+the DLL's exports with a builder of our own (as ubiquitarianism/leonida
+does; nothing of theirs has run against the title's traces in a world
+frame). Known from public sources and their study; **inference** marked.
+
+**What the layout is** (DagorEngine's public XDXR software traversal
+header, checked by Leonida against 272,864 shipped streams and byte for
+byte against the DLL's rehydration on 8 structures):
+
+- a 64-byte header at the structure's start: flags (version 6 in the low
+  16 bits; 0x80000000 bottom level, 0x10000 compressed, 0x20000 offline,
+  0x1000000 dehydrated), size in 64-byte units less one, crc, element
+  count, scene bounds, offsets of nodes, primitive remap, elements and
+  parents, **the root node pointer at +0x30**, compression parameters;
+- node pointers: type in bits 2:0 (0-3 triangle leaves, 4 BOX16, 5 BOX32,
+  6 instance, 7 AABB), the 64-byte unit above; BOX32 128 bytes (4
+  children, 4 boxes of 6 floats), BOX16 64 bytes (halves rounded
+  outward), an empty slot a child of -1 with min > max;
+- a 64-byte leaf: 4 vertices, geometry index and flags, base primitive,
+  second primitive, a barycentric remap byte per leaf type;
+- a 128-byte instance record (top-level leaf): object-to-world 3x4, id
+  and mask, contribution and flags, the bottom level's root pointer with
+  bit 31 for an identity rotation, the bottom level's address >> 8,
+  world-to-object 3x4, instance index, parent;
+- prebuild sizes from the layout: at most (3N - 2) / 4 inner nodes for N
+  elements, header + parent table (a dword per 64-byte unit) + elements +
+  nodes (+ one spare unit for BOX16), as Leonida's `XdxrLayout`.
+
+Our traces find a structure the same way (`bvh.rs`: the descriptor's
+base in 256-byte units, `rootNodePtr` read at +0x30, nodes at
+`base * 256 + (ptr & ~7) * 8`), so a structure written in this layout at
+the title's `DestAccelerationStructureData` is what they walk.
+
+**What it would take here** (estimates for our tree):
+
+1. The seven exports served by our own module instead of forwarded
+   (`modules/bvh.rs` already decodes every description): 0.5 day.
+2. Prebuild information from the layout formula, CPU only: 0.5 day.
+3. Builds and updates on the card: one host compute program (HLSL
+   compiled offline, or DXIL from Rust as we emit) reading vertices,
+   indices and instance descriptions by title address and writing the
+   header, leaves, nodes and parents at the destination's host copy; a
+   Morton sort and a radix tree (Leonida: 0.17 ms per 1k triangles,
+   5.5-6 ms per million on an RTX 5090); refit for `PERFORM_UPDATE`;
+   copies and compaction by the header's size; postbuild sizes written
+   where the title asks (its CPU reads them back: the copy back must carry
+   them, which quarantine does not). 4-8 days with tests against a CPU
+   reference.
+4. Rehydration of the shipped static structures (dehydrated, offline
+   built: leaves keep primitive references only, vertices in a leaf frame
+   from `compressionParams`): rebuild leaves from the source geometry the
+   description carries, bounds bottom-up, as Leonida's 550-line CPU
+   reference does (byte-exact against the DLL on 8 samples); or keep the
+   DLL's three rehydration stages (`DecompressHeader`,
+   `LeafRehydration`, `Box16`/`Box32Rehydration`) for that call alone.
+   3-5 days; a top-level instance over a compressed bottom level must fold
+   the leaf frame into world-to-object (open at Leonida, unverified).
+5. What it saves: the 53 programs and their 560-1,476 dispatches a frame,
+   and most of the 13-15 GB of copies the builder's walks by address pull
+   in (the traces would still read nodes by address, but only nodes).
+6. What it risks: the title reading builder-internal data we would not
+   write (counters, the partitioned `PT_` top-level path, the KDOP and
+   apex-point data); the wrapper's log says which results the title asks
+   for (postbuild types) but not what else its CPU reads.
+
 
 - `crates/victory-shader/src/marks.rs`: how `translate --list` finds the
   programs of the chain.
