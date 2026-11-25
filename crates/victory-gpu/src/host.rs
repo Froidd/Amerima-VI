@@ -1,9 +1,10 @@
 //! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
-//! shortcut: every submission is waited for, so CPU and GPU never overlap
-//! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
-//! overlap them with per-submission fences once more than clears run.
+//! A queue's submissions go to the card without a wait for each, and a
+//! thread of ours lands them when the card has run them ([`late`],
+//! [`relay`]; on by default, `VICTORY_RELAY=0` waits for every submission,
+//! so CPU and GPU never overlap, as before).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1713,7 +1714,8 @@ impl Drop for Deferred {
 }
 
 /// Whether a queue's submissions go to the card without a wait for each
-/// (`VICTORY_LATE_WAIT=1`; off by default, and off in the timing run, which
+/// (`VICTORY_LATE_WAIT=1`, `2` or `3`; at 3 by default with the relay,
+/// [`relay`]; off with `VICTORY_RELAY=0` and in the timing run, which
 /// waits for every list on its own).
 ///
 /// Every submission was prepared, sent, waited for and copied back before
@@ -1822,9 +1824,10 @@ pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
 
-/// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
-/// [`late`] on at stage 3 unless `VICTORY_LATE_WAIT` says another stage,
-/// and is off with it, in the timing run and with kept snapshots).
+/// The relay's first stage (`VICTORY_RELAY=1`; its second, [`relay_exact`],
+/// is the default, and `VICTORY_RELAY=0` turns both off). It turns [`late`]
+/// on at stage 3 unless `VICTORY_LATE_WAIT` says another stage, and is off
+/// with it, in the timing run and with kept snapshots.
 ///
 /// With [`late`] alone every settle does three things on the thread that
 /// holds the submission lock: it waits for everything in the air, copies
@@ -1859,7 +1862,7 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
-/// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
+/// The relay's second stage (`VICTORY_RELAY=2`, the default): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
 /// that memory have landed, not for everything in the air; and at
@@ -1867,7 +1870,7 @@ pub(crate) fn relay() -> bool {
 /// both wait for everything.
 fn relay_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_some_and(|v| v == "2"))
+    *ON.get_or_init(|| relay() && crate::shadow::relay_level() == 2)
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -1980,7 +1983,10 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, 128; 32 settled the flights three times a
+/// (`VICTORY_LATE_WAIT_LISTS`, 256 since the relay is the default, as
+/// fxceless/victory-fork c96b4f2 has it: at 128 the relay's submitting
+/// thread stood 7-14 ms a frame at the limit in run speed-cpu-m7, and the
+/// fork measured 92-103 ms a frame there; 32 settled the flights three times a
 /// frame in run 92 and 64 still 1.3-1.7 times in run 99, with 12,919 tables
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
 /// descriptor slots, upload
@@ -1989,7 +1995,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
     })
 }
 
@@ -6032,8 +6038,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
@@ -6041,6 +6048,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of

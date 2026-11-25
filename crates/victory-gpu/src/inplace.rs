@@ -78,7 +78,9 @@ pub(crate) fn probe_level() -> u8 {
 /// not yet run writes through such a buffer. With every submission waited
 /// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
 /// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// declare. Do not combine 2 with late wait: at 2 the relay, which turns
+/// late wait on by default, is off unless `VICTORY_RELAY` says otherwise
+/// (`crate::shadow::relay_level`).
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
