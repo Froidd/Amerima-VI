@@ -554,6 +554,38 @@ impl TextureQueue {
     }
 }
 
+/// Since the start: writes of a slot with the view it showed already, of a
+/// texture whose host copy is current, kept out of the queue of textures
+/// picked by index ([`HostHeap::note_buffer_shown`]).
+pub(crate) static WRITES_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a write of `view` into a slot that shows `shown` leaves the slot
+/// as it is: the same view, and `current` says its texture's host copy
+/// holds what was last uploaded (asked only then).
+fn keeps_shown_texture(shown: Option<&View>, view: &View, current: impl FnOnce(&View) -> bool) -> bool {
+    shown == Some(view) && current(view)
+}
+
+/// Whether the texture `view` shows has a host copy that holds what its
+/// memory holds (`texture::unchanged`). Nothing is made here: a placed
+/// view's texture is looked up, a texture without a host copy is not
+/// current.
+fn texture_is_current(view: &View) -> bool {
+    let resource = match view {
+        View::Shader(resource, _) => *resource as crate::object::This,
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            match crate::resource::texture_found(address, resource) {
+                Some(resource) => resource,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    crate::resource::host_made(resource)
+        .is_some_and(|t| crate::texture::title_written(t) && crate::texture::unchanged(resource, t))
+}
+
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
@@ -1177,6 +1209,21 @@ impl HostHeap {
     /// stale ([`Spans`]): out of the queue of textures already, their host
     /// slots are the caller's to make null (it holds `made`).
     fn note_buffer(&self, index: u32, view: Option<&View>, seen: bool) -> Vec<u32> {
+        self.note_buffer_shown(index, view, seen, None)
+    }
+
+    /// [`HostHeap::note_buffer`], with the view host slot `index` shows now
+    /// (`shown`, from [`HostHeap::mirror`], which holds `made`): a slot the
+    /// title writes again with a view equal to it, of a texture whose host
+    /// copy still holds what was last uploaded (`texture::unchanged`), does
+    /// not go into the queue of textures picked by index again
+    /// ([`keeps_shown_texture`]). Descriptor records are canonical (an
+    /// equal view gives equal record words), so such a write is the title
+    /// putting the same texture back; the pass would only have found it
+    /// unchanged after staging nothing (run `speed-tex-on`, 2026-11-25:
+    /// 112,050 looks; a session that mirrors byte-copied records saw
+    /// 1,100-6,500 due slots against 38-85 and the pass grow to its 1 s).
+    fn note_buffer_shown(&self, index: u32, view: Option<&View>, seen: bool, shown: Option<&View>) -> Vec<u32> {
         if self.sampler {
             return Vec::new();
         }
@@ -1195,7 +1242,14 @@ impl HostHeap {
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        let kept = texture
+            && !seen
+            && view.is_some_and(|view| keeps_shown_texture(shown, view, texture_is_current));
+        if kept {
+            WRITES_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.queue_texture(index, texture, seen, crate::frame::current());
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -1486,7 +1540,8 @@ impl HostHeap {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
-            for stale in self.note_buffer(index, Some(&view), for_draw) {
+            let shown = view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32);
+            for stale in self.note_buffer_shown(index, Some(&view), for_draw, shown.as_ref()) {
                 if stale != index {
                     self.unmake(&mut made, stale);
                 }
@@ -3007,5 +3062,27 @@ mod tests {
         assert!(heap.kept.lock().unwrap()[0].is_none());
         heap.constant_at(1, 0, 0);
         assert!(heap.kept.lock().unwrap()[1].is_none());
+    }
+}
+
+#[cfg(test)]
+mod write_kept_tests {
+    use super::{View, keeps_shown_texture};
+
+    /// A write is kept out of the queue only when the slot shows an equal
+    /// view and its texture is current; the texture is asked only then.
+    #[test]
+    fn a_slot_written_with_the_view_it_shows_of_a_current_texture_stays_as_it_is() {
+        let a = View::Shader(0x1000, Some([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]));
+        let b = View::Shader(0x2000, Some([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]));
+        assert!(keeps_shown_texture(Some(&a), &a, |_| true));
+        assert!(!keeps_shown_texture(Some(&a), &a, |_| false), "a texture changed since");
+        let mut asked = false;
+        assert!(!keeps_shown_texture(Some(&a), &b, |_| {
+            asked = true;
+            true
+        }));
+        assert!(!asked, "another view: the texture is not asked");
+        assert!(!keeps_shown_texture(None, &a, |_| true), "a slot that shows nothing");
     }
 }

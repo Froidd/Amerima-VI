@@ -6435,7 +6435,8 @@ impl Meter {
                      title to upload; stopped {bytes} times at the byte budget, {time} at the \
                      time budget, {full} for want of room; {workers} handed to the workers,                      {pending} looks at slots a worker still had, {} out now; the workers                      prepared {prepared} ({prepared_empty} with nothing to fill) in {} ms;                      {} slots found their texture as uploaded, {} not; staging buffers {} made, \
                      {} taken from the pool, {} given back, {} released with it full; {} textures found \
-                     changed by a look after their upload",
+                     changed by a look after their upload; {} writes of a slot with the view it showed, \
+                     its texture current, kept out of the queue",
 
                     crate::texture_prep::in_flight(),
                     prepared_us / 1000,
@@ -6445,7 +6446,8 @@ impl Meter {
                     crate::texture::POOL_COUNTS[1].load(Ordering::Relaxed),
                     crate::texture::POOL_COUNTS[2].load(Ordering::Relaxed),
                     crate::texture::POOL_COUNTS[3].load(Ordering::Relaxed),
-                    crate::draw::HEAP_TEXTURES_RECHANGED.load(Ordering::Relaxed)
+                    crate::draw::HEAP_TEXTURES_RECHANGED.load(Ordering::Relaxed),
+                    crate::descriptor::host::WRITES_KEPT.load(Ordering::Relaxed)
                 );
             }
             #[cfg(feature = "diagnostics")]
