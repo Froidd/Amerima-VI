@@ -17,6 +17,8 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(test, windows))]
+mod card_bench;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -49,8 +51,12 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod overlay;
+#[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod submits;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

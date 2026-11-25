@@ -119,6 +119,14 @@ pub const MEMORY_MARKS: u32 = MEMORY_PAGES;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
+
+#[cfg(test)]
+thread_local! {
+    /// The resource properties of every heap handle made on this thread (tests read
+    /// which views a program asks for coherent).
+    pub(crate) static HEAP_HANDLE_PROPS: std::cell::RefCell<Vec<(u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 /// `RootType::Other` code of a user-data dword the host computes: the low
 /// 32 bits of the title address of the buffer view at dword `dword` of the
 /// descriptor table of root parameter `slot`; [`USER_VIEW_ADDRESS`] + 1:
@@ -141,6 +149,14 @@ pub const USER_VIEW_RECORDS: u32 = 0x104;
 /// view. Asked for every root UAV, and for the root SRVs of programs with
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
+/// `RootType::Other` code of a user-data dword the host computes: the thread count on axis
+/// `dword` (0 x, 1 y, 2 z) of a console dispatch counted in threads (`DispatchX` with flag
+/// 0x20) whose count does not fill the last group on that axis; 0 when every thread of every
+/// group runs (a dispatch in groups, or a count that is a multiple of the group's size). The
+/// threads at or past the count are left out (`lower/threads.rs`). Asked by the programs with
+/// a spilled user-data table (the ray-tracing structure builder's), one per axis on which
+/// their group is wider than one thread.
+pub const USER_DISPATCH_THREADS: u32 = 0x105;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -507,6 +523,8 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        #[cfg(test)]
+        HEAP_HANDLE_PROPS.with(|p| p.borrow_mut().push(props));
         self.annotate(block, h, props.0, props.1)
     }
 

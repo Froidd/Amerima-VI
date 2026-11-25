@@ -103,6 +103,9 @@ pub(crate) enum C {
     /// Parts of held submissions that ran while the part behind them could
     /// have run with them (its waits were met already).
     PartsTogether,
+    /// Held parts run in one host submission with the part before them
+    /// (`crate::queue`, `together`).
+    PartsRunTogether,
     /// Microseconds of the copies counted in `WholeBytes`.
     WholeUs,
     /// Submissions by how long the card was waited for (under 2 ms, 2-8,
@@ -201,8 +204,9 @@ fn command_key(op: &str) -> String {
 
 /// The kind of command a [`command_key`] sums, for the table by pipeline:
 /// a dispatch, an indirect dispatch, a mesh draw (direct or indirect), a
-/// draw, or a copy (uploads, read-backs, resolves); its first word
-/// otherwise. An indirect command's kind is its pipeline's.
+/// draw, a copy (uploads, read-backs, resolves), an indirect command's
+/// clamp (`crate::indirect`); its first word otherwise. An indirect
+/// command's kind is its pipeline's.
 fn command_kind(key: &str) -> &'static str {
     let word = key.split(' ').next().unwrap_or("");
     let pipeline = key.find('[').map_or("", |at| &key[at..]);
@@ -214,6 +218,7 @@ fn command_kind(key: &str) -> &'static str {
         "mesh" => "mesh draw",
         "draw" | "indexed" => "draw",
         "copy" | "texture" | "read" | "resolve" | "alias" => "copy",
+        "clamp" => "clamp",
         _ => "other",
     }
 }
@@ -1205,7 +1210,7 @@ pub(crate) fn log(frames: f64) {
          putting them back; texture uploads: {:.0} recorded, {:.0} left out; {:.1} held \
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms; {:.0} parts of held submissions \
-         ran alone that the next part could have run with",
+         ran alone that the next part could have run with, {:.0} ran with the part before them",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
@@ -1221,6 +1226,7 @@ pub(crate) fn log(frames: f64) {
         c[C::HostLists as usize],
         c[C::HostListNs as usize] / 1e6,
         c[C::PartsTogether as usize],
+        c[C::PartsRunTogether as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1261,6 +1267,7 @@ pub(crate) fn log(frames: f64) {
         longest.0 as f64 / 1e3,
         longest.1
     );
+    crate::submits::log(frames);
     let by = WAITS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
     by.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));
@@ -1303,7 +1310,9 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (rank, (kind, ms, share, n, longest, what)) in ranked(&by, frames, 20).into_iter().enumerate() {
+    let rows = ranked(&by, frames, 20);
+    crate::overlay::slowest(rows.iter().take(3).map(|r| (r.1, r.5.clone())).collect());
+    for (rank, (kind, ms, share, n, longest, what)) in rows.into_iter().enumerate() {
         tracing::info!(
             "  the card's time by pipeline (timing run) #{}: {ms:.2} ms a frame ({:.1} %), {n:.1} commands a frame, the \
              longest {longest:.2} ms, {kind}: {what}",

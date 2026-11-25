@@ -606,6 +606,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                crate::overlay::refused();
                 return None;
             }
         };
@@ -637,6 +638,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    crate::overlay::refused();
                     host.log_messages();
                     return None;
                 }
@@ -679,6 +681,7 @@ impl HostPipeline {
                     // with `VICTORY_PAIRS`), so the state is what the host
                     // refuses.
                     tracing::warn!(error = %e, ?shaders, state = %state, "host mesh pipeline refused");
+                    crate::overlay::refused();
                     host.log_messages();
                     return None;
                 }
@@ -782,6 +785,7 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                crate::overlay::refused();
                 host.log_messages();
                 return None;
             }

@@ -1332,15 +1332,60 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
-/// host has no use for (the ray-tracing builder dispatches this way).
-extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+/// `DispatchX(x, y, z, flags)`: a dispatch with console flags; with
+/// `draw::THREAD_COUNTS` (0x20) x, y, z count threads (the ray-tracing
+/// structure builder dispatches this way), see `draw::thread_groups`.
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    note_dispatch_x(this, [x, y, z], flags);
     #[cfg(windows)]
-    state::dispatch(this, x, y, z);
+    state::dispatch_x(this, x, y, z, flags);
     #[cfg(not(windows))]
     {
-        let _ = (this, x, y, z);
+        let _ = (this, x, y, z, flags);
         count_dispatch();
+    }
+}
+
+/// Counts `DispatchX` calls by their flags, by whether the pipeline is one
+/// of the ray-tracing structure builder's and, for those counted in threads
+/// (`draw::THREAD_COUNTS`), by whether the count cuts the last group
+/// (diagnostics), and says so at the 1st, 100th, 10,000th and 1,000,000th
+/// of each with the stage (the program's debug name), the program's group,
+/// the counts, the host groups they come to and whether the program leaves
+/// the threads past the count out (`lower/threads.rs`). Such a line with
+/// `cut` and without `left_out` is a dispatch the host runs wider than the
+/// console. (The first version of this count, before flag 0x20 was taken
+/// as thread counts, showed whether the title sets it outside the builder.)
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_dispatch_x(this: This, counts: [u32; 3], flags: u32) {
+    use std::collections::HashMap;
+    static SEEN: std::sync::Mutex<Option<HashMap<(u32, bool, bool), u64>>> = std::sync::Mutex::new(None);
+    let mut pipeline: This = std::ptr::null();
+    with_state(this, |_, s| pipeline = s.pipeline());
+    let builder = crate::pipeline::is_builder(pipeline);
+    // (translated only for dispatches counted in threads: no host pipeline is made here)
+    let shape = (flags & crate::draw::THREAD_COUNTS != 0)
+        .then(|| crate::pipeline::compute_shape(pipeline))
+        .flatten();
+    let groups = shape.and_then(|(group, _)| crate::draw::thread_groups(counts, group, flags));
+    let cut = groups.is_some_and(|(_, limits)| limits != [0; 3]);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = seen.get_or_insert_with(HashMap::new).entry((flags, builder, cut)).or_default();
+    *n += 1;
+    if matches!(*n, 1 | 100 | 10_000 | 1_000_000) {
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            builder,
+            cut,
+            calls = *n,
+            ?counts,
+            group = ?shape.map(|s| s.0),
+            host_groups = ?groups.map(|g| g.0),
+            left_out = shape.is_some_and(|s| s.1),
+            stage = ?crate::pipeline::stage_name(pipeline),
+            "DispatchX by flags"
+        );
     }
 }
 
@@ -1625,6 +1670,10 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z));
     }
+    pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+        super::count_dispatch();
+        with_state(this, |list, s| s.dispatch_x(list, x, y, z, flags));
+    }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
@@ -1738,6 +1787,10 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        #[cfg(feature = "diagnostics")]
+        if matches!(*kind, DISPATCH | DISPATCH_SINGLE) {
+            note_indirect_dispatch(this, signature, args[0]);
+        }
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
@@ -1767,6 +1820,33 @@ extern "system" fn execute_indirect(
             "indirect execution dropped (first time for this signature)"
         );
     }
+}
+
+/// The first indirect dispatch of each signature with each pipeline kind
+/// (diagnostics): its argument description (type and the three fields) and
+/// whether the pipeline is the structure builder's, with its stage. An
+/// indirect dispatch's records hold group counts; a console flag that made
+/// them thread counts (`draw::THREAD_COUNTS`, as `DispatchX` takes) would
+/// have to live in the signature, whose fields the title leaves zero as far
+/// as runs have shown: this line says if one does not.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_indirect_dispatch(this: This, signature: This, argument: [u32; 4]) {
+    static SEEN: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut pipeline: This = std::ptr::null();
+    with_state(this, |_, s| pipeline = s.pipeline());
+    let builder = crate::pipeline::is_builder(pipeline);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&(signature as usize, builder)) {
+        return;
+    }
+    seen.push((signature as usize, builder));
+    tracing::info!(
+        ?argument,
+        builder,
+        stage = ?crate::pipeline::stage_name(pipeline),
+        signatures = seen.len(),
+        "indirect dispatch signature (first use with this kind of pipeline)"
+    );
 }
 
 /// Indirect executions dropped since the last call.

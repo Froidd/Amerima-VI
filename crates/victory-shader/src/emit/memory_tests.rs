@@ -25,9 +25,22 @@ const OFFSET: u32 = 0x100;
 /// [`ADDRESS`] + 4 * its number, an address it builds in a register pair;
 /// with `load`, it loads from there instead and stores nothing.
 fn program(load: bool) -> Vec<u32> {
-    let access = if load {
-        // global_load_dword v3, v[1:2]
-        [0xDC30_8000, 0x037D_0001]
+    access_program(if load { Access::Load } else { Access::Store })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Load,
+    /// A load with glc.
+    Coherent,
+    Store,
+}
+
+/// [`program`] with a load, a load with glc or a store.
+fn access_program(access: Access) -> Vec<u32> {
+    let access = if access != Access::Store {
+        // global_load_dword v3, v[1:2] (glc: bit 16)
+        [0xDC30_8000 | u32::from(access == Access::Coherent) << 16, 0x037D_0001]
     } else {
         // global_store_dword v[1:2], v3
         [0xDC70_8000, 0x007D_0301]
@@ -69,7 +82,11 @@ fn native(words: &[u32]) -> NativeProgram {
 }
 
 fn build(load: bool) -> HostShader {
-    let native = native(&program(load));
+    build_words(&program(load))
+}
+
+fn build_words(words: &[u32]) -> HostShader {
+    let native = native(words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
@@ -189,4 +206,32 @@ fn a_store_by_address_lands_in_its_copy_and_marks_its_page_on_the_card() {
     if ran == 0 {
         eprintln!("no device ran the store-by-address test");
     }
+}
+
+/// A load by address with glc reads through a globally coherent view (the
+/// DXIL resource property `lower::COHERENT`); a plain load and a store do
+/// not ask for one. Validated, and run on the card from copy 1.
+#[test]
+fn a_load_with_glc_reads_through_a_globally_coherent_view() {
+    use super::shader::HEAP_HANDLE_PROPS;
+    let coherent = |access| {
+        HEAP_HANDLE_PROPS.with(|p| p.borrow_mut().clear());
+        let shader = build_words(&access_program(access));
+        let props = HEAP_HANDLE_PROPS.with(|p| p.borrow().clone());
+        assert!(!props.is_empty(), "a heap handle");
+        (shader, props.iter().any(|p| p.0 & lower::COHERENT != 0))
+    };
+    let (glc, yes) = coherent(Access::Coherent);
+    assert!(yes, "the glc load's view is coherent");
+    assert!(!coherent(Access::Load).1, "a plain load's view is not");
+    assert!(!coherent(Access::Store).1, "a store's view is not");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let out = run(&host, &glc, 1);
+    let (faults, marks) = out[2].split_at(MEMORY_FAULTS as usize);
+    assert!(faults[1..].iter().all(|&d| d == 0), "no fault note");
+    assert!(marks.iter().all(|&d| d == 0), "a load marks no page");
 }

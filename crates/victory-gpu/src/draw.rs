@@ -201,6 +201,10 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// While a dispatch counted in threads binds: the count per axis that
+    /// does not fill its last group, 0 elsewhere
+    /// (`victory_shader::emit::USER_DISPATCH_THREADS`).
+    dispatch_threads: [u32; 3],
 }
 
 impl Drop for State {
@@ -470,6 +474,12 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// The title's pipeline set last (diagnostics: what a `DispatchX` runs).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn pipeline(&self) -> This {
+        self.pipeline as This
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
@@ -717,6 +727,9 @@ impl State {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS {
+            return self.dispatch_threads.get(dword as usize).copied().unwrap_or(0);
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
@@ -1853,8 +1866,15 @@ impl State {
         });
     }
 
-    /// Runs a dispatch on the host.
+    /// Runs a dispatch of x, y, z groups on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        self.dispatch_x(list, x, y, z, 0);
+    }
+
+    /// Runs the console's `DispatchX(x, y, z, flags)` on the host: with
+    /// [`THREAD_COUNTS`] in `flags`, x, y, z count threads
+    /// ([`thread_groups`]); otherwise groups, as `Dispatch`.
+    pub(crate) fn dispatch_x(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(windows)]
@@ -1891,7 +1911,26 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let t = p.stages[0].translated();
+        let Some(([gx, gy, gz], limits)) = thread_groups([x, y, z], t.threads, flags) else {
+            // no thread at all: the console launches nothing
+            return;
+        };
+        let guarded = t.host.user_data.iter().any(|u| u.root == RootType::Other(victory_shader::emit::USER_DISPATCH_THREADS));
+        if limits != [0; 3] && !guarded {
+            // shortcut: the threads past the count in the last group run
+            // too (a program without the guard, `lower/threads.rs`).
+            once!(
+                pipeline = %p.name,
+                threads = ?[x, y, z],
+                group = ?t.threads,
+                "a dispatch counted in threads that does not fill its last group, of a program that cannot leave the threads past the count out: they run"
+            );
+        }
+        self.dispatch_threads = limits;
+        let bound = self.bind(list, p, true);
+        self.dispatch_threads = [0; 3];
+        if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -1901,9 +1940,16 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        list.note_op(|| {
+            let kind = if flags & THREAD_COUNTS != 0 {
+                format!("dispatch {gx}x{gy}x{gz} (threads {x}x{y}x{z})")
+            } else {
+                format!("dispatch {x}x{y}x{z}")
+            };
+            self.op_text(kind, true)
+        });
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.Dispatch(gx, gy, gz) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         note_if_approximate(p);
     }
@@ -2963,6 +3009,67 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+/// `DispatchX` flag 0x20: x, y and z count threads, not groups
+/// (`COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` in AMD's register
+/// definitions, Mesa's public headers). The ray-tracing structure builder
+/// dispatches this way (0x20 and 0x8020: `XboxBvhBuilder.dll`'s four inline
+/// dispatch packets, from the study of ubiquitarianism/leonida;
+/// fxceless/victory-fork#646). Taken as groups, such a dispatch launched up
+/// to a group's size times too many threads, which indexed past the
+/// builder's arrays and wrote into the title memory after them. Bit 15
+/// (0x8000), also set there, reads as `CS_W32_EN` (wave32) in the same
+/// definitions: the host takes the wave size from the program.
+pub(crate) const THREAD_COUNTS: u32 = 0x20;
+
+/// The host groups of a dispatch of `counts` (groups, or threads with
+/// [`THREAD_COUNTS`] in `flags`) of a program whose group is `group`
+/// threads, and per axis the thread count the last group cuts (0 where
+/// every thread of every group runs: a dispatch in groups, or a count
+/// that fills its groups). `None` for a dispatch counted in threads with
+/// no thread on an axis: the console launches nothing.
+pub(crate) fn thread_groups(counts: [u32; 3], group: [u32; 3], flags: u32) -> Option<([u32; 3], [u32; 3])> {
+    if flags & THREAD_COUNTS == 0 {
+        return Some((counts, [0; 3]));
+    }
+    if counts.contains(&0) {
+        return None;
+    }
+    let mut groups = [0; 3];
+    let mut limits = [0; 3];
+    for axis in 0..3 {
+        let size = group[axis].max(1);
+        groups[axis] = counts[axis].div_ceil(size);
+        if !counts[axis].is_multiple_of(size) {
+            limits[axis] = counts[axis];
+        }
+    }
+    Some((groups, limits))
+}
+
+#[cfg(test)]
+mod thread_count_tests {
+    use super::thread_groups;
+
+    #[test]
+    fn a_dispatch_counted_in_threads_takes_the_groups_that_hold_them() {
+        // in groups: as given, whatever else the flags say
+        assert_eq!(thread_groups([48, 1, 1], [64, 1, 1], 0), Some(([48, 1, 1], [0; 3])));
+        assert_eq!(thread_groups([48, 1, 1], [64, 1, 1], 0x8000), Some(([48, 1, 1], [0; 3])));
+        // in threads: the groups that hold them, the last one cut
+        assert_eq!(thread_groups([48, 1, 1], [64, 1, 1], 0x20), Some(([1, 1, 1], [48, 0, 0])));
+        assert_eq!(thread_groups([1, 1, 1], [256, 1, 1], 0x8020), Some(([1, 1, 1], [1, 0, 0])));
+        assert_eq!(thread_groups([65, 1, 1], [64, 1, 1], 0x20), Some(([2, 1, 1], [65, 0, 0])));
+        assert_eq!(thread_groups([1000, 1, 1], [64, 1, 1], 0x20), Some(([16, 1, 1], [1000, 0, 0])));
+        // a count that fills its groups cuts nothing
+        assert_eq!(thread_groups([128, 1, 1], [64, 1, 1], 0x20), Some(([2, 1, 1], [0; 3])));
+        // each axis on its own; an axis of one thread is never cut
+        assert_eq!(thread_groups([10, 16, 5], [8, 8, 4], 0x20), Some(([2, 2, 2], [10, 0, 5])));
+        assert_eq!(thread_groups([3, 7, 1], [1, 1, 1], 0x20), Some(([3, 7, 1], [0; 3])));
+        // no thread: nothing runs
+        assert_eq!(thread_groups([0, 1, 1], [64, 1, 1], 0x20), None);
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bvh;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -70,5 +71,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // `VICTORY_BVH_WRAP=1` (diagnostics): the structure builder's DLL, logged and forwarded.
+    if bvh::on() {
+        all.push(bvh::module());
+    }
     all
 }

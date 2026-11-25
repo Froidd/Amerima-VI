@@ -352,6 +352,64 @@ mod tests {
             .collect()
     }
 
+    /// A `v_cmpx` writes EXEC whatever its VOP3 VDST or SDWA SDST field
+    /// names (here s5); a plain compare writes the SGPR it names.
+    #[test]
+    fn cmpx_writes_exec_whatever_its_destination_field_says() {
+        let exec = Some(Operand::Scalar {
+            code: 126,
+            dwords: 1,
+        });
+        let s5 = Some(Operand::Scalar { code: 5, dwords: 1 });
+        for (code, name, dst) in [
+            // VOP3 v_cmpx_lt_f32 s5 (ignored), v1, v2
+            (vec![0xD411_0005, 0x0002_0501], "v_cmpx_lt_f32", exec),
+            // VOP3 v_cmp_lt_f32 s5, v1, v2
+            (vec![0xD401_0005, 0x0002_0501], "v_cmp_lt_f32", s5),
+            // SDWA v_cmpx_lt_f32 s5 (sd set, ignored), v1, v2
+            (vec![0x7C22_04F9, 0x0606_8501], "v_cmpx_lt_f32", exec),
+            // SDWA v_cmp_lt_f32 s5, v1, v2
+            (vec![0x7C02_04F9, 0x0606_8501], "v_cmp_lt_f32", s5),
+        ] {
+            let mut words = code;
+            words.push(S_ENDPGM);
+            let inst = &decode(&bytes(&words)).unwrap()[0];
+            assert_eq!(inst.name(), Some(name));
+            let Fields::Valu(v) = inst.fields(false) else {
+                panic!("not a VALU");
+            };
+            assert_eq!(v.dst, dst, "{name} {:#x}", words[0]);
+        }
+    }
+
+    /// The `_g16` samples pack their gradients two to a dword as a16 does, each direction's
+    /// odd last one alone, and keep 32-bit coordinates: image_sample_d_g16 of a 2D texture
+    /// reads 4 address VGPRs (6 without g16), of a 3D one 7 (9) (fxceless/victory-fork#446).
+    #[test]
+    fn a_g16_sample_packs_its_gradients() {
+        // MIMG dmask 0xf, dim in bits 5:3, opcode bits 6:0 in 24:18 and bit 7 in bit 0;
+        // vaddr v10, vdata v4, a16 in bit 30 of dword 1
+        let addr = |opcode: u32, dim: u32, a16: bool| {
+            let w0 = 0x3C << 26 | (opcode & 0x7F) << 18 | 0xF << 8 | dim << 3 | opcode >> 7;
+            let w1 = 4 << 8 | 10 | u32::from(a16) << 30;
+            let inst = decode(&bytes(&[w0, w1, S_ENDPGM])).unwrap().remove(0);
+            let Fields::Image { addr, .. } = inst.fields(false) else {
+                panic!("not an image instruction");
+            };
+            (inst.name().unwrap_or("?"), addr)
+        };
+        let v10 = |dwords| vec![Operand::Vector { reg: 10, dwords }];
+        assert_eq!(addr(0x0A2, 1, false), ("image_sample_d_g16", v10(4)));
+        assert_eq!(addr(0x022, 1, false), ("image_sample_d", v10(6)));
+        assert_eq!(addr(0x0A2, 2, false), ("image_sample_d_g16", v10(7)));
+        assert_eq!(addr(0x022, 2, false), ("image_sample_d", v10(9)));
+        assert_eq!(addr(0x0A2, 0, false), ("image_sample_d_g16", v10(3)));
+        // with a16 too the coordinates pack as well
+        assert_eq!(addr(0x0A2, 1, true), ("image_sample_d_g16", v10(3)));
+        // offset, comparison, gradients, coordinates and clamp
+        assert_eq!(addr(0x0BB, 1, false), ("image_sample_c_d_cl_o_g16", v10(7)));
+    }
+
     #[test]
     fn tables_are_sorted() {
         for t in [

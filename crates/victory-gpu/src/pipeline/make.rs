@@ -130,9 +130,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// The programs of `p`, as the log names them (stage and hash).
+/// The programs of `p`, as the log names them (stage and hash), each with
+/// its debug name where it has one (the structure builder's stage names:
+/// `compute 3cea4534bbc15632 InitHeaders`).
 pub(crate) fn names(p: &Pending) -> String {
-    let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    let names: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| match s.debug_name() {
+            Some(name) => format!("{} {} {name}", s.stage, s.hash),
+            None => format!("{} {}", s.stage, s.hash),
+        })
+        .collect();
     names.join(", ")
 }
 

@@ -288,6 +288,26 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// `s_pack_ll_b32_b16`, `_lh_` and `_hh_` against RDNA2's definitions: D = {S1's half,
+/// S0's half}, low (`l`) or high (`h`) halves as named, S0's in bits 0-15 (they were
+/// refused; after fxceless/victory-fork#799).
+#[test]
+fn s_pack_b32_b16_packs_the_halves_it_names() {
+    let cases = [[0x1234_5678u32, 0x9ABC_DEF0, 0, 0], [0xFFFF_0001, 0x0002_FFFF, 0, 0]];
+    for (name, op, want) in [
+        ("s_pack_ll_b32_b16", 0x32u8, (|a: u32, b: u32| b << 16 | a & 0xFFFF) as fn(u32, u32) -> u32),
+        ("s_pack_lh_b32_b16", 0x33, |a, b| b & 0xFFFF_0000 | a & 0xFFFF),
+        ("s_pack_hh_b32_b16", 0x34, |a, b| b & 0xFFFF_0000 | a >> 16),
+    ] {
+        // s12 = op(s0, s1); v0 = s12
+        let shader = build_valu_cs(&[sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))]);
+        run_cases(&shader, &cases, |backend, _, inp, got| {
+            let w = want(inp[0], inp[1]);
+            assert_eq!(got, w, "{backend}: {name}({:#x}, {:#x}) = {got:#x}, want {w:#x}", inp[0], inp[1]);
+        });
+    }
+}
+
 #[test]
 fn packed_add_selects_halves_of_inline_constants() {
     // Add the inline constant 1/(2*pi) to v1 (zero) to read back its two halves.
@@ -1436,6 +1456,84 @@ fn ds_min_max_f32_order_floats_and_return_the_old_value() {
             );
         }
     }
+}
+
+/// DS `op vdst, addr, data0, data1` at offset 0.
+const fn ds2(op: u8, vdst: u8, addr: u8, data0: u8, data1: u8) -> [u32; 2] {
+    let [w0, w1] = ds(op, vdst, addr, data0);
+    [w0, w1 | (data1 as u32) << 16]
+}
+
+/// The 32-bit LDS atomics the translator lowers, against their RDNA2
+/// definitions: the dword they leave (the form without a result, read back)
+/// and the one they return (the `_rtn` form, opcode 0x20 above: the dword
+/// from before) for an initial dword and two operands. `ds_sub_u32` was an
+/// atomicrmw sub, which DXIL has not (fxceless/victory-fork#638), and NVIDIA's
+/// driver refuses the pipeline for that and for an add of the negation.
+#[test]
+fn lds_integer_atomics_leave_and_return_what_rdna2_does() {
+    type Op = fn(u32, u32, u32) -> u32;
+    let ops: [(&str, u8, Op); 11] = [
+        ("ds_add_u32", 0x00, |m, a, _| m.wrapping_add(a)),
+        ("ds_sub_u32", 0x01, |m, a, _| m.wrapping_sub(a)),
+        ("ds_min_i32", 0x05, |m, a, _| (m as i32).min(a as i32) as u32),
+        ("ds_max_i32", 0x06, |m, a, _| (m as i32).max(a as i32) as u32),
+        ("ds_min_u32", 0x07, |m, a, _| m.min(a)),
+        ("ds_max_u32", 0x08, |m, a, _| m.max(a)),
+        ("ds_and_b32", 0x09, |m, a, _| m & a),
+        ("ds_or_b32", 0x0A, |m, a, _| m | a),
+        ("ds_xor_b32", 0x0B, |m, a, _| m ^ a),
+        // DATA is the comparand, DATA2 the dword stored on a match.
+        ("ds_cmpst_b32", 0x10, |m, a, b| if m == a { b } else { m }),
+        ("ds_wrxchg_b32", 0x0D, |_, a, _| a),
+    ];
+    let values = [0u32, 1, 5, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+    let mut cases = Vec::new();
+    for &m in &values {
+        for &a in &values {
+            for b in [0u32, 0xF0F0_F0F0] {
+                cases.push([m, a, b, 0]);
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for (name, op, reference) in ops {
+        // ds_wrxchg_b32 has only its _rtn form (0x2D); 0x0D is ds_write_b32.
+        let plain = (op != 0x0D).then_some(op);
+        // v5 = 0; LDS[v5] = v1; the atomic with v2 (and v3); v0 = the old
+        // dword (rtn) or the dword afterwards (read back).
+        let start = |l: &mut Vec<u32>| {
+            l.push(vop1(0x001, 5, 0x80));
+            l.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        };
+        let mut rtn = Vec::new();
+        start(&mut rtn);
+        rtn.extend(ds2(op + 0x20, 0, 5, 2, 3));
+        let mut forms = vec![(rtn, true)];
+        if let Some(op) = plain {
+            let mut body = Vec::new();
+            start(&mut body);
+            body.extend(ds2(op, 0, 5, 2, 3));
+            body.extend(ds(DS_READ_B32, 0, 5, 0));
+            forms.push((body, false));
+        }
+        for (body, returns_old) in forms {
+            // One thread with LDS declares WaveSize(32), which WARP refuses.
+            let shader = build_cs(&body, 1, 512);
+            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+                let want = if returns_old { inp[0] } else { reference(inp[0], inp[1], inp[2]) };
+                if got != want && failures.len() < 40 {
+                    let form = if returns_old { "returns" } else { "leaves" };
+                    failures.push(format!(
+                        "{backend}: {name} over {:#x} with {:#x}, {:#x} {form} {got:#x}, want {want:#x}",
+                        inp[0], inp[1], inp[2]
+                    ));
+                }
+            });
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("
+"));
 }
 
 #[test]

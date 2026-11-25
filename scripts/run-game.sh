@@ -15,6 +15,9 @@
 #                      button: unset, Enter is pressed at 12, 20, 30 and 45 s,
 #                      so a run nobody watches gets past it. Set it empty to
 #                      press nothing.
+#   VICTORY_OVERLAY    the debug overlay over the title's window (F10 toggles
+#                      it): on unless set to 0, so whoever watches a run sees
+#                      its numbers
 #   VICTORY_BEFORE     a shell command run once the lock is held, before the
 #                      title starts and outside its <seconds>: the build and
 #                      `victory precompile` of a measured run belong here, so
@@ -100,6 +103,7 @@ if [ -n "${VICTORY_BEFORE-}" ]; then
     sh -c "$VICTORY_BEFORE" || { echo "VICTORY_BEFORE failed: no run"; exit 1; }
 fi
 export VICTORY_GAME_DIR
+export VICTORY_OVERLAY="${VICTORY_OVERLAY-1}"
 export VICTORY_KEYS="${VICTORY_KEYS-12:Enter,20:Enter,30:Enter,45:Enter}"
 "$exe" run "$VICTORY_GAME_DIR/${VICTORY_GAME_EXE:-game_scarlett_master.exe}" --execute \
     > "$runs/$name.raw" 2>&1 &
