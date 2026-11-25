@@ -2347,8 +2347,18 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if inst.name() == "s_movk_i32" {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
+    // s_bfm_b32 of constants: `width` ones from bit `offset`, each modulo 32
+    // (fxceless/victory-fork#799)
+    if inst.name() == "s_bfm_b32" {
+        let width = lane_of(*src.first()?)? & 31;
+        let offset = lane_of(*src.get(1)?)? & 31;
+        return Some(Moved::Const(((1u32 << width) - 1) << offset));
+    }
     let src = src.first()?;
     match (inst.name(), *src) {
+        // A literal of a 64-bit integer move is zero-extended (as lowering
+        // takes it, `src64`).
+        ("s_mov_b64", Operand::Literal(x)) => Some(Moved::Const(if k == 0 { x } else { 0 })),
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
             inst.read(Reg::S(code + k as u8)).map(Moved::Value)
         }
@@ -2548,6 +2558,29 @@ pub(crate) mod tests {
         );
         let nonconstant = track_words(&code, &[param(Table, 6, 1), table], HwStage::Ms);
         assert!(nonconstant.root_indexed_views.is_empty());
+    }
+
+    /// Constants the compiler makes with `s_bfm_b32` (width 5 from bit 3: 0xF8) and a
+    /// 64-bit move of a literal (zero-extended) are followed as constants.
+    #[test]
+    fn a_bit_field_mask_and_a_64_bit_literal_move_are_constants() {
+        let code = [
+            0x9200_8385, // s_bfm_b32 s0, 5, 3
+            0xBE82_04FF,
+            0x8765_4321, // s_mov_b64 s[2:3], 0x87654321
+            S_ENDPGM,
+        ];
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, false, 256).unwrap();
+        let inst = |name: &str| p.blocks[0].insts.iter().find(|i| i.name() == name).unwrap();
+        let constant = |m: Option<Moved>| match m {
+            Some(Moved::Const(c)) => Some(c),
+            _ => None,
+        };
+        assert_eq!(constant(copy_source(inst("s_bfm_b32"), 0)), Some(0xF8));
+        let mov = inst("s_mov_b64");
+        assert_eq!(constant(copy_source(mov, 0)), Some(0x8765_4321));
+        assert_eq!(constant(copy_source(mov, 1)), Some(0));
     }
 
     /// Dword 0 of root constants is a number: added to a root descriptor's
