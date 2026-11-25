@@ -4811,6 +4811,9 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    if missing_view(words[1], at) {
+        return;
+    }
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
@@ -4831,11 +4834,114 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// Diagnostics: with `VICTORY_MISSING_TEXTURES=magenta`, a slot that would
+/// read zeros as a 2D texture or 2D array (never written, its texture
+/// streamed out or without a host copy yet: [`null_view`], [`null_like`])
+/// reads magenta instead. A surface the picture shows black because the
+/// texture it samples is missing then shows magenta, and one that stays
+/// black is black for another reason (its lighting, or what its shader
+/// computed). Views of other dimensions read zeros as before; slots the
+/// title itself wrote as null read magenta too (it is a diagnostic: alpha
+/// tests that read such a slot pass). A texture uploaded with only part of
+/// its memory mapped still reads zeros where the rest is.
+fn missing_texture() -> Option<&'static ID3D12Resource> {
+    static MAGENTA: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    MAGENTA
+        .get_or_init(|| {
+            if !cfg!(feature = "diagnostics")
+                || std::env::var("VICTORY_MISSING_TEXTURES").ok().as_deref() != Some("magenta")
+            {
+                return None;
+            }
+            let host = host()?;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            let texels = [0xffff_00ffu32; 16];
+            // SAFETY: plain creation of a CPU-visible texture, then its 16
+            // texels written into its one subresource.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut texture,
+                    )
+                    .ok()?;
+                let texture = texture?;
+                texture.Map(0, None, None).ok()?;
+                texture
+                    .WriteToSubresource(0, None, texels.as_ptr().cast(), 16, 64)
+                    .ok()?;
+                texture.Unmap(0, None);
+                tracing::warn!(
+                    "VICTORY_MISSING_TEXTURES=magenta: texture slots that read zeros read magenta"
+                );
+                Some(texture)
+            }
+        })
+        .as_ref()
+}
+
+/// [`missing_texture`]'s view at `at` in place of a null 2D (dimension 4)
+/// or 2D array (5) view; false if it is off or the dimension is another.
+fn missing_view(dimension: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let (Some(texture), Some(host)) = (missing_texture(), host()) else {
+        return false;
+    };
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION(dimension as i32),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match dimension {
+        4 => {
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            };
+        }
+        5 => {
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MipLevels: 1,
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        _ => return false,
+    }
+    // SAFETY: a slot of our heap and a live texture of the view's format.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    true
+}
+
 /// A view that reads zeros, for slots whose view the host cannot make.
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if missing_view(4, at) {
+        return;
+    }
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
