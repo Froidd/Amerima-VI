@@ -122,6 +122,7 @@ fn build() -> &'static [u8; 32] {
                 .chain(victory_shader::emit::HELPER_SWITCHES)
                 .chain(victory_shader::emit::LANE_ORDER_SWITCHES)
                 .chain(victory_shader::emit::PRIM_SWITCHES)
+                .chain(victory_shader::emit::EXPORT_SWITCHES)
                 {
                     bytes.extend_from_slice(name.as_bytes());
                     bytes.push(b'=');

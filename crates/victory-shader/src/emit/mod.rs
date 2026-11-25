@@ -97,6 +97,8 @@ mod interp_tests;
 #[cfg(all(test, windows))]
 mod lane_order_tests;
 #[cfg(all(test, windows))]
+mod pixel_tests;
+#[cfg(all(test, windows))]
 mod lane_tests;
 mod lower;
 mod own_bits;
@@ -135,7 +137,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    HELPER_SWITCHES, LANE_ORDER_SWITCHES, PRIM_SWITCHES, RDNA2_SWITCHES, host_max_wave, set_host_max_wave,
+    EXPORT_SWITCHES, HELPER_SWITCHES, LANE_ORDER_SWITCHES, PRIM_SWITCHES, RDNA2_SWITCHES, host_max_wave,
+    set_host_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
