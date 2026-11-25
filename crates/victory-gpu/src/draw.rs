@@ -1521,6 +1521,17 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
+        // Diagnostics: `VICTORY_TEXTURES_AGAIN=<n>`, once, n presented
+        // frames after the world's first (`VICTORY_CAPTURE_WORLD`): every
+        // placed texture of the heap is uploaded again from what title
+        // memory holds then. A texture is uploaded once per write of its
+        // slot or mapping of its memory; if the picture's wrong textures
+        // come right after this, their memory changed with neither.
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::textures_again() {
+            let slots = host.texture_slots_again(frame);
+            tracing::info!(slots, frame, "VICTORY_TEXTURES_AGAIN: every placed texture of the heap is due again");
+        }
         let (due, census) = host.texture_slots_due(frame, 4096);
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
@@ -2502,6 +2513,8 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
+        #[cfg(feature = "diagnostics")]
+        crate::capture::note_args((kind, stride, max), arguments, count, &p.name);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

@@ -60,8 +60,34 @@ pub(crate) fn listed(n: u64) -> bool {
     let on_demand = now != u64::MAX && n >= now && n < now + 3;
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || on_demand || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named
+        || on_demand
+        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+        || n == BUSY_NEXT.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// `VICTORY_CAPTURE_BUSY` (comma-separated): frames listed by how many
+/// frames of 500 draws or more came before them: for each n named, the
+/// frame after the nth such frame. The title's opening shows a black
+/// loading screen between its shots, presented at 30 frames a second
+/// whatever the world's rate is, and for a time that changes from run to
+/// run (some 600 frames in one run, more than 1,300 in the next): frames
+/// counted from the world's first one (`VICTORY_CAPTURE_WORLD_ALSO`) fell
+/// into it, or anywhere. Counted this way the room after the opening is at
+/// about 180 to 230 (its last shots) and from 240 on (play).
+fn busy_list() -> &'static [u64] {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = std::env::var("VICTORY_CAPTURE_BUSY").unwrap_or_default();
+        list.split(',')
+            .filter_map(|f| f.trim().parse().ok())
+            .collect()
+    })
+}
+
+/// The frame `VICTORY_CAPTURE_BUSY` lists next, once the frame before it
+/// has been presented and counted.
+static BUSY_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
@@ -136,11 +162,34 @@ fn world_on() -> bool {
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// `VICTORY_TEXTURES_AGAIN=<n>`: true once, when the frame being built is
+/// the nth after the world's first or a later one (`crate::draw`'s texture
+/// pass asks).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn textures_again() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(after) = *AFTER.get_or_init(|| std::env::var("VICTORY_TEXTURES_AGAIN").ok().and_then(|v| v.trim().parse().ok()))
+    else {
+        return false;
+    };
+    let first = WORLD.load(Relaxed);
+    first != u64::MAX && crate::queue::presented() + 1 >= first + after && !DONE.swap(true, Relaxed)
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    if drawn.saturating_sub(before) >= 500 {
+        static BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = BUSY.fetch_add(1, Relaxed) + 1;
+        if busy_list().contains(&count) {
+            BUSY_NEXT.store(frame + 1, Relaxed);
+        }
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
@@ -343,6 +392,167 @@ pub(crate) fn save_read_back(
     }
 }
 
+/// The indirect draws and dispatches of a listed frame: which record each
+/// read (`frame-<n>-args.txt`, written at the frame's present). The
+/// listing names a record's address only, and the title's culling passes
+/// write most records on the card: a draw that "ran" may have run nothing.
+#[cfg(feature = "diagnostics")]
+static ARGS: std::sync::Mutex<Vec<Asked>> = std::sync::Mutex::new(Vec::new());
+
+/// One indirect command: its kind (0 draw, 1 indexed draw, 2 dispatch, 10
+/// mesh dispatch), the records' stride and most, where they and their
+/// count are in title memory, and what ran them.
+#[cfg(feature = "diagnostics")]
+struct Asked {
+    frame: u64,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    arguments: u64,
+    count: Option<u64>,
+    name: String,
+}
+
+/// Notes an indirect command of a listed frame (with a capture folder).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_args((kind, stride, max): (u32, u32, u32), arguments: u64, count: Option<u64>, name: &str) {
+    let frame = crate::queue::presented() + 1;
+    if folder().is_none() || !listed(frame) {
+        return;
+    }
+    ARGS.lock().unwrap_or_else(|e| e.into_inner()).push(Asked {
+        frame,
+        kind,
+        stride,
+        max,
+        arguments,
+        count,
+        name: name.to_owned(),
+    });
+}
+
+/// At the present of `frame`: writes what the records noted for it hold in
+/// title memory now, one line a command in the order recorded: the count
+/// (if the command has a count buffer) and the first words of its first
+/// records. What shaders wrote has been put back by then (every
+/// submission of the frame has run and been compared).
+/// shortcut: a record a later pass of the same frame wrote again shows the
+/// later values, not the ones its draw read.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dump_args(frame: u64) {
+    use std::fmt::Write;
+    let asked = std::mem::take(&mut *ARGS.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some(folder) = folder() else { return };
+    let mut text = String::new();
+    let words = |at: u64, n: usize| -> Option<Vec<u32>> {
+        let mut bytes = vec![0u8; n * 4];
+        crate::host::read_into(at as *const u8, &mut bytes).then(|| {
+            bytes
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect()
+        })
+    };
+    for a in asked.iter().filter(|a| a.frame == frame) {
+        let _ = write!(text, "kind {} max {} at {:#x} {}", a.kind, a.max, a.arguments, a.name);
+        let mut records = a.max.max(1);
+        if let Some(at) = a.count {
+            match words(at, 1) {
+                Some(c) => {
+                    let _ = write!(text, " count {}", c[0]);
+                    records = records.min(c[0]);
+                }
+                None => text.push_str(" count unreadable"),
+            }
+        }
+        let per = (a.stride as usize / 4).clamp(1, 5);
+        for i in 0..u64::from(records.min(4)) {
+            match words(a.arguments + i * u64::from(a.stride), per) {
+                Some(w) => {
+                    let _ = write!(text, " {w:?}");
+                }
+                None => text.push_str(" unreadable"),
+            }
+        }
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        let _ = std::fs::write(folder.join(format!("frame-{frame}-args.txt")), text);
+    }
+}
+
+/// Whether `VICTORY_STALE_CHECK=1` is set and the frame being built is a
+/// listed one (with a capture folder).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stale_check_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALE_CHECK").is_some_and(|v| v == "1"))
+        && folder().is_some()
+        && listed(crate::queue::presented() + 1)
+}
+
+/// `VICTORY_STALE_CHECK=1`, on listed frames: the ranges a submission asked
+/// for (`asked`: a copy and the title addresses from and to), their copies
+/// just brought up to date, are compared with title memory
+/// (`Shadow::stale_pages`), and what differs goes to the frame's
+/// `frame-<n>-stale.txt`, a line a range: the copy's start and length,
+/// what it is (a window outside buffers or a title buffer's copy, whether
+/// its memory is watched, whether it is in the card's memory), the range,
+/// then per differing 64 KiB page its first differing address, the bytes
+/// that differ (of them zero in the copy / zero in title memory) and the
+/// word there in the copy and in the title's memory. It answers whether a
+/// pass read old bytes: an object the title placed and the card never saw
+/// is culled, or drawn from nothing, for good.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stale_check(asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    if asked.is_empty() {
+        return;
+    }
+    let Some(folder) = folder() else { return };
+    let frame = crate::queue::presented() + 1;
+    let mut text = String::new();
+    for (shadow, from, to) in asked {
+        let pages = shadow.stale_pages(from, to.saturating_sub(from));
+        if pages.is_empty() {
+            continue;
+        }
+        let (start, len) = shadow.span();
+        let (window, watched, card) = shadow.kind();
+        let sum = |f: fn(&crate::shadow::StalePage) -> usize| pages.iter().map(f).sum::<usize>();
+        let _ = write!(
+            text,
+            "copy {start:#x}+{len:#x} {} watched {watched} card {card} asked {from:#x}..{to:#x}: {} pages differ, {} bytes ({} zero in the copy, {} zero in title memory):",
+            if window { "window" } else { "buffer" },
+            pages.len(),
+            sum(|p| p.differing),
+            sum(|p| p.copy_zero),
+            sum(|p| p.title_zero),
+        );
+        for p in pages.iter().take(16) {
+            let _ = write!(
+                text,
+                " {:#x} {}b ({}/{}) copy {:#x} title {:#x};",
+                p.at, p.differing, p.copy_zero, p.title_zero, p.copy, p.title
+            );
+        }
+        text.push('\n');
+    }
+    if text.is_empty() {
+        return;
+    }
+    static FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join(format!("frame-{frame}-stale.txt")))
+    {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in
 /// `VICTORY_CAPTURE_FRAMES` render to or write, in first-use order, saved
 /// at that frame's present as `frame-<n>-<i>-<resource>-<w>x<h>-f<format>.png`
@@ -386,7 +596,82 @@ pub(crate) fn dump_targets(frame: u64) {
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        if d.Format == DXGI_FORMAT_R32_FLOAT && d.MipLevels > 1 && d.DepthOrArraySize == 1 {
+            mip_values(host, texture, state, frame, *resource as crate::object::This, &d);
+        }
     }
+}
+
+/// For a one-channel float texture with levels (the title's depth
+/// pyramid, which its culling passes test objects against: a big object is
+/// tested at a small level): what each level holds at the end of the
+/// frame, logged as the smallest and largest value, how many texels are
+/// exactly zero and how many are not finite. The picture of level 0 alone
+/// does not say whether the small levels were ever written.
+fn mip_values(
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+    state: u32,
+    frame: u64,
+    resource: crate::object::This,
+    d: &D3D12_RESOURCE_DESC,
+) {
+    let Ok(list) = host.new_list() else { return };
+    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: an open list of ours and a live texture.
+    let read: Vec<_> = unsafe {
+        if state != copy {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+        }
+        let read = (0..u32::from(d.MipLevels))
+            .map(|mip| read_back_of(&host.device, &list.list, texture, mip))
+            .collect();
+        if state != copy {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+        }
+        read
+    };
+    list.close();
+    host.execute(&[&list]);
+    let mut text = String::new();
+    for (mip, read) in read.iter().enumerate() {
+        use std::fmt::Write;
+        let Some((buffer, footprint)) = read else { continue };
+        let f = footprint.Footprint;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished; the mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let pitch = f.RowPitch as usize;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+            let (mut least, mut most, mut zeros, mut odd) = (f32::INFINITY, f32::NEG_INFINITY, 0u32, 0u32);
+            for y in 0..f.Height as usize {
+                for x in 0..f.Width as usize {
+                    let at = y * pitch + x * 4;
+                    let v = f32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4]));
+                    if !v.is_finite() {
+                        odd += 1;
+                        continue;
+                    }
+                    zeros += u32::from(v == 0.0);
+                    least = least.min(v);
+                    most = most.max(v);
+                }
+            }
+            let _ = write!(
+                text,
+                " level {mip} {}x{}: {least:e}..{most:e}, {zeros} zero, {odd} not finite;",
+                f.Width, f.Height
+            );
+            buffer.Unmap(0, None);
+        }
+    }
+    tracing::info!(frame, ?resource, "levels of a one-channel float texture:{text}");
 }
 
 fn dump_one(

@@ -974,7 +974,11 @@ fn into_destination(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        return fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes()).map(drop);
+        drop(window);
+        // Whatever it produced: a request that fails part-way wrote too.
+        super::xmem::pages_written(pages, offset, len);
+        return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -992,6 +996,7 @@ fn into_destination(
         );
         return Err(E_INVALIDARG);
     }
+    super::xmem::pages_written(pages, offset, n);
     Ok(())
 }
 
