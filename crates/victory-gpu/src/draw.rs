@@ -1976,8 +1976,39 @@ impl State {
             };
             self.op_text(kind, true)
         });
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(gx, gy, gz) };
+        // The host runs at most 65,535 groups in each dimension. Past that
+        // in x a program that reads its group id runs in parts, each told
+        // where its groups start (`group_base_word`); one that does not runs
+        // the first 65,535 (the whole count is no call the host allows).
+        let base = group_base_word(p);
+        if gx > MOST_GROUPS || gy > MOST_GROUPS || gz > MOST_GROUPS {
+            once!(
+                pipeline = %p.name,
+                groups = ?[gx, gy, gz],
+                in_parts = base.is_some(),
+                "a dispatch asks for more groups than the host runs in one: past 65,535 in x it runs in parts if its program \
+                 reads its group id (VICTORY_DISPATCH_SPLIT=0: not), the rest is cut at 65,535"
+            );
+        }
+        let (gy, gz) = (gy.min(MOST_GROUPS), gz.min(MOST_GROUPS));
+        for (first, n) in dispatch_parts(gx, base.is_some()) {
+            // SAFETY: an open list with everything set; the compute root
+            // signature bound has the user-data parameter of `base`.
+            unsafe {
+                if first != 0
+                    && let Some((param, dword)) = base
+                {
+                    list.list.SetComputeRoot32BitConstant(param, first, dword);
+                }
+                list.list.Dispatch(n, gy, gz);
+            }
+        }
+        if gx > MOST_GROUPS
+            && let Some((param, dword)) = base
+        {
+            // SAFETY: as above.
+            unsafe { list.list.SetComputeRoot32BitConstant(param, 0, dword) };
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         note_if_approximate(p);
     }
@@ -2793,7 +2824,8 @@ impl State {
             }
             once!(
                 pipeline = %p.name,
-                "an indirect dispatch of a program that reads its group id in x: the groups past 65,535 run in a second                  execution (VICTORY_DISPATCH_SPLIT=0: cut)"
+                "an indirect dispatch of a program that reads its group id in x: the groups past 65,535 run in a second \
+                 execution (VICTORY_DISPATCH_SPLIT=0: cut)"
             );
         }
         if kind == MESH {
@@ -2810,6 +2842,20 @@ impl State {
         }
         true
     }
+}
+
+/// The most thread groups a host dispatch runs in one dimension.
+const MOST_GROUPS: u32 = 65_535;
+
+/// A direct dispatch of `x` groups in x as the host runs it: (first group,
+/// groups) of each part. In parts of at most [`MOST_GROUPS`] if the program
+/// can be told where a part starts (`split`); otherwise one part, cut at
+/// [`MOST_GROUPS`]. After fxceless/victory-fork#976 (MoscaLosca).
+fn dispatch_parts(x: u32, split: bool) -> Vec<(u32, u32)> {
+    if x <= MOST_GROUPS || !split {
+        return vec![(0, x.min(MOST_GROUPS))];
+    }
+    (0..x.div_ceil(MOST_GROUPS)).map(|i| (i * MOST_GROUPS, (x - i * MOST_GROUPS).min(MOST_GROUPS))).collect()
 }
 
 /// Where the compute program of `p` takes the first thread group of its
@@ -3160,6 +3206,20 @@ mod thread_count_tests {
         assert_eq!(thread_groups([3, 7, 1], [1, 1, 1], 0x20), Some(([3, 7, 1], [0; 3])));
         // no thread: nothing runs
         assert_eq!(thread_groups([0, 1, 1], [64, 1, 1], 0x20), None);
+    }
+
+    /// A direct dispatch past 65,535 groups in x runs in parts that cover
+    /// every group once, if its program can be told where a part starts;
+    /// otherwise it is cut at 65,535.
+    #[test]
+    fn a_direct_dispatch_past_the_host_limit_runs_in_parts() {
+        use super::dispatch_parts;
+        assert_eq!(dispatch_parts(3, true), [(0, 3)]);
+        assert_eq!(dispatch_parts(65_535, true), [(0, 65_535)]);
+        assert_eq!(dispatch_parts(65_536, true), [(0, 65_535), (65_535, 1)]);
+        assert_eq!(dispatch_parts(200_000, true), [(0, 65_535), (65_535, 65_535), (131_070, 65_535), (196_605, 3_395)]);
+        assert_eq!(dispatch_parts(200_000, false), [(0, 65_535)]);
+        assert_eq!(dispatch_parts(0, true), [(0, 0)]);
     }
 }
 
