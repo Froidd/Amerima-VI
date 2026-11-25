@@ -67,7 +67,7 @@ impl Lower<'_> {
             }
             let limit = self.host_word(RootType::Other(USER_DISPATCH_THREADS), 0, c as u32);
             let super::Val::I32(thread) = self.thread_id(c as u8) else { unreachable!() };
-            let super::Val::I32(group) = self.compute_id("groupId.i32", 94, c as u8) else {
+            let super::Val::I32(group) = self.group_id(c as u8) else {
                 unreachable!()
             };
             let k = self.s.m.i32(size);

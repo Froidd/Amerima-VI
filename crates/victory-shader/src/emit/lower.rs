@@ -45,6 +45,8 @@ mod permute;
 mod special;
 /// Dispatches counted in threads, the last group cut.
 mod threads;
+/// The group id in x from the first group of a dispatch's part.
+mod groups;
 
 type Why = &'static str;
 
@@ -2677,7 +2679,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => return self.group_id(c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {

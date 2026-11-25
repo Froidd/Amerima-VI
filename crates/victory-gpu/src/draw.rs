@@ -748,6 +748,12 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS {
             return self.dispatch_threads.get(dword as usize).copied().unwrap_or(0);
         }
+        if kind == victory_shader::emit::USER_GROUP_BASE {
+            // The first group of the dispatch in x: 0 but for the parts
+            // past 65,535 groups, whose caller sets it itself
+            // ([`group_base_word`]).
+            return 0;
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
@@ -2657,6 +2663,12 @@ impl State {
             .filter(|w| same(w) && offset >= w.base)
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base, w.step));
+        // A program that reads its group id in x: where it takes the first
+        // group of the dispatch (root parameter, dword), and where the
+        // second records begin once they are made. (Dispatches are never
+        // clamped in windows, so a window hit is never one.)
+        let group_base = if kind == DISPATCH { group_base_word(p) } else { None };
+        let mut second: Option<((u32, u32), u64)> = None;
         let (bounded, at) = match hit {
             Some((scratch, at, step)) => {
                 // Diagnostics of windows: the record clamped again and
@@ -2703,6 +2715,11 @@ impl State {
                 // whose unfilled slots must not spend the list's budget.
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                } else if let Some(base) = group_base {
+                    // The groups past 65,535 in x run as second records,
+                    // `records` records on in the scratch buffer.
+                    second = Some((base, u64::from(step) * u64::from(records)));
+                    crate::indirect::bound_split(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
@@ -2756,6 +2773,29 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        // The groups past 65,535 in x: the second records, with the first
+        // group in x at 65,535 (a dispatch runs at most 65,535 groups in
+        // each dimension). Records that asked for fewer run no groups here.
+        if let Some(((param, dword), offset)) = second {
+            // SAFETY: as above; the compute root signature bound has the
+            // user-data parameter `param` with dword `dword`.
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(param, 65535, dword);
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at + offset,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                );
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+            }
+            once!(
+                pipeline = %p.name,
+                "an indirect dispatch of a program that reads its group id in x: the groups past 65,535 run in a second                  execution (VICTORY_DISPATCH_SPLIT=0: cut)"
+            );
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -2770,6 +2810,35 @@ impl State {
         }
         true
     }
+}
+
+/// Where the compute program of `p` takes the first thread group of its
+/// dispatch in x (`victory_shader::emit::USER_GROUP_BASE`): its user-data
+/// root parameter and dword. `None` if it does not read the group id in x,
+/// or with `VICTORY_DISPATCH_SPLIT=0` (the groups past 65,535 cut, as
+/// before). After fxceless/victory-fork#834 (SantannaCarlos): in its
+/// prologue on an RTX 4070 one program, a lighting pass over classified
+/// tiles writing five 2560x1440 views, asked for 85,000 to 115,200 groups
+/// in x as a one-record indirect dispatch every frame, so 22 to 43 % of
+/// its tiles were never lit and kept what an earlier shot had left there
+/// (square blocks at the screen's lower right in 2 of 4 runs without the
+/// split, in none of 3 with it; the card about 5 ms a frame more).
+///
+/// shortcut: only programs that read the group id in x run their groups
+/// past 65,535 (a second execution for every indirect dispatch of the
+/// others would double the indirect compute commands of a frame); the
+/// others' are still cut, and so is everything past 131,070 in x.
+fn group_base_word(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_SPLIT").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    p.stages.iter().find_map(|stage| {
+        let (param, _) = stage.user_data?;
+        let base = RootType::Other(victory_shader::emit::USER_GROUP_BASE);
+        let u = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+        Some((param, u.index))
+    })
 }
 
 /// After a dispatch, direct or indirect: notes a compute program whose
