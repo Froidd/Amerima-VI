@@ -186,8 +186,9 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// dynamic slot, and whether a slot of it is a constant buffer view of
+    /// memory the list holds (its scratch, or its constants on the card).
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), (u32, bool)>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -628,6 +629,13 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        // A table with a constant buffer view points into memory of the
+        // part before (its scratch, filled when that part is submitted, or
+        // its constants on the card), which is reset when that part has
+        // run, before this one runs: made again here, not taken over
+        // (fxceless/victory-fork#742). The dynamic slots stay held until
+        // the last part's state goes.
+        self.fresh_tables.retain(|_, &mut (_, constants)| !constants);
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2053,7 +2061,7 @@ impl State {
                 }
                 (table, n, h.finish())
             };
-            if let Some(&first) = self.fresh_tables.get(&key) {
+            if let Some(&(first, _)) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -2080,7 +2088,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, first);
+            let constants =
+                (0..n).any(|k| matches!(crate::descriptor::view(table + u64::from(k) * 32), Some(View::Constant(..))));
+            self.fresh_tables.insert(key, (first, constants));
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -2872,5 +2882,36 @@ mod texture_budget_tests {
         assert!(ms(4608) > ms(2000) && mb(4608) > mb(2000));
         assert_eq!((ms(8192), mb(8192)), (1000, 768));
         assert_eq!((ms(25_000), mb(25_000)), (1000, 768));
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::State;
+
+    /// A cut list's next part makes its tables with constant buffer views
+    /// again and keeps the others and the dynamic slots
+    /// (fxceless/victory-fork#742).
+    #[test]
+    fn replay_evicts_cbv_fresh_tables_while_keeping_non_cbv_and_dynamic_slots() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let list = host.new_list().expect("host list");
+        let mut state = State::default();
+        let cbv_key = (0x1000, 4, 0xAAAA);
+        let srv_key = (0x2000, 4, 0xBBBB);
+        state.fresh_tables.insert(cbv_key, (10, true));
+        state.fresh_tables.insert(srv_key, (14, false));
+        // Slots of the part before (cleared before the state drops, so that
+        // nothing is given back to a heap that is not there).
+        state.dynamic.push((0xDEAD, 10, 4));
+        state.dynamic.push((0xDEAD, 14, 4));
+        state.replay(&list);
+        assert!(!state.fresh_tables.contains_key(&cbv_key));
+        assert_eq!(state.fresh_tables.get(&srv_key), Some(&(14, false)));
+        assert_eq!(state.dynamic.len(), 2);
+        state.dynamic.clear();
+        list.close();
     }
 }
