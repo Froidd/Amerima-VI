@@ -270,8 +270,9 @@ what the card writes into linear textures going back to title memory
 and the boat behave in the water. The run also carried the fork's relay
 re-fetch, the indirect record limit, the self-copy guard, the efficiency
 mode opt-out and upstream's input changes with `VICTORY_INPUT_LATCH=1`.
-Not checked: the view under water, the cost a frame of the textures
-brought back.
+The view under water is right too (the user's report). The log: about 28
+textures and 12 MB brought back a frame, 189 ms a frame median over the
+session (127-1,164), no device removal; the input latch kept 16 taps.
 
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
