@@ -481,6 +481,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    crate::back::forget(resource);
     #[cfg(feature = "diagnostics")]
     crate::readtrap::forget(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());

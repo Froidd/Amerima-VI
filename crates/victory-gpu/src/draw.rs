@@ -558,6 +558,7 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            crate::back::written(list, record.resource);
             #[cfg(feature = "diagnostics")]
             {
                 crate::capture::note_target(record.resource);
@@ -2872,6 +2873,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::capture::note_target(*resource as This);
                 crate::readtrap::written(*resource as This, "unordered access");
             }
+            crate::back::written(list, *resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
