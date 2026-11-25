@@ -441,6 +441,12 @@ impl Instruction {
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
+        // GFX10's compares into EXEC write EXEC and nothing else: the VDST of
+        // their VOP3 form (and the SDST of their SDWA form) is ignored by the
+        // hardware. LLVM's GFX10 definitions (`VOPCX_Real_gfx10`) leave it
+        // "do not care" and encode EXEC_LO only for SP3's sake
+        // (`postEncodeVOPCX`).
+        let cmpx = name.starts_with("v_cmpx");
         let vop3b = VOP3B.contains(&name);
         let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
         let mut v = Valu::default();
@@ -466,7 +472,8 @@ impl Instruction {
                         v.neg = (ext >> 20 & 1 | ext >> 27 & 2) as u8;
                         v.abs = (ext >> 21 & 1 | ext >> 28 & 2) as u8;
                         if compare {
-                            if ext >> 15 & 1 == 1 {
+                            // GFX10's v_cmpx writes EXEC only, whatever SDST says.
+                            if ext >> 15 & 1 == 1 && !cmpx {
                                 v.dst = Some(scalar((ext >> 8 & 0x7F) as u8, lanes));
                             }
                             v.sdwa = Some(Sdwa {
@@ -505,11 +512,7 @@ impl Instruction {
                 let op1 = source(src1, src_n[1], ext);
                 match self.encoding {
                     Encoding::Vopc => {
-                        let mask = if name.starts_with("v_cmpx") {
-                            EXEC
-                        } else {
-                            VCC
-                        };
+                        let mask = if cmpx { EXEC } else { VCC };
                         v.dst = v.dst.or(Some(scalar(mask, lanes)));
                         v.src = vec![op0, op1];
                     }
@@ -589,7 +592,9 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                v.dst = Some(if cmpx {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)

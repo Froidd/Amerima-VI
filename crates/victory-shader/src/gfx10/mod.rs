@@ -352,6 +352,36 @@ mod tests {
             .collect()
     }
 
+    /// A `v_cmpx` writes EXEC whatever its VOP3 VDST or SDWA SDST field
+    /// names (here s5); a plain compare writes the SGPR it names.
+    #[test]
+    fn cmpx_writes_exec_whatever_its_destination_field_says() {
+        let exec = Some(Operand::Scalar {
+            code: 126,
+            dwords: 1,
+        });
+        let s5 = Some(Operand::Scalar { code: 5, dwords: 1 });
+        for (code, name, dst) in [
+            // VOP3 v_cmpx_lt_f32 s5 (ignored), v1, v2
+            (vec![0xD411_0005, 0x0002_0501], "v_cmpx_lt_f32", exec),
+            // VOP3 v_cmp_lt_f32 s5, v1, v2
+            (vec![0xD401_0005, 0x0002_0501], "v_cmp_lt_f32", s5),
+            // SDWA v_cmpx_lt_f32 s5 (sd set, ignored), v1, v2
+            (vec![0x7C22_04F9, 0x0606_8501], "v_cmpx_lt_f32", exec),
+            // SDWA v_cmp_lt_f32 s5, v1, v2
+            (vec![0x7C02_04F9, 0x0606_8501], "v_cmp_lt_f32", s5),
+        ] {
+            let mut words = code;
+            words.push(S_ENDPGM);
+            let inst = &decode(&bytes(&words)).unwrap()[0];
+            assert_eq!(inst.name(), Some(name));
+            let Fields::Valu(v) = inst.fields(false) else {
+                panic!("not a VALU");
+            };
+            assert_eq!(v.dst, dst, "{name} {:#x}", words[0]);
+        }
+    }
+
     #[test]
     fn tables_are_sorted() {
         for t in [
