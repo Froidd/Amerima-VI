@@ -28,8 +28,23 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers),
+    /// and when they were asked for ([`micros`]).
+    waiters: Mutex<Vec<(u64, usize, u64)>>,
+}
+
+/// Since the last frame-rate line: events the title asked to be set at a
+/// value the fence had not reached, the microseconds from each asking to
+/// its setting (summed), and the longest. A title thread that waits on
+/// such an event stands for that long, unless it has other work; with
+/// submissions sent ahead (`crate::host::late`) the setting comes when
+/// the flights before the signal have landed.
+pub(crate) static EVENT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Microseconds since the first call.
+fn micros() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -106,7 +121,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, micros()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -114,10 +129,18 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    if waiters.is_empty() {
+        return;
+    }
+    let now = micros();
+    waiters.retain(|&(wanted, event, asked)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
+            let waited = now.saturating_sub(asked);
+            EVENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            EVENT_WAITS[1].fetch_add(waited, Ordering::Relaxed);
+            EVENT_WAITS[2].fetch_max(waited, Ordering::Relaxed);
         }
         !reached
     });

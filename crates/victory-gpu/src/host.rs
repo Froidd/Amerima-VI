@@ -1974,6 +1974,87 @@ fn late_writes() -> bool {
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// The parts of [`Host::submit`] on the submitting thread, timed for the
+/// frame line ([`phases_line`]): where the frame's "preparing" goes.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// Waiting for the submission lock.
+    Lock,
+    /// Settles of flights (or waits for the relay) before the preparing.
+    Before,
+    /// The sweep of idle host objects, with its settle.
+    Sweep,
+    /// Descriptor slots that waited for a texture's host copy.
+    Slots,
+    /// The submission's one write-watch asking, and the look whether title
+    /// memory changed under flights' shader writes.
+    Ask,
+    /// The lists' steps: copies, refreshes, shader-written ranges,
+    /// textures, steps of ours.
+    Steps,
+    /// The lists' preludes (state changes of textures at submission).
+    Preludes,
+    /// The refreshes left for the end.
+    Flush,
+    /// Snapshots left for the end (`crate::shadow::wide_back`).
+    Snapshots,
+    /// Copies in the card's memory: sends up, hash and compare passes.
+    Card,
+    /// To the card (and, for a submission waited for, the wait).
+    Send,
+    /// After a submission sent ahead: what it declared and writes, taken.
+    Tail,
+}
+
+/// Microseconds per [`Phase`] since the last frame line: the first half
+/// for submissions waited for, the second for those sent ahead.
+static PHASE_US: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+
+/// A clock over the [`Phase`]s of one submission.
+struct Phases {
+    at: std::time::Instant,
+    late: bool,
+}
+
+impl Phases {
+    fn start(late: bool) -> Phases {
+        Phases { at: std::time::Instant::now(), late }
+    }
+
+    /// `phase` ends now.
+    fn end(&mut self, phase: Phase) {
+        let now = std::time::Instant::now();
+        let i = phase as usize + if self.late { 12 } else { 0 };
+        PHASE_US[i].fetch_add((now - self.at).as_micros() as u64, Ordering::Relaxed);
+        self.at = now;
+    }
+}
+
+/// For the frame line: the submitting thread's time inside submissions by
+/// [`Phase`], per frame, and the lists' steps by kind ([`STEP_US`]).
+fn phases_line(frames: f64) {
+    let us: Vec<f64> = PHASE_US.iter().map(|p| p.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames).collect();
+    let names = [
+        "lock", "settles before", "sweep", "slots", "asking", "steps", "preludes", "flush", "snapshots", "card copies",
+        "to the card", "tail",
+    ];
+    let part = |from: usize| -> String {
+        names.iter().enumerate().map(|(i, n)| format!("{n} {:.1}", us[from + i])).collect::<Vec<_>>().join(", ")
+    };
+    let [copies, textures, written, ours] = [0, 1, 2, 3].map(|i| STEP_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+    tracing::info!(
+        "inside submissions per frame, ms: waited for: {}; sent ahead: {}; the steps by kind: copies and refreshes {copies:.1}, \
+         textures {textures:.1}, shader-written ranges {written:.1}, steps of ours {ours:.1}",
+        part(0),
+        part(12)
+    );
+}
+
+/// Microseconds of [`HostList::run_deferred`]'s steps since the last frame
+/// line, by kind: copies, fills and the refreshes they flush; textures;
+/// shader-written ranges (with the refresh of their copy); steps of ours.
+static STEP_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -3945,6 +4026,8 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        let mut phase = Phases::start(late);
+        phase.end(Phase::Lock);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -3959,6 +4042,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        phase.end(Phase::Before);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -3975,10 +4059,12 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        phase.end(Phase::Sweep);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        phase.end(Phase::Slots);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -4028,16 +4114,20 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        phase.end(Phase::Ask);
         for list in runs {
             list.run_deferred(&mut batch);
+            phase.end(Phase::Steps);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+            phase.end(Phase::Preludes);
         }
         batch.flush();
         crate::watch::ask_once_end();
+        phase.end(Phase::Flush);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -4048,6 +4138,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        phase.end(Phase::Snapshots);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -4061,6 +4152,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        phase.end(Phase::Card);
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
@@ -4073,8 +4165,10 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            phase.end(Phase::Send);
             let back = declared_writes(runs);
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            phase.end(Phase::Tail);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -4150,6 +4244,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        phase.end(Phase::Send);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -5176,6 +5271,13 @@ impl HostList {
         use crate::copystat::{C, add};
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
+            let kind = match step {
+                Step::Copy(..) | Step::Fill(..) | Step::Refresh(..) => 0,
+                Step::Texture(_) => 1,
+                Step::GpuWrite(..) => 2,
+                Step::Run(_) | Step::Host(_) => 3,
+            };
+            let _timed = StepTimer(kind, started);
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -5251,6 +5353,16 @@ impl HostList {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+    }
+}
+
+/// Adds the time since its start to [`STEP_US`] at its kind when dropped
+/// (at every way out of a step).
+struct StepTimer(usize, std::time::Instant);
+
+impl Drop for StepTimer {
+    fn drop(&mut self) {
+        STEP_US[self.0].fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -5802,6 +5914,21 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
         late_line(frames);
+        phases_line(frames);
+        {
+            let [events, waited, longest] = [0, 1, 2].map(|i| crate::fence::EVENT_WAITS[i].swap(0, Ordering::Relaxed));
+            let [held, held_us] = [0, 1].map(|i| crate::queue::HELD_WAITS[i].swap(0, Ordering::Relaxed));
+            if events + held > 0 {
+                tracing::info!(
+                    "fence waits per frame: {:.1} events the title asked for at values not reached yet, set {:.1} ms after                      the asking (summed; the longest {:.1} ms); {:.1} queue waits that held work, {:.1} ms (summed)",
+                    events as f64 / frames,
+                    waited as f64 / 1e3 / frames,
+                    longest as f64 / 1e3,
+                    held as f64 / frames,
+                    held_us as f64 / 1e3 / frames
+                );
+            }
+        }
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {
@@ -5859,6 +5986,16 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        {
+            let [slots, refreshes, textures] =
+                [0, 1, 2].map(|i| crate::draw::HEAP_BUFFER_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+            if picked > 0.0 {
+                tracing::info!(
+                    "the heap's buffers made ready for shaders that pick them by index, per frame: {picked:.1} passes, \
+                     {picked_ms:.1} ms: slots looked at {slots:.1}, refreshes noted {refreshes:.1}, textures picked by index {textures:.1}"
+                );
+            }
+        }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
