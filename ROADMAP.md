@@ -215,6 +215,11 @@ putting your name on it.
 
 ### Speed
 
+Goal (set 2026-11-25): the opening and the first room at a frame rate one
+can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
+(10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
+the preparing), and the card's time (S-7, S-8, S-4).
+
 | ID | Task | Done when | Status |
 |---|---|---|---|
 | S-1 | Per-pipeline GPU table on this machine (`VICTORY_GPU_TIMING=1`); others measure the GPU at about 93 % compute, with two passes worth 73 ms | the table is in section 5 with the top passes named | done (2026-11-25): section 5; the two slowest are 62.5 ms, and they read small title buffers over the bus |
