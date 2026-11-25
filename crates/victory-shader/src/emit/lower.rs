@@ -1306,6 +1306,48 @@ fn f16_nearest_on() -> bool {
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for every [`rdna2_on`], for its thread only.
+    pub(super) static TEST_RDNA2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The instruction behaviours carried over on 2026-11-25 from the Leonida project's
+/// measurements on desktop RDNA2 (gfx1030/1031/1036; not the console's chip), each with a
+/// switch that takes the translation back to its form before them. The switches are part
+/// of the shader cache's key ([`RDNA2_SWITCHES`]). They were merged with no run of the
+/// title; each stays on by default only while a run shows the picture as without it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Rdna2 {
+    /// `VICTORY_RDNA2_SIGN=0`: float source modifiers as the host's FAbs and a
+    /// subtraction from -0, not as operations on the sign bit.
+    Sign,
+    /// `VICTORY_RDNA2_LANES=0`: a swizzle or DPP read of a lane outside EXEC reads its
+    /// register as it is, not 0 (or an unwritten lane).
+    Lanes,
+    /// `VICTORY_RDNA2_DIV_FIXUP=0`: `v_div_fixup_f32` with exact zeros only, NaNs quieted,
+    /// and no zero for a quotient below the denominator's range.
+    DivFixup,
+    /// `VICTORY_RDNA2_SPECIALS=0`: rcp/rsq/sqrt/log/exp/floor/ceil/fract and
+    /// `v_cvt_flr_i32_f32` as the host's operations, without `lower/special.rs`.
+    Specials,
+}
+
+/// The environment variables of [`Rdna2`], for the shader cache's key.
+pub const RDNA2_SWITCHES: [&str; 4] = [
+    "VICTORY_RDNA2_SIGN",
+    "VICTORY_RDNA2_LANES",
+    "VICTORY_RDNA2_DIV_FIXUP",
+    "VICTORY_RDNA2_SPECIALS",
+];
+
+/// Whether `rule` is on: unless its variable is `0`.
+pub(crate) fn rdna2_on(rule: Rdna2) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RDNA2.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<[bool; 4]> = std::sync::OnceLock::new();
+    let on = ON.get_or_init(|| RDNA2_SWITCHES.map(|n| std::env::var_os(n).is_none_or(|v| v != "0")));
+    on[rule as usize]
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
@@ -3537,7 +3579,7 @@ impl<'a> Lower<'a> {
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
         let selected = Self::sdwa_src(inst, k);
-        let mut f = match op {
+        let f = match op {
             _ if selected.is_some() => {
                 let (sel, sext) = selected.expect("checked");
                 let x = self.operand(inst, &op)?;
@@ -3570,22 +3612,37 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
-        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
-        // subtraction from -0 may quiet or replace a NaN.
-        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
-            let mut x = self.as_int(f);
-            if v.abs >> k & 1 != 0 {
-                let m = self.s.m.i32(0x7FFF_FFFF);
-                x = self.s.m.bin(self.cur, Bin::And, x, m);
-            }
-            if v.neg >> k & 1 != 0 {
-                let m = self.s.m.i32(0x8000_0000);
-                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
-            }
-            f = self.as_float(x);
+        Ok(self.source_modifiers(f, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
+    }
+
+    /// `f` with the float source modifiers |x| and -x. On the sign bit, a NaN's too
+    /// (measured on RDNA2, gfx1036, by Leonida: `v_div_fixup_f32` of |sNaN| keeps the
+    /// payload; the host's FAbs and subtraction from -0 may quiet or replace a NaN), unless
+    /// `VICTORY_RDNA2_SIGN=0` ([`Rdna2::Sign`]).
+    fn source_modifiers(&mut self, mut f: V, abs: bool, neg: bool) -> V {
+        if !abs && !neg {
+            return f;
         }
-        Ok(f)
+        if !rdna2_on(Rdna2::Sign) {
+            if abs {
+                f = self.unary(6, f);
+            }
+            if neg {
+                let z = self.s.m.f32(0x8000_0000);
+                f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            }
+            return f;
+        }
+        let mut x = self.as_int(f);
+        if abs {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(self.cur, Bin::And, x, m);
+        }
+        if neg {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(self.cur, Bin::Xor, x, m);
+        }
+        self.as_float(x)
     }
 
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -4738,9 +4795,10 @@ impl<'a> Lower<'a> {
                 self.cross_lane(quad)?;
             }
             // The source sits in the address field. A source lane outside EXEC gives 0
-            // (measured on RDNA2, gfx1036, by Leonida: ubiquitarianism/leonida).
+            // (measured on RDNA2, gfx1036, by Leonida: ubiquitarianism/leonida), unless
+            // `VICTORY_RDNA2_LANES=0` ([`Rdna2::Lanes`]).
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            let x = match guard {
+            let x = match guard.filter(|_| rdna2_on(Rdna2::Lanes)) {
                 Some(g) => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
@@ -7050,13 +7108,15 @@ impl<'a> Lower<'a> {
         // A source lane outside EXEC (measured on RDNA2, gfx1031, 14,412 cases, by Leonida:
         // ubiquitarianism/leonida docs/shader_validation.md): without fetch-inactive DPP16
         // gives 0 with bound_ctrl and leaves the lane unwritten without, DPP8 gives 0; with
-        // fetch-inactive the source's register as it is.
+        // fetch-inactive the source's register as it is. `VICTORY_RDNA2_LANES=0`
+        // ([`Rdna2::Lanes`]): the register as it is in every case.
         let (fi, zero_inactive) = match dpp {
             Dpp::Lanes { fi, .. } => (fi, true),
             Dpp::Row { fi, bound_ctrl, .. } => (fi, bound_ctrl),
         };
         if let Some(g) = guard
             && !fi
+            && rdna2_on(Rdna2::Lanes)
         {
             let i32t = self.s.t.i32;
             let gi = self.s.m.cast(c, Cast::ZExt, g, i32t);
@@ -7546,10 +7606,14 @@ impl<'a> Lower<'a> {
                 let d_inf = self.s.m.cmp(c, pred::EQ, d_abs, kinf);
                 let n_inf = self.s.m.cmp(c, pred::EQ, n_abs, kinf);
                 // A denormal denominator or numerator counts as a zero (measured on RDNA2,
-                // gfx1036, by Leonida: tests/semantic/test_alu_div_fixup_f32.py).
-                let knormal = self.s.m.i32(0x0080_0000);
-                let d_zero = self.s.m.cmp(c, pred::IULT, d_abs, knormal);
-                let n_zero = self.s.m.cmp(c, pred::IULT, n_abs, knormal);
+                // gfx1036, by Leonida: tests/semantic/test_alu_div_fixup_f32.py), unless
+                // `VICTORY_RDNA2_DIV_FIXUP=0` ([`Rdna2::DivFixup`]: exact zeros only, NaNs
+                // quieted, no zero below the denominator's range, as before it).
+                let measured = rdna2_on(Rdna2::DivFixup);
+                let (zero_below, zero_pred) = if measured { (0x0080_0000, pred::IULT) } else { (0, pred::EQ) };
+                let knormal = self.s.m.i32(zero_below);
+                let d_zero = self.s.m.cmp(c, zero_pred, d_abs, knormal);
+                let n_zero = self.s.m.cmp(c, zero_pred, n_abs, knormal);
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
@@ -7559,7 +7623,12 @@ impl<'a> Lower<'a> {
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 // A NaN numerator or denominator comes back as it is, signalling too
                 // (measured, as above).
-                let (n_qnan, d_qnan) = (ni, di);
+                let (n_qnan, d_qnan) = if measured {
+                    (ni, di)
+                } else {
+                    let quiet = self.s.m.i32(0x0040_0000);
+                    (self.s.m.bin(c, Bin::Or, ni, quiet), self.s.m.bin(c, Bin::Or, di, quiet))
+                };
                 // An exponent of the numerator 151 or more below the denominator's gives a
                 // zero of the sign, above a NaN or infinite quotient (measured, as above).
                 let k23 = self.s.m.i32(23);
@@ -7573,7 +7642,7 @@ impl<'a> Lower<'a> {
                 // `q_nan` must stay below `make_zero` because `v_div_scale_f32`
                 // and `v_fma_f32(-Inf, 0, 1)` produce qNaN on `0 / x` and `x / Inf`.
                 let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
-                let r = self.s.m.select(c, under, sign, r);
+                let r = if measured { self.s.m.select(c, under, sign, r) } else { r };
                 let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
@@ -7635,9 +7704,15 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
-                // Denormals and zeros as RDNA2 has them (`lower/special.rs`).
+                // Denormals and zeros as RDNA2 has them (`lower/special.rs`), unless
+                // `VICTORY_RDNA2_SPECIALS=0` ([`Rdna2::Specials`]).
                 let a = f(self, 0)?;
-                let r = self.transcendental(0, a);
+                let r = if rdna2_on(Rdna2::Specials) {
+                    self.transcendental(0, a)
+                } else {
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -7657,12 +7732,14 @@ impl<'a> Lower<'a> {
                     "v_sin_f32" => 13,
                     _ => 12,
                 };
-                // (`lower/special.rs`: denormals and zeros as RDNA2 has them)
-                let a = if matches!(op, 22 | 27 | 28) { self.denormal_as_zero(a) } else { a };
+                // (`lower/special.rs`: denormals and zeros as RDNA2 has them, unless
+                // `VICTORY_RDNA2_SPECIALS=0`)
+                let specials = rdna2_on(Rdna2::Specials);
+                let a = if specials && matches!(op, 22 | 27 | 28) { self.denormal_as_zero(a) } else { a };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
-                    21 | 23 | 24 | 25 => self.transcendental(op, a),
+                    21 | 23 | 24 | 25 if specials => self.transcendental(op, a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -7673,7 +7750,7 @@ impl<'a> Lower<'a> {
                     let h = self.s.m.f32(0.5f32.to_bits());
                     a = self.s.m.bin(c, Bin::Add, a, h);
                 }
-                if name == "v_cvt_flr_i32_f32" {
+                if name == "v_cvt_flr_i32_f32" && rdna2_on(Rdna2::Specials) {
                     // a negative denormal reads as -0 (`lower/special.rs`)
                     a = self.denormal_as_zero(a);
                 }
@@ -8225,25 +8302,10 @@ impl<'a> Lower<'a> {
         };
         let h = self.half_src(inst, k)?;
         let f32t = self.s.t.f32;
-        let mut f = self
+        let f = self
             .s
             .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
-        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
-        // subtraction from -0 may quiet or replace a NaN.
-        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
-            let mut x = self.as_int(f);
-            if v.abs >> k & 1 != 0 {
-                let m = self.s.m.i32(0x7FFF_FFFF);
-                x = self.s.m.bin(self.cur, Bin::And, x, m);
-            }
-            if v.neg >> k & 1 != 0 {
-                let m = self.s.m.i32(0x8000_0000);
-                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
-            }
-            f = self.as_float(x);
-        }
-        Ok(f)
+        Ok(self.source_modifiers(f, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
     }
 
     /// Writes a 16-bit result (low bits of `x`) into the destination's low

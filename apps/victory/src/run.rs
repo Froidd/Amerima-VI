@@ -27,7 +27,7 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
-    apply_title_patches(&mut prepared, build)?;
+    apply_title_patches(&mut prepared, build, console)?;
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -333,12 +333,14 @@ type TitlePatch = (String, u32, Vec<u8>, Vec<u8>);
 fn apply_title_patches(
     prepared: &mut victory_loader::PreparedImage,
     build: Option<&victory_game::KnownBuild>,
+    console: Console,
 ) -> Result<()> {
     let patches = title_patches(
         build,
-        // `VICTORY_TITLE_PATCHES=0`: none of the known build's patches (for
-        // whoever brings the title's FSR 4 path up).
-        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0"),
+        known_patches_on(
+            console,
+            std::env::var("VICTORY_TITLE_PATCHES").ok().as_deref(),
+        ),
         // `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`: more, for
         // experiments; each checked like the known ones.
         &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
@@ -352,8 +354,7 @@ fn apply_title_patches(
         .collect();
     prepared
         .patch(&runs)
-        .context("title patches (VICTORY_TITLE_PATCHES=0 leaves the known build's out)")?;
-    for (name, rva, old, new) in &patches {
+        .context("title patches (VICTORY_TITLE_PATCHES=0 leaves the known build's out)")?;    for (name, rva, old, new) in &patches {
         println!(
             "title patch    +{rva:#x} {name}: {} -> {}",
             hex(old),
@@ -361,6 +362,31 @@ fn apply_title_patches(
         );
     }
     Ok(())
+}
+
+/// Whether a run makes the known build's patches: on the smaller console's
+/// profile only, unless `VICTORY_TITLE_PATCHES` (`switch`) says `0` (never)
+/// or `1` (on either profile).
+///
+/// The build's patches are the upscaler choice of fork #798, made for a
+/// Series S. On the default profile they were not the no-op their note
+/// expected: runs `speed-main-m14` and `-m15` (2026-11-25, the first
+/// default-profile runs with them) showed everything out of the sun black
+/// in the shot on the balcony, and a sea of brighter cyan, where
+/// `speed-main-m13` (without them) shows the house wall teal and the
+/// railing lit; `bisect-1`, the same tree with them left out on the default
+/// profile, shows that shot lit again (ROADMAP S-12). Why they matter there
+/// is not known: the patched chooser also skips the lazy set-up it makes on
+/// its first call (a value it keeps for other code), and the second patched
+/// function returns a kept value behind a devirtualized call, not only the
+/// choice.
+#[cfg(windows)]
+fn known_patches_on(console: Console, switch: Option<&str>) -> bool {
+    match switch.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => console == Console::SeriesS,
+    }
 }
 
 /// The patches a run makes: the known build's when `known` (none for an
@@ -429,6 +455,16 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn the_known_patches_are_the_smaller_consoles_unless_asked_for() {
+        use crate::Console::{SeriesS, SeriesX};
+        assert!(!super::known_patches_on(SeriesX, None));
+        assert!(super::known_patches_on(SeriesS, None));
+        assert!(!super::known_patches_on(SeriesS, Some("0")));
+        assert!(super::known_patches_on(SeriesX, Some("1")));
+        assert!(!super::known_patches_on(SeriesX, Some("")));
+    }
 
     #[test]
     fn title_patches_come_from_the_build_and_the_switch() {

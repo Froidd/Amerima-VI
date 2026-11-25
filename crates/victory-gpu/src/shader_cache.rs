@@ -116,7 +116,10 @@ fn build() -> &'static [u8; 32] {
                     "VICTORY_WAVE_LOCAL",
                     "VICTORY_WAVE_OWN_BITS",
                     "VICTORY_F16_NEAREST",
-                ] {
+                ]
+                .into_iter()
+                .chain(victory_shader::emit::RDNA2_SWITCHES)
+                {
                     bytes.extend_from_slice(name.as_bytes());
                     bytes.push(b'=');
                     if let Some(value) = std::env::var_os(name) {

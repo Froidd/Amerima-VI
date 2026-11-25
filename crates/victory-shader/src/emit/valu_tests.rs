@@ -3065,6 +3065,36 @@ fn div_fixup_f32_returns_the_words_measured_on_rdna2() {
     assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), rows.len(), wrong.join("\n"));
 }
 
+/// The switches of the measured rules (`lower::Rdna2`, `VICTORY_RDNA2_*=0`) give back the
+/// translation before them: `v_div_fixup_f32` with zeros only when exact, a NaN quieted, and
+/// no zero for a numerator 151 binades below the denominator. (quotient, denominator,
+/// numerator, the word measured on RDNA2, the word before.)
+#[test]
+fn div_fixup_f32_switched_off_is_as_before_the_measurements() {
+    let rows: &[(u32, u32, u32, u32, u32)] = &[
+        (0x3f800000, 0x00000001, 0x807fffff, 0xffc00000, 0xbf800000),
+        (0x3f800000, 0x3f800000, 0x7f800001, 0x7f800001, 0x7fc00001),
+        (0x3f800000, 0x4c000000, 0x00800000, 0x00000000, 0x3f800000),
+    ];
+    let mut wrong = Vec::new();
+    for on in [true, false] {
+        // v_div_fixup_f32 v0, v1, v2, v3
+        let op = vop3_mod(0x15F, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, false);
+        let was = lower::TEST_RDNA2.replace(Some(on));
+        let shader = build_valu_cs(&op);
+        lower::TEST_RDNA2.set(was);
+        for &(q, d, n, measured, before) in rows {
+            let want = if on { measured } else { before };
+            run_cases_on(&shader, &[[q, d, n, 0]], &[("hardware", false)], |backend, _, _, got| {
+                if got != want {
+                    wrong.push(format!("{backend} on={on}: ({q:#x}, {d:#x}, {n:#x}): {got:#x}, want {want:#x}"));
+                }
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Denormals and special values of the f32 operations RDNA2 fixes whatever MODE says
 /// (`lower/special.rs`, measured on desktop RDNA2 by Leonida): a denormal input reads as a
 /// zero of its sign, a denormal result is flushed, zeros and invalid inputs give fixed words.

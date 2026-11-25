@@ -13,8 +13,9 @@ pub struct KnownBuild {
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
     /// Changes to its code, made in the prepared copy before it is mapped
-    /// (`victory_loader::PreparedImage::patch`; `VICTORY_TITLE_PATCHES=0`
-    /// leaves them out).
+    /// (`victory_loader::PreparedImage::patch`) on the smaller console's
+    /// profile (`VICTORY_TITLE_PATCHES=0` leaves them out, `=1` makes them on
+    /// either).
     pub patches: &'static [CodePatch],
 }
 
@@ -48,8 +49,14 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // Series S keeps its own lighter render profile with the upscaler that
     // works. Found and measured by Kyle S (fxceless/victory-fork#798): on
     // an RTX 3090 Ti, Series S 6.1-6.4 fps (72-74 ms on the card) against
-    // Series X 4.7-4.8 fps (~125 ms), the prologue lit in both. A Series X
-    // already takes type 6 there, so it runs as before.
+    // Series X 4.7-4.8 fps (~125 ms), the prologue lit in both. A run makes
+    // them on the Series S profile only (`known_patches_on` in the run
+    // command; `VICTORY_TITLE_PATCHES=1` on either): the chooser picks 6 or
+    // 7, but the patched copies also skip the chooser's lazy set-up of a
+    // value it keeps, and the per-frame function is a getter of a kept value
+    // behind a devirtualized call, not the chooser alone. On the default
+    // profile they blackened everything out of the sun (runs speed-main-m14
+    // against bisect-1, ROADMAP S-12).
     patches: &[
         CodePatch {
             name: "upscaler choice",
