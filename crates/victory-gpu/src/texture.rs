@@ -327,6 +327,13 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: texture refreshes that read title memory
+/// in place and so took [`crate::watch::title_memory_reading`], and those
+/// of them that found the runtime remapping (or about to) and waited; then
+/// the textures detiled and the microseconds the detiling took (the rest of
+/// a refresh is reading and hashing).
+pub(crate) static LOCK_TURNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
@@ -668,12 +675,20 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::title_memory_reading_now(start, size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            use std::sync::atomic::Ordering::Relaxed;
+            LOCK_TURNS[0].fetch_add(1, Relaxed);
+            match crate::watch::title_memory_reading_now(start, size) {
+                Some(mapped) => mapped,
+                None => {
+                    LOCK_TURNS[1].fetch_add(1, Relaxed);
+                    waited(2, || crate::watch::title_memory_reading(start, size))
+                }
+            }
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -772,6 +787,14 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        let started = std::time::Instant::now();
+        self.detile_timed(tiled);
+        use std::sync::atomic::Ordering::Relaxed;
+        LOCK_TURNS[2].fetch_add(1, Relaxed);
+        LOCK_TURNS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    fn detile_timed(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
