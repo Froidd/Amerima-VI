@@ -996,6 +996,35 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// A window of clamped records may serve draws until the list records
+    /// a step that may write title buffers (fxceless/victory-fork#663): a
+    /// copy, a declared shader write, deferred work. Such a step runs on the
+    /// CPU at submission, before any of the list: the draws after it must
+    /// clamp their records anew.
+    #[test]
+    fn host_list_window_ends_at_a_recorded_write() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        assert!(list.new_indirect_window(), "a recording starts without a window");
+        assert!(!list.new_indirect_window(), "and keeps the one it made");
+        let (mut to, from) = ([0u8; 8], [1u8; 8]);
+        list.defer_copy(to.as_mut_ptr(), from.as_ptr(), 4);
+        assert!(list.new_indirect_window(), "a copy ends it");
+        assert!(!list.new_indirect_window());
+        list.defer(|| {});
+        assert!(list.new_indirect_window(), "deferred work ends it");
+        assert!(!list.new_indirect_window());
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        assert_eq!(to[..4], [1, 1, 1, 1], "the copy ran at submission");
+        assert!(list.new_indirect_window(), "a reset list starts without a window");
+    }
+
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {
