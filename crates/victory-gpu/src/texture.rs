@@ -1490,4 +1490,73 @@ mod pool_tests {
             assert_eq!(class(c), c, "a class is its own class");
         }
     }
+
+    /// A buffer given back is taken again for a size of its class, mapped
+    /// as it was, and not for a size of another class (from #781).
+    #[test]
+    fn a_buffer_given_back_is_taken_again_for_its_class() {
+        use super::{give_back, pool_limit, take};
+        use windows::core::Interface;
+        if pool_limit() == 0 {
+            return;
+        }
+        // A size no other test asks for, so that none takes it meanwhile.
+        const SIZE: u64 = (37 << 20) + 12_345;
+        let Some((buffer, data, capacity, reused)) = take(SIZE) else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        assert!(!reused, "nothing of that size was given back");
+        assert_eq!(capacity, class(SIZE));
+        let raw = buffer.as_raw();
+        give_back(buffer, data, capacity);
+        let (other, data_o, cap_o, reused_o) = take(capacity + 1).expect("a device");
+        assert!(!reused_o && other.as_raw() != raw);
+        let (again, data_a, cap_a, reused_a) = take(capacity - 1).expect("a device");
+        assert!(reused_a);
+        assert_eq!((again.as_raw(), data_a, cap_a), (raw, data, capacity));
+        // SAFETY: the mapping of a buffer of `cap_a` bytes.
+        unsafe { data_a.write_bytes(0xa5, cap_a as usize) };
+        give_back(other, data_o, cap_o);
+        give_back(again, data_a, cap_a);
+    }
+
+    /// On the card: what making 200 staging buffers of 512 KiB costs, made
+    /// and released each time against taken from the pool (printed; the
+    /// pool must be at least five times as fast). The pass over textures
+    /// picked by index makes one per texture it uploads.
+    #[test]
+    fn staging_buffers_from_the_pool_cost_a_fraction_of_making_them() {
+        use super::{give_back, take};
+        const N: usize = 200;
+        const SIZE: u64 = 512 << 10;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no device; skipped");
+            return;
+        };
+        let made = std::time::Instant::now();
+        for _ in 0..N {
+            let Some((buffer, data)) = host.upload_buffer(SIZE) else {
+                eprintln!("no upload buffer; skipped");
+                return;
+            };
+            // SAFETY: the mapping of a buffer of `SIZE` bytes.
+            unsafe { data.write_bytes(1, SIZE as usize) };
+            drop(buffer);
+        }
+        let made = made.elapsed();
+        // Some 48 KiB more than a class size, so that only this test's
+        // buffers are in its class.
+        let size = SIZE + (48 << 10);
+        let pooled = std::time::Instant::now();
+        for _ in 0..N {
+            let (buffer, data, capacity, _) = take(size).expect("a device");
+            // SAFETY: the mapping of a buffer of `capacity` bytes.
+            unsafe { data.write_bytes(1, size as usize) };
+            give_back(buffer, data, capacity);
+        }
+        let pooled = pooled.elapsed();
+        eprintln!("{N} staging buffers of {} KiB: made and released {made:?}, from the pool {pooled:?}", SIZE >> 10);
+        assert!(pooled * 5 < made, "made {made:?}, pooled {pooled:?}");
+    }
 }

@@ -386,7 +386,22 @@ struct Waiting {
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
+    /// Looks after a whole upload ([`TextureQueue::recheck`]): 0 none
+    /// pending, else the number of the next look (1 the first).
+    after: u8,
 }
+
+/// Frames after a whole upload of a texture picked by index at which it is
+/// looked at again, each counted from the look before. After the fork
+/// (fxceless/victory-fork a803c87, "Textures picked by index are looked at
+/// again after their upload"): the title may fill a texture's memory after
+/// it wrote the view, with no descriptor write and nothing from the runtime
+/// to tell of it, and the host copy kept the zeros it found first (the
+/// fork saw the main character's face black and her hair pale in three
+/// launches of four). Here a look asks `texture::unchanged` (the
+/// write-watch or the hash of the whole memory) where the fork took a
+/// 48 KiB fingerprint.
+pub(crate) const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
@@ -408,7 +423,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0 });
+        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, after: 0 });
     }
 
     fn remove(&mut self, index: u32) {
@@ -487,7 +502,30 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0 });
+        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, after: 0 });
+    }
+
+    /// Slot `index` was uploaded whole at `frame`, or a look found its
+    /// texture as uploaded: looked at again after the next of
+    /// [`RECHECK_FRAMES`] (`after` 0: the first), out of the queue after
+    /// the last. True if a look is pending.
+    fn recheck(&mut self, index: u32, write: u64, frame: u64, after: u8) -> bool {
+        let Some(&wait) = RECHECK_FRAMES.get(usize::from(after)) else {
+            self.done(index, write);
+            return false;
+        };
+        match self.same(index, write) {
+            Some(w) => {
+                (w.due, w.looks, w.mapped, w.after) = (frame + wait, 0, 0, after + 1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Which look after a whole upload slot `index` waits for (0: none).
+    fn after(&self, index: u32) -> u8 {
+        self.slots.get(&index).map_or(0, |w| w.after)
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -956,6 +994,18 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.later(index, write, frame, most);
+    }
+
+    /// Title slot `index`'s texture was uploaded whole (`after` 0), or a
+    /// look after that found it as uploaded: see [`TextureQueue::recheck`].
+    pub(crate) fn texture_slot_recheck(&self, index: u32, write: u64, frame: u64, after: u8) -> bool {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.recheck(index, write, frame, after)
+    }
+
+    /// See [`TextureQueue::after`].
+    pub(crate) fn texture_slot_after(&self, index: u32) -> u8 {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).after(index)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -2717,6 +2767,36 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// A slot uploaded whole is due again after 4, 12, 40, 120 and 400
+    /// frames, each from the look before; a write of the slot meanwhile
+    /// starts it over as a slot never looked at, and after the last look
+    /// it leaves the queue.
+    #[test]
+    fn an_uploaded_texture_is_looked_at_again_four_times_more_spaced() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        let w = q.due(1, 10)[0].1;
+        assert_eq!(q.after(3), 0);
+        let mut frame = 1;
+        for (look, wait) in RECHECK_FRAMES.iter().enumerate() {
+            assert!(q.recheck(3, w, frame, look as u8));
+            assert_eq!(q.after(3), look as u8 + 1);
+            assert!(q.due(frame + wait - 1, 10).is_empty());
+            frame += wait;
+            assert_eq!(q.due(frame, 10)[0].0, 3);
+        }
+        assert!(!q.recheck(3, w, frame, RECHECK_FRAMES.len() as u8));
+        assert!(q.due(u64::MAX, 10).is_empty());
+        // Written again while it waits for a look: a fresh slot.
+        q.written(4, 1, 0, false);
+        let w4 = q.due(1, 10)[0].1;
+        assert!(q.recheck(4, w4, 1, 0));
+        q.written(4, 2, 2, false);
+        assert_eq!(q.after(4), 0);
+        assert!(!q.recheck(4, w4, 2, 1), "the old write's look changes nothing");
+        assert_eq!(q.due(2, 10)[0].0, 4);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

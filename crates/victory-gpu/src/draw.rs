@@ -344,6 +344,17 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// then slots handed to the workers of `crate::texture_prep`, and looks at
 /// slots a worker still had.
 pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// Looks after a whole upload that found the texture changed (uploaded
+/// again), since the start.
+pub(crate) static HEAP_TEXTURES_RECHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether textures picked by index are looked at again after their upload
+/// (`VICTORY_HEAP_RECHECK=0`: no; after the fork's a803c87).
+fn heap_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
+}
+
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1720,15 +1731,25 @@ impl State {
             let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
             // A slot written again with a texture its host copy still holds
             // (`texture::unchanged`): the host slot was made just now,
-            // nothing to stage or detile.
+            // nothing to stage or detile. A slot looked at again after its
+            // upload (`RECHECK_FRAMES`) and found so waits for its next
+            // look; found changed, it is uploaded again and the looks
+            // start over. `VICTORY_HEAP_RECHECK=0`: no looks after an
+            // upload.
+            let after = host.texture_slot_after(index);
             if !tabled
                 && partly.is_none()
                 && !workers
                 && crate::texture::known_on()
                 && crate::resource::host_resource(resource).is_some_and(|t| crate::texture::unchanged(resource, t))
             {
-                host.texture_slot_done(index, write, None);
+                if after == 0 || !host.texture_slot_recheck(index, write, frame, after) {
+                    host.texture_slot_done(index, write, None);
+                }
                 continue;
+            }
+            if after > 0 {
+                HEAP_TEXTURES_RECHANGED.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(view) = &view {
                 readable(list, sampled.kind, view);
@@ -1774,7 +1795,10 @@ impl State {
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            host.texture_slot_done(index, write, again);
+            // Uploaded whole: looked at again a few times (see above).
+            if again.is_some() || !heap_recheck() || !host.texture_slot_recheck(index, write, frame, 0) {
+                host.texture_slot_done(index, write, again);
+            }
         }
     }
 
