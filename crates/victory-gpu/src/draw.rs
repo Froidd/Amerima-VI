@@ -333,8 +333,10 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// What the passes of [`State::heap_textures`] did with the slots due, since
 /// the start: passes, slots handed to them, slots they looked at, slots
 /// with no texture of the title to upload (left as they were), and passes
-/// that stopped at the byte budget, at the time budget, or for want of room.
-pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// that stopped at the byte budget, at the time budget, or for want of room;
+/// then slots handed to the workers of `crate::texture_prep`, and looks at
+/// slots a worker still had.
+pub(crate) static HEAP_TEXTURE_PASS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1565,6 +1567,13 @@ impl State {
         let began = std::time::Instant::now();
         HEAP_TEXTURE_PASS[0].fetch_add(1, Ordering::Relaxed);
         HEAP_TEXTURE_PASS[1].fetch_add(due.len() as u64, Ordering::Relaxed);
+        // Slots the workers are done with first (`texture_prep::done`), then
+        // the due ones in the queue's order, each slot once.
+        let done = if crate::texture_prep::on() { crate::texture_prep::done() } else { Vec::new() };
+        let first: std::collections::HashSet<u32> = done.iter().map(|&(index, _)| index).collect();
+        let due = done
+            .into_iter()
+            .chain(due.into_iter().filter(|(index, _)| !first.contains(index)));
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= per_frame {
                 HEAP_TEXTURE_PASS[4].fetch_add(1, Ordering::Relaxed);
@@ -1632,27 +1641,64 @@ impl State {
                 }
                 continue;
             }
-            let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
-            let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
-                _ => {
+            // Making the host texture and its staging buffer and detiling
+            // the memory into it (some 1.2 ms a slot) is done on worker
+            // threads (`crate::texture_prep`): a slot not prepared yet is
+            // handed to them and stays due; a prepared one is taken here,
+            // and what is left is making its host slot and recording the
+            // copy. A texture that had a staging buffer already is one
+            // draws read through a table: they upload it, and check it at
+            // every submission that samples it.
+            use crate::texture_prep::State;
+            let workers = crate::texture_prep::on();
+            let state = if workers { crate::texture_prep::state(index, write) } else { State::Not };
+            let (resource, tabled) = match state {
+                State::Ready(resource, tabled) => (resource as This, tabled),
+                State::Empty => {
+                    // a render target, a depth or unordered access
+                    // texture (the host's own), or nothing to fill
+                    crate::texture_prep::taken(index);
                     HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
+                State::Pending => {
+                    HEAP_TEXTURE_PASS[8].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                State::Not if workers => {
+                    if let Some(view) = heap.handle(index).and_then(crate::descriptor::view)
+                        && crate::texture_prep::submit(index, write, view)
+                    {
+                        HEAP_TEXTURE_PASS[7].fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                State::Not => {
+                    // Made here, on the frame's thread (the default).
+                    let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+                    let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                    let resource = match placed.as_ref().or(view.as_ref()) {
+                        Some(&View::Shader(resource, _)) => resource as This,
+                        _ => {
+                            HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
+                            host.texture_slot_done(index, write, None);
+                            continue;
+                        }
+                    };
+                    if !crate::resource::host_resource(resource).is_some_and(crate::texture::title_written) {
+                        // a render target, a depth or unordered access texture: the host's own
+                        HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
+                        host.texture_slot_done(index, write, None);
+                        continue;
+                    }
+                    (resource, crate::texture::is_staged(resource))
+                }
             };
-            let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
-            if !title_fills {
-                // a render target, a depth or unordered access texture: the host's own
-                HEAP_TEXTURE_PASS[3].fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_done(index, write, None);
-                continue;
+            if workers {
+                crate::texture_prep::taken(index);
             }
-            // A texture that has a staging buffer now is one draws read
-            // through a table: they upload it, and check it at every
-            // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
             if let Some(view) = &view {
                 readable(list, sampled.kind, view);
             }

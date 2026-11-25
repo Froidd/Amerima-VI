@@ -824,6 +824,21 @@ impl Staging {
     }
 }
 
+/// Makes `resource`'s staging buffer and detiles its memory into it now,
+/// off any list (`crate::texture_prep`'s workers): the list that uploads it
+/// later finds it detiled, and the check at its submission finds the
+/// memory unchanged. False if the texture has no staging (no console
+/// layout, an XOR mode, no host).
+pub(crate) fn prepare(resource: This, texture: &ID3D12Resource) -> bool {
+    let Some(staging) = staging(resource, texture) else {
+        return false;
+    };
+    // Not counted in the frame line's preparing time: it is off the frame
+    // (`texture_prep::PREPARED` counts it).
+    staging.refresh_now();
+    true
+}
+
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
@@ -1006,11 +1021,28 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize)) {
-        return Some(s.clone());
+    {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+            return Some(s.clone());
+        }
     }
+    // Made without the map's lock held: making the upload buffer is the
+    // slow part, and the workers of `crate::texture_prep` make several at
+    // once (recording threads looking up other textures waited for it).
+    // Two makers of the same texture: the first one inserted is kept.
+    let s = make_staging(resource, texture)?;
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    Some(
+        map.get_or_insert_with(HashMap::new)
+            .entry(resource as usize)
+            .or_insert(s)
+            .clone(),
+    )
+}
+
+/// A new staging state for [`staging`].
+fn make_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -1074,7 +1106,6 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
     });
-    map.insert(resource as usize, s.clone());
     Some(s)
 }
 

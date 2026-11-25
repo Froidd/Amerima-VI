@@ -5899,13 +5899,18 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
-                let [passes, handed, looked, empty, bytes, time, full] = [0, 1, 2, 3, 4, 5, 6]
-                    .map(|i| crate::draw::HEAP_TEXTURE_PASS[i].load(Ordering::Relaxed));
+                let [passes, handed, looked, empty, bytes, time, full, workers, pending] =
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8]
+                        .map(|i| crate::draw::HEAP_TEXTURE_PASS[i].load(Ordering::Relaxed));
+                let [prepared, prepared_empty, prepared_us] = [0, 1, 2]
+                    .map(|i| crate::texture_prep::PREPARED[i].load(Ordering::Relaxed));
                 tracing::info!(
                     "textures picked by index, the passes since the start: {passes} passes handed \
                      {handed} due slots and looked at {looked}; {empty} had no texture of the \
                      title to upload; stopped {bytes} times at the byte budget, {time} at the \
-                     time budget, {full} for want of room"
+                     time budget, {full} for want of room; {workers} handed to the workers,                      {pending} looks at slots a worker still had, {} out now; the workers                      prepared {prepared} ({prepared_empty} with nothing to fill) in {} ms",
+                    crate::texture_prep::in_flight(),
+                    prepared_us / 1000
                 );
             }
             #[cfg(feature = "diagnostics")]
