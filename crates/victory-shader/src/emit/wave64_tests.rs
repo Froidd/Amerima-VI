@@ -577,3 +577,63 @@ fn a_forward_permute_gives_within_its_half_and_the_highest_lane_wins() {
     }
     eprintln!("ran on the hardware device: each lane got what its half gave it");
 }
+
+/// Lanes reading a lane outside EXEC (measured on RDNA2 by Leonida, gfx1036 for the
+/// swizzle and gfx1031 for DPP): `ds_swizzle_b32` and DPP8 read 0; DPP16 without
+/// fetch-inactive reads 0 with bound_ctrl and leaves the lane unwritten without; with
+/// fetch-inactive it reads the register. 32 threads, the lanes below s1 inside; each reads
+/// its quad neighbour `l ^ 1`; a lane outside keeps 0x5555_5555.
+#[test]
+fn a_lane_read_from_a_lane_outside_exec() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dpp8_sel: u32 = [1u32, 0, 3, 2, 5, 4, 7, 6].iter().enumerate().map(|(i, &s)| s << (3 * i)).sum();
+    // (name, the instruction's words, what an inside lane reads from an outside one: None
+    // keeps its register)
+    let ops: [(&str, [u32; 2], Option<u32>); 5] = [
+        ("ds_swizzle quad", [0xD8D4_80B1, 0x0300_0001], Some(0)),
+        ("dpp16 bound_ctrl", [0x7E06_02FA, 0xFF08_B101], Some(0)),
+        ("dpp16", [0x7E06_02FA, 0xFF00_B101], None),
+        ("dpp16 fetch-inactive", [0x7E06_02FA, 0xFF04_B101], Some(u32::MAX)),
+        ("dpp8", [0x7E06_02E9, dpp8_sel << 8 | 1], Some(0)),
+    ];
+    for (name, op, outside) in ops {
+        let words = [
+            0x4A02_00FF,
+            1000,        // v_add_nc_u32 v1, 1000, v0
+            0x7E06_02FF,
+            0x5555_5555, // v_mov_b32 v3, 0x55555555
+            0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            op[0],
+            op[1],
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+        ];
+        let native = native_of(&words, false, 32);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let shader = lowered(&native, &p, &HashSet::new()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for s1 in [21u32, 6, 32] {
+            let Some(got) = on_the_card_dwords(&shader, &[0, s1], 32) else { return };
+            let want: Vec<u32> = (0..32)
+                .map(|t| {
+                    let src = t ^ 1;
+                    if t >= s1 {
+                        0x5555_5555
+                    } else if src < s1 {
+                        src + 1000
+                    } else {
+                        match outside {
+                            Some(u32::MAX) => src + 1000,
+                            Some(x) => x,
+                            None => 0x5555_5555,
+                        }
+                    }
+                })
+                .collect();
+            assert_eq!(got, want, "{name}, s1 {s1}");
+        }
+    }
+    eprintln!("ran on the hardware device");
+}

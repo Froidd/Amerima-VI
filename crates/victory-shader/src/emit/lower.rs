@@ -41,6 +41,8 @@ mod limit;
 mod lds;
 /// `ds_bpermute_b32` and `ds_permute_b32`.
 mod permute;
+/// f32 operations with fixed denormal and special results.
+mod special;
 /// Dispatches counted in threads, the last group cut.
 mod threads;
 
@@ -1282,19 +1284,22 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
-/// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
-/// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
-/// the last place of a result that is not exact is then one lower than the console's).
-/// Off by default: it is exact but untried in a game run, and adds instructions to every
-/// such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// The results of 16-bit float operations (`v_add_f16`, `v_mul_f16`, `v_cvt_f16_f32`,
+/// `v_fma_mixlo_f16` ...) are rounded to nearest, ties to even, as the console rounds them
+/// ([`Lower::f16_nearest`]), not as the host's `f32tof16` does (toward zero on NVIDIA: the
+/// last place of a result that is not exact was then one lower than the console's). On by
+/// default since 2026-11-25 (`VICTORY_F16_NEAREST=0` goes back), after tests on the card
+/// (`cvt_f16_f32_rounds_to_nearest_even`, `fma_mixlo_f16_rounds_to_the_nearest_half`) and
+/// Leonida's RDNA2 measurements (ubiquitarianism/leonida: nearest even for every narrowing).
+/// It adds a dozen instructions to every such result. The wave sum of 16-bit floats
+/// ([`Lower::half_sum`]) is always exact.
 fn f16_nearest_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -3565,12 +3570,20 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
+        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
+        // subtraction from -0 may quiet or replace a NaN.
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
+            let mut x = self.as_int(f);
+            if v.abs >> k & 1 != 0 {
+                let m = self.s.m.i32(0x7FFF_FFFF);
+                x = self.s.m.bin(self.cur, Bin::And, x, m);
+            }
+            if v.neg >> k & 1 != 0 {
+                let m = self.s.m.i32(0x8000_0000);
+                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
+            }
+            f = self.as_float(x);
         }
         Ok(f)
     }
@@ -4724,8 +4737,16 @@ impl<'a> Lower<'a> {
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
-            // The source sits in the address field.
+            // The source sits in the address field. A source lane outside EXEC gives 0
+            // (measured on RDNA2, gfx1036, by Leonida: ubiquitarianism/leonida).
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
+            let x = match guard {
+                Some(g) => {
+                    let z = self.s.m.i32(0);
+                    self.s.m.select(c, g, x, z)
+                }
+                None => x,
+            };
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let src = if offset & 0x8000 != 0 {
@@ -6917,7 +6938,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -6931,7 +6952,7 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -7026,12 +7047,41 @@ impl<'a> Lower<'a> {
             self.read_lane(x, src)
         };
         let mut enable = None;
+        // A source lane outside EXEC (measured on RDNA2, gfx1031, 14,412 cases, by Leonida:
+        // ubiquitarianism/leonida docs/shader_validation.md): without fetch-inactive DPP16
+        // gives 0 with bound_ctrl and leaves the lane unwritten without, DPP8 gives 0; with
+        // fetch-inactive the source's register as it is.
+        let (fi, zero_inactive) = match dpp {
+            Dpp::Lanes { fi, .. } => (fi, true),
+            Dpp::Row { fi, bound_ctrl, .. } => (fi, bound_ctrl),
+        };
+        if let Some(g) = guard
+            && !fi
+        {
+            let i32t = self.s.t.i32;
+            let gi = self.s.m.cast(c, Cast::ZExt, g, i32t);
+            let at = if mesh_quad {
+                self.quad_pick(gi, src)
+            } else {
+                self.read_lane(gi, src)
+            };
+            let z = k(self, 0);
+            let on = self.s.m.cmp(c, pred::NE, at, z);
+            if zero_inactive {
+                r = self.s.m.select(c, on, r, z);
+            } else {
+                enable = Some(on);
+            }
+        }
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(match enable {
+                    Some(e) => self.s.m.bin(c, Bin::And, e, inside),
+                    None => inside,
+                });
             }
         }
         if let Some((rows, banks)) = masks {
@@ -7368,7 +7418,9 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse, and
+                // NVIDIA's does (RTX 5080, `the_host_fuses_the_multiply_add_v_fma_f32_lowers_to`:
+                // the console's single rounding); WARP's does not.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
                 float(self, r)
@@ -7480,11 +7532,7 @@ impl<'a> Lower<'a> {
                     self.s.m.i32(0x7FFF_FFFF),
                     self.s.m.i32(0x7F80_0000),
                 );
-                let (kqnan_bit, kneg_qnan, zero) = (
-                    self.s.m.i32(0x0040_0000),
-                    self.s.m.i32(0xFFC0_0000),
-                    self.s.m.i32(0),
-                );
+                let kneg_qnan = self.s.m.i32(0xFFC0_0000);
                 let sign = {
                     let x = self.s.m.bin(c, Bin::Xor, ni, di);
                     self.s.m.bin(c, Bin::And, x, ksign)
@@ -7497,8 +7545,11 @@ impl<'a> Lower<'a> {
                 let n_nan = self.s.m.cmp(c, pred::IUGT, n_abs, kinf);
                 let d_inf = self.s.m.cmp(c, pred::EQ, d_abs, kinf);
                 let n_inf = self.s.m.cmp(c, pred::EQ, n_abs, kinf);
-                let d_zero = self.s.m.cmp(c, pred::EQ, d_abs, zero);
-                let n_zero = self.s.m.cmp(c, pred::EQ, n_abs, zero);
+                // A denormal denominator or numerator counts as a zero (measured on RDNA2,
+                // gfx1036, by Leonida: tests/semantic/test_alu_div_fixup_f32.py).
+                let knormal = self.s.m.i32(0x0080_0000);
+                let d_zero = self.s.m.cmp(c, pred::IULT, d_abs, knormal);
+                let n_zero = self.s.m.cmp(c, pred::IULT, n_abs, knormal);
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
@@ -7506,14 +7557,23 @@ impl<'a> Lower<'a> {
                 let make_zero = self.s.m.bin(c, Bin::Or, d_inf, n_zero);
                 let signed_q = self.s.m.bin(c, Bin::Or, sign, q_abs);
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
-                let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
-                let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
+                // A NaN numerator or denominator comes back as it is, signalling too
+                // (measured, as above).
+                let (n_qnan, d_qnan) = (ni, di);
+                // An exponent of the numerator 151 or more below the denominator's gives a
+                // zero of the sign, above a NaN or infinite quotient (measured, as above).
+                let k23 = self.s.m.i32(23);
+                let (e_d, e_n) = (self.s.m.bin(c, Bin::LShr, d_abs, k23), self.s.m.bin(c, Bin::LShr, n_abs, k23));
+                let gap = self.s.m.bin(c, Bin::Sub, e_d, e_n);
+                let k151 = self.s.m.i32(151);
+                let under = self.s.m.cmp(c, pred::SGE, gap, k151);
                 // Priority (highest to lowest): n_nan, d_nan, invalid (0/0 or
                 // Inf/Inf), make_inf (n_inf or d_zero), make_zero (d_inf or
                 // n_zero), q_nan (overflowed quotient -> signed Inf), signed_q.
                 // `q_nan` must stay below `make_zero` because `v_div_scale_f32`
                 // and `v_fma_f32(-Inf, 0, 1)` produce qNaN on `0 / x` and `x / Inf`.
                 let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                let r = self.s.m.select(c, under, sign, r);
                 let r = self.s.m.select(c, make_zero, sign, r);
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
@@ -7575,9 +7635,9 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // Denormals and zeros as RDNA2 has them (`lower/special.rs`).
                 let a = f(self, 0)?;
-                let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.transcendental(0, a);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -7597,9 +7657,12 @@ impl<'a> Lower<'a> {
                     "v_sin_f32" => 13,
                     _ => 12,
                 };
+                // (`lower/special.rs`: denormals and zeros as RDNA2 has them)
+                let a = if matches!(op, 22 | 27 | 28) { self.denormal_as_zero(a) } else { a };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    21 | 23 | 24 | 25 => self.transcendental(op, a),
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -7609,6 +7672,10 @@ impl<'a> Lower<'a> {
                 if name == "v_cvt_rpi_i32_f32" {
                     let h = self.s.m.f32(0.5f32.to_bits());
                     a = self.s.m.bin(c, Bin::Add, a, h);
+                }
+                if name == "v_cvt_flr_i32_f32" {
+                    // a negative denormal reads as -0 (`lower/special.rs`)
+                    a = self.denormal_as_zero(a);
                 }
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
                     a = self.unary(27, a);
@@ -7693,9 +7760,15 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                // Rounded to nearest as the console's (once, measured on RDNA2 by Leonida:
+                // ubiquitarianism/leonida docs/shader_validation.md); the fused f32 sum is
+                // rounded again to 16 bits. shortcut: an f32 sum exactly half-way between two
+                // halves that the exact sum was not rounds by its tie.
+                let h = if f16_nearest_on() {
+                    self.f16_nearest(r)
+                } else {
+                    self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r])
+                };
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -8155,12 +8228,20 @@ impl<'a> Lower<'a> {
         let mut f = self
             .s
             .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-        if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
-        }
-        if v.neg >> k & 1 != 0 {
-            let z = self.s.m.f32(0x8000_0000);
-            f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+        // The modifiers act on the sign bit, a NaN's too (measured on RDNA2, gfx1036, by
+        // Leonida: `v_div_fixup_f32` of |sNaN| keeps the payload); the host's FAbs and
+        // subtraction from -0 may quiet or replace a NaN.
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
+            let mut x = self.as_int(f);
+            if v.abs >> k & 1 != 0 {
+                let m = self.s.m.i32(0x7FFF_FFFF);
+                x = self.s.m.bin(self.cur, Bin::And, x, m);
+            }
+            if v.neg >> k & 1 != 0 {
+                let m = self.s.m.i32(0x8000_0000);
+                x = self.s.m.bin(self.cur, Bin::Xor, x, m);
+            }
+            f = self.as_float(x);
         }
         Ok(f)
     }
@@ -8305,8 +8386,8 @@ impl<'a> Lower<'a> {
             }
             // The console rounds to nearest; the host's conversion may round toward zero
             // (NVIDIA's does), one step of the last place lower where the two differ.
-            // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
+            // Rounded to nearest by default ([`f16_nearest_on`], a dozen instructions per
+            // result); `VICTORY_F16_NEAREST=0` takes the host's conversion.
             let h = if f16_nearest_on() {
                 l.f16_nearest(f)
             } else {
