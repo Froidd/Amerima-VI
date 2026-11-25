@@ -675,18 +675,18 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::title_memory_reading_now(start, size) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
             use std::sync::atomic::Ordering::Relaxed;
             LOCK_TURNS[0].fetch_add(1, Relaxed);
-            match crate::watch::title_memory_reading_now() {
+            match crate::watch::title_memory_reading_now(start, size) {
                 Some(mapped) => mapped,
                 None => {
                     LOCK_TURNS[1].fetch_add(1, Relaxed);
-                    waited(2, crate::watch::title_memory_reading)
+                    waited(2, || crate::watch::title_memory_reading(start, size))
                 }
             }
         };

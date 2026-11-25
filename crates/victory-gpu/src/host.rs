@@ -5751,12 +5751,14 @@ impl Meter {
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
                      hold still (the runtime remapping it; {busy:.0} of {turns:.0} reads in place waited), {:.1} ms detiling \
                      {detiled:.0} textures; the rest is reading and hashing. The runtime changed the mapping {:.0} times a frame, \
-                     waiting {:.1} ms for reads in place to end and holding it {:.1} ms, the longest {:.1} ms",
+                     waiting {:.1} ms for reads in place to end and holding it {:.1} ms, the longest {:.1} ms; each holds {} \
+                     (VICTORY_MAPPING_RANGES=0: all of title memory)",
                     detiling / 1000.0,
                     remaps / frames,
                     remap_wait / 1000.0 / frames,
                     remap_held / 1000.0 / frames,
-                    remap_longest / 1000.0
+                    remap_longest / 1000.0,
+                    if crate::watch::by_range() { "the bytes it changes" } else { "all of title memory" }
                 );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
