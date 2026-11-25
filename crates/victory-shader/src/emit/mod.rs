@@ -83,13 +83,21 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod descriptor_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod interp_tests;
+#[cfg(all(test, windows))]
+mod lane_tests;
 mod lower;
 mod own_bits;
+#[cfg(all(test, windows))]
+mod prefix_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -104,6 +112,8 @@ mod waterfall_tests;
 mod wave64_tests;
 #[cfg(all(test, windows))]
 mod wave_group_tests;
+#[cfg(all(test, windows))]
+mod wave_local_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -115,9 +125,9 @@ pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    set_view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_KIND_UAV,
+    SLOT_KINDS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_RECORDS, set_view_heap_limit, slot_kind,
 };
 
 /// The loop limit without an override: 2^20.
@@ -241,6 +251,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// A console wave64 compute program translated for a host of 32-lane waves in a form
+    /// that does not compute what the console does: each host wave takes its own wave-wide
+    /// results (counts, minima, masks, first lanes) where the console takes one over both
+    /// (`emit`'s "local waves (APPROXIMATE)" forms). A run counts the ones it dispatches.
+    pub approximate: bool,
 }
 
 impl HostShader {
@@ -299,6 +314,49 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// The form a console wave64 compute program was translated in for a host of 32-lane waves
+/// (the cascade in [`emit`]), for the offline census (`victory translate --list`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveForm {
+    /// The form that won, as `VICTORY_WAVE_WHY` names it.
+    pub form: String,
+    /// With an approximate form (each host wave computing its own wave-wide results where the
+    /// console computes one for the two together): the offset and the use that keeps the
+    /// program from the exact per-wave form ([`lower::wave_local`]).
+    pub approximate: Option<(usize, &'static str)>,
+}
+
+thread_local! {
+    /// See [`take_wave_form`].
+    static WAVE_FORM: std::cell::RefCell<Option<WaveForm>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The form the last [`emit`] on this thread gave a console wave64 compute program that could
+/// not keep its first translation on a host of 32-lane waves; `None` for every other program
+/// (and for one no form translated). Forgotten by the call.
+pub fn take_wave_form() -> Option<WaveForm> {
+    WAVE_FORM.take()
+}
+
+/// What keeps a program from the exact per-wave form when [`lower::wave_local`] accepts its
+/// wave-wide values and the lowering still needed every mask and lane read per host wave.
+const ANY_MASK: (usize, &str) = (0, "a lane mask or a lane read as data outside the allocation idiom");
+
+/// Notes the form that translated a wave64 program ([`take_wave_form`]) and gives its shader,
+/// marked approximate if the form is.
+fn won(
+    form: &str,
+    approximate: Option<(usize, &'static str)>,
+    r: Result<(HostShader, Option<u32>), ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    let approx = approximate.is_some();
+    WAVE_FORM.set(Some(WaveForm { form: form.to_owned(), approximate }));
+    r.map(|(mut shader, _)| {
+        shader.approximate = approx;
+        shader
+    })
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -310,6 +368,7 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    WAVE_FORM.set(None);
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -348,7 +407,7 @@ pub fn emit(
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err((offset, what)) => {
                 if why {
                     eprintln!("WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}");
@@ -394,7 +453,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return won(name, None, again);
                 }
             }
         }
@@ -426,7 +485,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return won("without skips, scalars followed", None, again);
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -443,7 +502,7 @@ pub fn emit(
                         let again = widen(c, native, base, why);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return won("wave-wide branches", None, again);
                         }
                     }
                 }
@@ -459,17 +518,19 @@ pub fn emit(
                     && idiom(p, st) == exact
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                    report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                    let what = format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" });
+                    report(&what, &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return won(&what, lower::wave_local(p, st).err(), local);
                     }
                 }
             }
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
+                let what = if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" };
+                report(what, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return won(what, lower::wave_local(p, st).err(), local);
                 }
             }
         }
@@ -479,16 +540,18 @@ pub fn emit(
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
+                        let what = format!("local waves (APPROXIMATE, any mask), {name}");
+                        report(&what, &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return won(&what, Some(lower::wave_local(p, st).err().unwrap_or(ANY_MASK)), local);
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    let miss = lower::wave_local(p, st).err().unwrap_or(ANY_MASK);
+                    return won("local waves (APPROXIMATE, any mask)", Some(miss), local);
                 }
             }
         }
@@ -689,6 +752,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        approximate: false,
     };
     Ok((shader, wave_size))
 }
@@ -1064,6 +1128,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            approximate: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1076,6 +1141,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                approximate: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1365,6 +1431,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                approximate: false,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
