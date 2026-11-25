@@ -68,6 +68,43 @@ shaders and emulates the one instruction.
    also keeps the builder's stores out of title memory, for a first test). A
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
+6. **Dispatches counted in threads** (2026-11-25). The builder dispatches
+   through `DispatchX(x, y, z, flags)` with flag 0x20 at four of its sites
+   (`0x20` and `0x8020`; found by the study of ubiquitarianism/leonida,
+   `docs/d3d12_command_objects.md`), which AMD's register definitions (Mesa's
+   public headers) name `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS`:
+   x, y, z are thread counts, the hardware launches ceil(count / group)
+   groups and the threads past the count do not run (0x8000 reads as
+   `CS_W32_EN`, wave32). We took them as group counts, so such a dispatch
+   ran up to a group's size times too many threads (64 to 1,024 times),
+   whose stores past the builder's arrays landed in the title memory after
+   them: the likeliest cause of the pointers of -1 below (fxceless/victory-fork#646
+   came to the same reading on an AMD card). Now the host launches the
+   groups that hold the threads (`draw::thread_groups`) and passes the
+   count of an axis the last group cuts in a user-data dword
+   (`USER_DISPATCH_THREADS`); the builder's programs leave the threads past
+   it out (`emit/lower/threads.rs`, after #646's design): a program without
+   a group barrier sends them to its end at the start (exact); one with
+   barriers (11 of the 52: the bitonic sorts, `RadixCount`, `RadixAlloc`,
+   `PrefixSum1024`-`4096`, `LeafRehydration`) or with two host waves that
+   exchange keeps them for the barriers without memory effects and without
+   a bit in any mask, vote or reduction. Card test: `emit/threads_tests.rs`
+   (three groups of 64, counts 150, 129, 1 and 64, wave32 and wave64, with
+   and without barriers: exactly the counted threads store). Indirect
+   dispatches take group counts from memory; their signatures carry no flag
+   as far as runs have shown (logged once per signature in diagnostics
+   builds).
+7. **The builder's stages by name.** Each builder program's container
+   names its module in its debug-name part (`ILDN`:
+   `...\XboxBvhBuilder\InitHeaders.pdb`); the logs (the builder warning,
+   "DispatchX by flags", the wrapper below) and `translate --list` (`;
+   stage <name>` after the builder's marks) give it. The table below.
+8. **A log of what the title asks of the builder DLL**
+   (`VICTORY_BVH_WRAP=1`, diagnostics: `victory-hle/src/modules/bvh.rs`).
+   Our resolver serves the DLL's seven exports, logs each call's
+   descriptions decoded (counts, bottom or top level, flags, triangles,
+   instances, sizes, addresses; never the memory's contents) and forwards it
+   to the DLL unchanged.
 
 ## Known gaps
 
@@ -225,6 +262,75 @@ lane mask holding lanes elsewhere read as data`. (fxceless/victory-fork
 one left.) shortcut: the memory behind such an address is not made ready
 before the dispatch (`memory.rs` names root views and constants only): the
 first frame's accesses there fault and read zeros.
+
+### The builder's programs by stage (evidence)
+
+The 53 pipelines the builder makes, in the order it makes them (from
+ubiquitarianism/leonida `docs/embedded_shaders.md`; #47 and #53 are one
+container made twice), with the hash our logs print (from each container's
+debug name, `victory_shader::Container::debug_name`, read from the
+shader-requests of our cache) and the `s_barrier`s in its code:
+
+| # | Stage | Program | Barriers |
+|---|---|---|---|
+| 1 | InitPartitionedHeaders | `eaaf3a4f6c87b080` | 0 |
+| 2 | PT_WriteOfflinePartition | `4f3227f524514cd8` | 0 |
+| 3 | PT_WritePartitions | `ce2fc10ab6471ab8` | 0 |
+| 4 | PT_WriteInstances | `be6862bb8ce8d9e9` | 0 |
+| 5 | PT_LoadInstances | `0dd520d405264736` | 0 |
+| 6 | PT_BeginPass | `0ddab4b63b1394e0` | 0 |
+| 7 | ResetCounterValues | `3b90165a77d95cdf` | 0 |
+| 8 | InitHeaders | `3cea4534bbc15632` | 0 |
+| 9 | CopyForBVHUpdate | `c42a31951201f9a0` | 0 |
+| 10 | ResetToIndexBuffer | `f94e5d8bf4e1cf05` | 0 |
+| 11 | CopyCounters | `5c09eb42b7a3c362` | 0 |
+| 12 | CalculateMortonCodes | `6f6a359d1166bb27` | 0 |
+| 13 | CalculateMortonCodes64 | `c85822de2e41cfaa` | 0 |
+| 14 | BitonicPreSortCS | `4b5aedc0e96b0770` | 12 |
+| 15 | BitonicOuterSortCS | `198f6dfd2b81bcea` | 0 |
+| 16 | BitonicInnerSortCS | `cb9647e77864cb3a` | 12 |
+| 17 | BitonicPreSort64CS | `a63e2dfc25ba3155` | 12 |
+| 18 | BitonicOuterSort64CS | `9205d2655bf8cc88` | 0 |
+| 19 | BitonicInnerSort64CS | `894c91654720595f` | 12 |
+| 20 | RadixReset | `bb55c842c391589f` | 0 |
+| 21 | RadixCount | `14394a322f6dd5c2` | 2 |
+| 22 | PrefixSum64 | `e95858837a9aa22d` | 0 |
+| 23 | PrefixSum128 | `54b3e5465215e92e` | 0 |
+| 24 | PrefixSum256 | `f6eb6498409ca974` | 0 |
+| 25 | PrefixSum512 | `5e19e7c728d956df` | 0 |
+| 26 | PrefixSum1024 | `39321a95223001ed` | 1 |
+| 27 | PrefixSum2048 | `77360df21e12ea43` | 1 |
+| 28 | PrefixSum4096 | `9fc111d3be79364f` | 1 |
+| 29 | RadixAlloc | `e63d22c4def9ba6a` | 17 |
+| 30 | RearrangeTriangles | `3df629ffc3d0a2a6` | 0 |
+| 31 | RearrangeBVHs | `7bb5b1b91d283a28` | 0 |
+| 32 | LoadInstances | `190fbf0ebe040169` | 0 |
+| 33 | SplitInstances | `35e51bb27a463294` | 0 |
+| 34 | LoadTriangles | `f6e47efa50226beb` | 0 |
+| 35 | LoadProceduralGeometry | `eb89347fa4f5dc34` | 0 |
+| 36 | ReloadTriangles | `5062bc7a48e842f8` | 0 |
+| 37 | ReloadProcedurals | `db36ed4ffef76056` | 0 |
+| 38 | PT_ConstructBVH4 | `93be497edd442293` | 0 |
+| 39 | ConstructBVH4 | `5552dac6a2b7a1fd` | 0 |
+| 40 | RefitBVH4 | `5279ae36796c31fc` | 0 |
+| 41 | BuildBVHSplits | `f28a33a89eaa2caa` | 0 |
+| 42 | BuildBVHSplits64 | `a197f50cd8481541` | 0 |
+| 43 | FindTreelets | `ffd93c8a029ff016` | 0 |
+| 44 | ResetKDOP | `5326ef52f27f5a41` | 0 |
+| 45 | BuildKDOP | `8bb4592836034757` | 0 |
+| 46 | BuildApexPointMap | `6b7cb8a6572efff1` | 0 |
+| 47 | GetBVHCompactedSize | `162216b9cfd91aaf` | 0 |
+| 48 | DecompressHeader | `4ddd6f9702fab2a7` | 0 |
+| 49 | LeafRehydration | `5e68767498c57eb6` | 1 |
+| 50 | Box16Rehydration | `caa78b8ca62bc3d6` | 0 |
+| 51 | Box32Rehydration | `28918b7150a7aad5` | 0 |
+| 52 | CopyAndCompactBVH | `b0fc38d36f25b863` | 0 |
+| 53 | GetBVHCompactedSize | `162216b9cfd91aaf` | 0 |
+
+So the "top-level stages at the very end" of `cap-bvh-m1` below are
+`ResetToIndexBuffer`, `LoadInstances`, `SplitInstances` and
+`CalculateMortonCodes64`, and the three prefix sums that needed
+`lane_uniform` are `PrefixSum1024`, `2048` and `4096`.
 
 ### One frame's order (evidence: `cap-m4` 1360, builder off)
 
