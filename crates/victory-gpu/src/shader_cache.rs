@@ -130,18 +130,6 @@ fn build() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// Translates `container` as a run does: with write marks unless
-/// `VICTORY_MARKED_PAGES=0` (`victory_shader::emit::marked_pages`; copy-backs
-/// then compare only the pages shaders marked, `crate::shadow`).
-fn translate(container: &[u8]) -> Result<HostShader, String> {
-    let translate = || victory_shader::emit::translate(container).map_err(|e| e.to_string());
-    if victory_shader::emit::marked_pages() {
-        victory_shader::emit::with_view_marks(translate)
-    } else {
-        translate()
-    }
-}
-
 /// The offline warm-up (`victory translate --warm`): `container` is
 /// translated into the cache unless it is there already. `Ok(true)`: it
 /// was translated now. Needs [`use_shader_cache`] and the same host facts
@@ -151,7 +139,7 @@ pub fn warm(container: &[u8]) -> Result<bool, String> {
     let ran = AtomicBool::new(false);
     let translate = |c: &[u8]| {
         ran.store(true, Ordering::Relaxed);
-        translate(c)
+        victory_shader::emit::translate(c).map_err(|e| e.to_string())
     };
     cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
 }
@@ -159,6 +147,7 @@ pub fn warm(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),

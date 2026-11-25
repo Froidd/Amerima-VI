@@ -134,26 +134,6 @@ pub const USER_VIEW_RECORDS: u32 = 0x104;
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
 
-/// Write marks (`emit`, "Write marks"): the root SRV `t<SLOT_VIEW_MARKS>` in
-/// [`ROOT_CBV_SPACE`] of a shader that marks the 64 KiB title pages it writes
-/// through unordered buffer views of the view heap. A raw buffer of two dwords
-/// per heap slot, for [`SLOT_STRIDES_COUNT`] slots: the bit of the page that
-/// holds the first byte of the view there, and in the second dword that byte's
-/// offset in its page (bits 0-15) and the bytes per element of a typed view
-/// (bits 16-31). A first dword of [`VIEW_MARK_NONE`]: writes there are not
-/// marked.
-pub const SLOT_VIEW_MARKS: u8 = 250;
-/// Write marks: the root UAV `u<SLOT_VIEW_WRITES>` in [`ROOT_CBV_SPACE`], a
-/// bitmap of [`VIEW_WRITE_BITS`] bits the shader sets for each page it
-/// writes ([`SLOT_VIEW_MARKS`]).
-pub const SLOT_VIEW_WRITES: u8 = 249;
-/// The [`SLOT_VIEW_MARKS`] first dword of a slot whose writes are not marked.
-pub const VIEW_MARK_NONE: u32 = u32::MAX;
-/// Bits in the [`SLOT_VIEW_WRITES`] bitmap: one per 64 KiB page of the host
-/// copies that take marks (16 GiB of them). A mark past it sets the last bit,
-/// which the host hands to no copy.
-pub const VIEW_WRITE_BITS: u32 = 1 << 18;
-
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
@@ -241,14 +221,6 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
-    /// The heap slot of each handle of an unordered buffer view (`emit`,
-    /// "Write marks").
-    pub view_index: std::collections::HashMap<V, V>,
-    /// Write marks: a store or atomic is being emitted with its mark
-    /// (`Lower::view_write`), and whether one through a view of
-    /// `view_index` was emitted without.
-    pub marking: bool,
-    pub unmarked_view_writes: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -305,9 +277,6 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
-            view_index: std::collections::HashMap::new(),
-            marking: false,
-            unmarked_view_writes: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -346,15 +315,6 @@ impl Shader {
         let f = self
             .m
             .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        // Stores and atomics (bufferStore, textureStore, rawBufferStore,
-        // atomicBinOp, atomicCompareExchange) through a view whose writes
-        // are marked, emitted without their mark.
-        if !self.marking
-            && matches!(opcode, 67 | 69 | 78 | 79 | 140)
-            && args.first().is_some_and(|h| self.view_index.contains_key(h))
-        {
-            self.unmarked_view_writes = true;
-        }
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
@@ -544,12 +504,7 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        let h = self.annotate(block, h, props.0, props.1);
-        // Unordered typed, raw and structured buffers (kinds 10-12).
-        if !sampler && props.0 & 0x1000 != 0 && (10..=12).contains(&(props.0 & 0xFF)) {
-            self.view_index.insert(h, index);
-        }
-        h
+        self.annotate(block, h, props.0, props.1)
     }
 
     /// The finished container.

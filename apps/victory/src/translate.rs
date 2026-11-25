@@ -662,9 +662,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    // As a run translates: with write marks unless VICTORY_MARKED_PAGES=0.
-                    let run = || emit::emit(container, &p, &program, &s, &i, &r);
-                    let emitted = if emit::marked_pages() { emit::with_view_marks(run) } else { run() };
+                    let emitted = emit::emit(container, &p, &program, &s, &i, &r);
                     // The form a wave64 program got on a host of 32-lane waves, and whether
                     // that form computes what the console does.
                     if let (Some(form), Ok(_)) = (emit::take_wave_form(), &emitted) {

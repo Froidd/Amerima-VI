@@ -37,18 +37,6 @@ mod limit;
 
 type Why = &'static str;
 
-/// Where a write through a buffer view starts, for its marks
-/// ([`Lower::mark_view_write`]).
-#[derive(Clone, Copy)]
-enum WriteAt {
-    /// At this byte of the view.
-    Byte(V),
-    /// Element `.0` of `.1` bytes, byte `.2` of it.
-    Row(V, u32, V),
-    /// Element `.0` of a typed view (its size is the view's).
-    Element(V),
-}
-
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -106,9 +94,6 @@ enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
     Fail(ShaderError),
-    /// With write marks, a store or atomic through a heap buffer view went out
-    /// without its mark: redo without marks ([`with_view_marks`]).
-    Unmarked,
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -125,34 +110,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
-            Err(Stop::Unmarked) => {
-                // The host then compares every byte the program's views may
-                // write, as for a program translated without marks.
-                let was = VIEW_MARKS.replace(false);
-                let r = lower(parts);
-                VIEW_MARKS.set(was);
-                return r;
-            }
         }
     }
-}
-
-thread_local! {
-    /// Whether writes through heap buffer views mark their pages
-    /// ([`with_view_marks`]).
-    static VIEW_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `translate` with write marks (`emit`, "Write marks"): every store or
-/// atomic through an unordered buffer view of the view heap also sets the bits
-/// of the 64 KiB title pages it writes in the bitmap `SLOT_VIEW_WRITES`, so
-/// the host compares only those pages after the submission. A program with a
-/// write the lowering cannot mark is translated without marks.
-pub fn with_view_marks<R>(translate: impl FnOnce() -> R) -> R {
-    let was = VIEW_MARKS.replace(true);
-    let r = translate();
-    VIEW_MARKS.set(was);
-    r
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -2650,9 +2609,6 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
-        if self.s.unmarked_view_writes && VIEW_MARKS.get() {
-            return Err(Stop::Unmarked);
-        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3249,9 +3205,6 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
-        // Title memory by address: its copies' writes are declared whole by
-        // the host, not marked.
-        self.s.view_index.remove(&h);
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4511,92 +4464,6 @@ impl<'a> Lower<'a> {
                 phi
             })
             .collect()
-    }
-
-    /// Write marks (`emit`, "Write marks"): marks the 64 KiB title pages that a
-    /// write of `bytes` bytes at `at` in the unordered buffer view `h` touches,
-    /// in the lanes the current block runs: the bits of its first and last
-    /// byte in the bitmap `SLOT_VIEW_WRITES`, each set by an atomic only where
-    /// a load finds it clear (most writes find their page marked). Nothing
-    /// for a handle that is no heap buffer view, or without
-    /// [`with_view_marks`]. Emit the write itself with `self.s.marking` set.
-    fn mark_view_write(&mut self, h: V, at: WriteAt, bytes: u32) {
-        use super::shader::{SLOT_STRIDES_COUNT, SLOT_VIEW_MARKS, SLOT_VIEW_WRITES, VIEW_MARK_NONE, VIEW_WRITE_BITS};
-        if !VIEW_MARKS.get() {
-            return;
-        }
-        let Some(&index) = self.s.view_index.get(&h) else {
-            return;
-        };
-        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let iu = self.s.m.undef(i32t);
-        let (mask, align) = (self.s.m.i8(1), k(self, 4));
-        let dword = |l: &mut Self, h: V, at: V| {
-            let r = l.s.op(l.cur, "rawBufferLoad.f32", Attr::ReadOnly, l.s.t.res_ret, 139, &[h, at, iu, mask, align]);
-            let f = l.s.m.extract(l.cur, r, 0);
-            l.as_int(f)
-        };
-        // Inside the table whatever the slot: a root view has no bounds.
-        let last = k(self, SLOT_STRIDES_COUNT - 1);
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        self.s.m.tag(slot, Tag::Clamp);
-        let table = self.s.root_srv_handle(SLOT_VIEW_MARKS);
-        let (eight, four, k16) = (k(self, 8), k(self, 4), k(self, 16));
-        let entry = self.s.m.bin(c, Bin::Mul, slot, eight);
-        let base = dword(self, table, entry);
-        let entry = self.s.m.bin(c, Bin::Add, entry, four);
-        let second = dword(self, table, entry);
-        let low = k(self, 0xFFFF);
-        let phase = self.s.m.bin(c, Bin::And, second, low);
-        let x = match at {
-            WriteAt::Byte(x) => x,
-            WriteAt::Row(index, stride, off) => {
-                let stride = k(self, stride);
-                let row = self.s.m.bin(c, Bin::Mul, index, stride);
-                self.s.m.bin(c, Bin::Add, row, off)
-            }
-            WriteAt::Element(e) => {
-                let size = self.s.m.bin(c, Bin::LShr, second, k16);
-                self.s.m.bin(c, Bin::Mul, e, size)
-            }
-        };
-        let none = k(self, VIEW_MARK_NONE);
-        let valid = self.s.m.cmp(c, pred::NE, base, none);
-        let first = self.s.m.bin(c, Bin::Add, phase, x);
-        let span = k(self, bytes.max(1) - 1);
-        let end = self.s.m.bin(c, Bin::Add, first, span);
-        let cap = k(self, VIEW_WRITE_BITS - 1);
-        let mut bits = Vec::new();
-        for byte in [first, end] {
-            let page = self.s.m.bin(c, Bin::LShr, byte, k16);
-            let n = self.s.m.bin(c, Bin::Add, base, page);
-            let over = self.s.m.cmp(c, pred::IUGT, n, cap);
-            bits.push(self.s.m.select(c, over, cap, n));
-        }
-        let bitmap = self.s.root_uav_handle(SLOT_VIEW_WRITES);
-        let outer = self.begin_guarded(Some(valid));
-        for (i, &n) in bits.iter().enumerate() {
-            let c = self.cur;
-            let (k5, k2, k31, one, zero) = (k(self, 5), k(self, 2), k(self, 31), k(self, 1), k(self, 0));
-            let word = self.s.m.bin(c, Bin::LShr, n, k5);
-            let word = self.s.m.bin(c, Bin::Shl, word, k2);
-            let bit = self.s.m.bin(c, Bin::And, n, k31);
-            let bit = self.s.m.bin(c, Bin::Shl, one, bit);
-            let old = dword(self, bitmap, word);
-            let set = self.s.m.bin(c, Bin::And, old, bit);
-            let mut clear = self.s.m.cmp(c, pred::EQ, set, zero);
-            if i == 1 {
-                let other = self.s.m.cmp(c, pred::NE, n, bits[0]);
-                clear = self.s.m.bin(c, Bin::And, clear, other);
-            }
-            let inner = self.begin_guarded(Some(clear));
-            // Operation 2 is OR.
-            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[bitmap, k2, word, iu, iu, bit]);
-            self.end_guarded(inner, &[]);
-        }
-        self.end_guarded(outer, &[]);
     }
 
     /// Code that depends on the lane layout: wave operations, and in compute
@@ -10936,7 +10803,6 @@ impl<'a> Lower<'a> {
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
             let at = self.begin_guarded(guard);
-            self.s.marking = true;
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -10951,19 +10817,17 @@ impl<'a> Lower<'a> {
                 }
                 self.end_guarded(second, &[]);
             }
-            self.s.marking = false;
-            self.mark_view_write(h, WriteAt::Byte(aligned), if bits == 16 { 8 } else { 4 });
             self.end_guarded(at, &[]);
             return Ok(());
         }
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords, write) = match index {
+            let (h, coords) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu], WriteAt::Byte(byte))
+                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -10971,9 +10835,9 @@ impl<'a> Lower<'a> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu], WriteAt::Row(index, stride, off))
+                    (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu], WriteAt::Byte(off)),
+                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -10985,7 +10849,6 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(guard);
             let i32t = self.s.t.i32;
-            self.s.marking = true;
             let r = if op == u32::MAX {
                 // cmpswap: data is (new, compare).
                 let mut args = vec![h];
@@ -11006,8 +10869,6 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };
-            self.s.marking = false;
-            self.mark_view_write(h, write, 4);
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
@@ -11037,9 +10898,6 @@ impl<'a> Lower<'a> {
                 vals = wide;
             }
             let mut args = Vec::new();
-            // Where the write starts in the view, and the bytes it may cover
-            // (for its marks).
-            let (write, bytes);
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
@@ -11047,10 +10905,7 @@ impl<'a> Lower<'a> {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                let element = index.unwrap_or(self.s.m.i32(0));
-                // An element is 16 bytes at most.
-                (write, bytes) = (WriteAt::Element(element), 16);
-                args.extend([element, iu]);
+                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
@@ -11062,7 +10917,6 @@ impl<'a> Lower<'a> {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([byte, iu]);
-                        write = WriteAt::Byte(byte);
                     }
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
@@ -11071,15 +10925,12 @@ impl<'a> Lower<'a> {
                         }
                         args.push(self.handle(site, src, false, (12 | u, stride))?);
                         args.extend([index, off]);
-                        write = WriteAt::Row(index, stride, off);
                     }
                     None => {
                         args.push(self.handle(site, src, false, (11 | u, 0))?);
                         args.extend([off, iu]);
-                        write = WriteAt::Byte(off);
                     }
                 }
-                bytes = 4 * count;
                 args.extend(&vals);
                 args.resize(3 + 4, iu);
                 (140, "rawBufferStore.i32")
@@ -11090,10 +10941,7 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            self.s.marking = true;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
-            self.s.marking = false;
-            self.mark_view_write(args[0], write, bytes);
             self.end_guarded(at, &[]);
             return Ok(());
         }
