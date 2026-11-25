@@ -4925,8 +4925,9 @@ impl<'a> Lower<'a> {
                 };
                 self.write(inst, Reg::V(reg), x, guard);
             } else {
-                // Clear, then set: two atomics, so lanes writing other
-                // bytes of the dword keep theirs.
+                // The part replaces its bits of the dword in one exchange
+                // (`lds::Exchanged::Part`), or clear, then set: two
+                // atomics, so lanes writing other bytes keep theirs.
                 let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
                 if name != base {
                     // The data's high half.
@@ -4940,8 +4941,12 @@ impl<'a> Lower<'a> {
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
                 let at = self.begin_guarded(guard);
-                self.s.m.atomic(self.cur, Rmw::And, p, keep);
-                self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                if lds::part_exchange() {
+                    self.lds_exchanged(p, x, lds::Exchanged::Part { keep });
+                } else {
+                    self.s.m.atomic(self.cur, Rmw::And, p, keep);
+                    self.s.m.atomic(self.cur, Rmw::Or, p, x);
+                }
                 self.end_guarded(at, &[]);
             }
             return Ok(());

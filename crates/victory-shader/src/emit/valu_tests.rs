@@ -1570,6 +1570,33 @@ fn ds_min_max_f32_are_atomic_across_waves() {
     }
 }
 
+/// `ds_write_b8` from 64 threads into one LDS dword: thread t writes byte
+/// t & 3 with the value 1 << ((t >> 2) & 7), so the lanes of each byte write
+/// different single bits in the same instruction. As on the console one
+/// lane's value stands in each byte (a single bit); a clear and a set as two
+/// atomics OR them together (0xFF). After fxceless/victory-fork#913.
+#[test]
+fn ds_write_b8_leaves_one_lanes_byte_where_lanes_write_the_same_byte() {
+    const DS_WRITE_B8: u8 = 0x1E;
+    let mut body = vec![vop1(0x001, 5, 0x80)]; // v_mov_b32 v5, 0
+    body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1
+    body.push(S_BARRIER);
+    body.push(vop2(0x16, 6, 0x82, 0)); // v_lshrrev_b32 v6, 2, v0
+    body.push(vop2(0x1B, 6, 0x87, 6)); // v_and_b32 v6, 7, v6
+    body.push(vop1(0x001, 8, 0x81)); // v_mov_b32 v8, 1
+    body.push(vop2(0x1A, 7, vgpr(6), 8)); // v_lshlrev_b32 v7, v6, v8
+    body.push(vop2(0x1B, 9, 0x83, 0)); // v_and_b32 v9, 3, v0
+    body.extend(ds(DS_WRITE_B8, 0, 9, 7)); // byte LDS[v9] = v7
+    body.push(S_BARRIER);
+    body.extend(ds(DS_READ_B32, 0, 5, 0));
+    let shader = build_cs(&body, 64, 512);
+    run_cases(&shader, &[[0xA5A5_A5A5, 0, 0, 0]], |backend, _, _, got| {
+        for (b, byte) in got.to_le_bytes().into_iter().enumerate() {
+            assert!(byte.is_power_of_two(), "{backend}: byte {b} of {got:#010x} is no single lane's value");
+        }
+    });
+}
+
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6
