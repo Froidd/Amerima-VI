@@ -288,6 +288,26 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// `s_pack_ll_b32_b16`, `_lh_` and `_hh_` against RDNA2's definitions: D = {S1's half,
+/// S0's half}, low (`l`) or high (`h`) halves as named, S0's in bits 0-15 (they were
+/// refused; after fxceless/victory-fork#799).
+#[test]
+fn s_pack_b32_b16_packs_the_halves_it_names() {
+    let cases = [[0x1234_5678u32, 0x9ABC_DEF0, 0, 0], [0xFFFF_0001, 0x0002_FFFF, 0, 0]];
+    for (name, op, want) in [
+        ("s_pack_ll_b32_b16", 0x32u8, (|a: u32, b: u32| b << 16 | a & 0xFFFF) as fn(u32, u32) -> u32),
+        ("s_pack_lh_b32_b16", 0x33, |a, b| b & 0xFFFF_0000 | a & 0xFFFF),
+        ("s_pack_hh_b32_b16", 0x34, |a, b| b & 0xFFFF_0000 | a >> 16),
+    ] {
+        // s12 = op(s0, s1); v0 = s12
+        let shader = build_valu_cs(&[sop2(op, 12, 0, 1), vop1(0x001, 0, sgpr(12))]);
+        run_cases(&shader, &cases, |backend, _, inp, got| {
+            let w = want(inp[0], inp[1]);
+            assert_eq!(got, w, "{backend}: {name}({:#x}, {:#x}) = {got:#x}, want {w:#x}", inp[0], inp[1]);
+        });
+    }
+}
+
 #[test]
 fn packed_add_selects_halves_of_inline_constants() {
     // Add the inline constant 1/(2*pi) to v1 (zero) to read back its two halves.
