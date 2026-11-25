@@ -4027,15 +4027,24 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
+        self.s.m.exchanged_read(lo);
+        self.s.m.exchanged_read(hi);
         // the slots are written again only after every thread read them
         self.group_sync(at);
         (lo, hi)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// block): a group of several console waves has a pair for each. A group of one console
+    /// wave has one pair, at a constant every thread knows alike (which the proof that every
+    /// thread reaches the barriers alike, `bitcode::converge`, can see).
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
+            return v;
+        }
+        if self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64) {
+            let v = self.s.m.i32(slot);
+            self.pair = Some(v);
             return v;
         }
         let e = self.s.entry;
@@ -7882,6 +7891,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
+                    self.s.m.exchanged_read(r);
                     self.group_sync(c2);
                     return int(self, r);
                 }
@@ -11302,6 +11312,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
+        self.s.m.limit_exit(a);
         self.abort = Some(a);
         a
     }
