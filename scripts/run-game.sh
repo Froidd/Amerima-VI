@@ -15,6 +15,7 @@
 #                      button: unset, Enter is pressed at 12, 20, 30 and 45 s,
 #                      so a run nobody watches gets past it. Set it empty to
 #                      press nothing.
+#   VICTORY_RUN_ARGS   more options for `victory run` (e.g. `--console series-s`)
 #   any other VICTORY_* variable passes through to the run
 #
 # The log is <runs dir>/<run name>.txt (colour codes stripped); the last
@@ -94,7 +95,7 @@ trap '[ -n "$pid" ] && taskkill //F //T //PID "$pid" >/dev/null 2>&1; rm -rf "$l
 rm -f "$ticket"
 export VICTORY_GAME_DIR
 export VICTORY_KEYS="${VICTORY_KEYS-12:Enter,20:Enter,30:Enter,45:Enter}"
-"$exe" run "$VICTORY_GAME_DIR/${VICTORY_GAME_EXE:-game_scarlett_master.exe}" --execute \
+"$exe" run "$VICTORY_GAME_DIR/${VICTORY_GAME_EXE:-game_scarlett_master.exe}" --execute ${VICTORY_RUN_ARGS-} \
     > "$runs/$name.raw" 2>&1 &
 title=$!
 pid=$(cat /proc/$title/winpid)
