@@ -85,12 +85,12 @@ pub(crate) enum Bin {
     Xor = 12,
 }
 
-/// `atomicrmw` operations.
+/// `atomicrmw` operations, those DXC emits for group-shared memory (not
+/// LLVM's sub, 2, or nand, 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    Sub = 2,
     And = 3,
     Or = 5,
     Xor = 6,
