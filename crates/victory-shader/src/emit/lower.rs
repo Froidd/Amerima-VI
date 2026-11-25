@@ -2011,7 +2011,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
-            limit_at: limit::moved_limits(p, x.st),
+            // (compute only: a pixel held at the limit is still discarded)
+            limit_at: if x.native.stage == HwStage::Cs { limit::moved_limits(p, x.st) } else { HashMap::new() },
         }
     }
 

@@ -7,7 +7,8 @@
 //! a thread that never came (the barrier proof, `bitcode::converge`, refuses such a module:
 //! the five wave sums of doubles of 2026-11-25 among them). Where the loop has one exit, in a
 //! block every round passes, the limit is tested there instead: the thread held at the limit
-//! leaves by that exit, as a branch-closed loop's does, and goes on to what follows.
+//! leaves by that exit, as a branch-closed loop's does, and goes on to what follows. Compute
+//! programs only: a pixel held at the limit is still discarded.
 
 use std::collections::HashMap;
 
