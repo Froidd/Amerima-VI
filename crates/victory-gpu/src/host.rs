@@ -2055,9 +2055,11 @@ fn phases_line(frames: f64) {
         [0, 1, 2, 3, 4].map(|i| crate::watch::GUARD_PARTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "guards of view memory per frame: {calls:.0} ranges looked at, {clean:.0} of them all clean, {:.1} ms looking, {:.1} ms \
-         guarding again; {skipped:.0} askings of the kernel left out for view memory",
+         guarding again; {skipped:.0} askings of the kernel left out for view memory; {} writes of ours into title memory \
+         refused by a guard set again meanwhile and made again under the guards' lock, since the start",
         looking / 1e3,
-        protecting / 1e3
+        protecting / 1e3,
+        crate::watch::OPENED_AGAIN.load(Ordering::Relaxed)
     );
     tracing::info!(
         "inside submissions per frame, ms: waited for: {}; sent ahead: {}; the steps by kind: copies and refreshes {copies:.1}, \
@@ -5867,8 +5869,9 @@ fn direct_writes() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written.
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let direct = direct_writes();
@@ -5893,7 +5896,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
-                write(at, n);
+                all &= write(at, n);
             });
         }
     });

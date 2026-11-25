@@ -1464,9 +1464,11 @@ fn put_back(at: usize, merged: &[u8], read: &[u8]) -> usize {
     };
     let end = runs.last().map_or(first, |r| r.0 + r.1);
     crate::watch::opened(at + first, end - first, || {
+        let mut all = true;
         for &(r, n) in &runs {
-            crate::host::write_mapped((at + r) as *mut u8, merged[r..].as_ptr(), n);
+            all &= crate::host::write_mapped((at + r) as *mut u8, merged[r..].as_ptr(), n);
         }
+        all
     });
     runs.iter().map(|r| r.1).sum()
 }

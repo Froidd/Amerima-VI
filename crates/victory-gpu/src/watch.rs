@@ -713,9 +713,11 @@ pub fn writing(at: usize, len: usize) {
 
 /// Runs `write`, a write of ours into title memory `[at, at + len)` through
 /// the kernel (what shaders wrote, put back; a title buffer copy done at
-/// submission), with the range's guarded blocks opened first and the
-/// guards' lock held until it is done, so that no refresh on another thread
-/// guards a block again in between.
+/// submission) that says whether it wrote every byte, with the range's
+/// guarded blocks opened first. If it did not, the blocks are opened again
+/// and it runs again with the guards' lock held until it is done, so that
+/// no refresh on another thread guards a block again in between. Whether
+/// it wrote every byte in the end.
 ///
 /// [`writing`] and the write one after the other left that gap. With the
 /// copy-back on a thread of its own (`crate::host::relay`), beside the
@@ -723,16 +725,26 @@ pub fn writing(at: usize, len: usize) {
 /// title's threads that refresh textures), a block guarded again before the
 /// write made the kernel refuse it, silently (`crate::host::write_mapped`
 /// leaves out what it cannot write): what the shaders wrote was lost
-/// (fxceless/victory-fork#690 describes the same gap).
-pub(crate) fn opened<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> R {
-    let done = {
+/// (fxceless/victory-fork#690 describes the same gap). The lock is not held
+/// through every write: the title's threads that write a guarded block wait
+/// for it in our handler (run speed-cpu-m7-norelay, with it held: copying
+/// back 37 to 50 ms a frame, the room's frame 327 to 374 ms).
+pub(crate) fn opened(at: usize, len: usize, write: impl Fn() -> bool) -> bool {
+    open(&mut guards(), at, at.saturating_add(len));
+    let mut done = write();
+    if !done {
+        OPENED_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut g = guards();
         open(&mut g, at, at.saturating_add(len));
-        write()
-    };
+        done = write();
+    }
     crate::descriptor::host::remapped(at, len);
     done
 }
+
+/// Writes of ours ([`opened`]) that did not get through the first time
+/// and ran again with the guards' lock held, since the start.
+pub(crate) static OPENED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Held shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.
