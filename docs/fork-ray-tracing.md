@@ -512,6 +512,41 @@ the title's `DestAccelerationStructureData` is what they walk.
    apex-point data); the wrapper's log says which results the title asks
    for (postbuild types) but not what else its CPU reads.
 
+**What run `rt2-1` showed** (2026-11-25, branch with main d88db25:
+builder on and quarantined, the dispatch flag, the wrapper, the overlay;
+420 s planned, the title stopped after 78 s):
+
+- The title stopped in the **first world frame** (frame 1136, 30 s long:
+  the 53 builder pipelines made in it, 11 s, on a new executable's cold
+  host pipeline library; then every page of 124,698 views given its
+  entry; then the builder's first submission), on the **known worker-thread
+  write to 0 at title+0x23cf683** (entry title+0x2215eca), the stop of
+  `rtl-a1` and `rtl-c1` after a long first frame. Not the reads of -1 of
+  `rtl-c2`, which a quarantined run cannot show (the builder's stores
+  never reach title memory), and not the dispatch flag: **no `DispatchX`
+  was called at all** before the stop ("DispatchX by flags" logged
+  nothing), so the builder's first build (bottom levels only) used plain
+  dispatches. Whether the flag removes the -1 reads is still open: it
+  needs an unquarantined run that gets past the first world frame.
+- No trace ran on what the builder made (the frame never ended): nothing
+  about traced light or nodes read.
+- What the wrapper logged: one builder, made at start-up
+  (`Set64BitMortonCodes` toggled around each prebuild of a top level).
+  Prebuild information: bottom levels of 2 and 12 triangles in the menus
+  (1-3 KB results, 17 KB scratch); top levels of 64, 256, 3,072 and
+  32,768 instances (32,768 with fast trace: 12.0 MB result and 3.7 MB
+  scratch; without: 8.9 MB and 2.8 MB; 3,072: 0.84 MB). In the first
+  world frame one `BuildRaytracingAccelerationStructureBatched2X` of 16
+  bottom levels (2 to 1,100 triangles each, one or two geometries,
+  indexed; vertices R32G32_FLOAT (DXGI 16) or, with a transform,
+  R32G32B32_FLOAT (6); flags allow-compaction with fast build, or
+  allow-update with fast trace), **each asking for its compacted size**
+  (postbuild type 0, to 8-byte slots one after the other): the title's
+  CPU or GPU reads those sizes back, so a builder of ours must write them,
+  and quarantine withholds them. No stream records, no copy, **no
+  rehydration** by then; whether the shipped static structures are
+  rehydrated or rebuilt is still unknown.
+
 
 - `crates/victory-shader/src/marks.rs`: how `translate --list` finds the
   programs of the chain.
