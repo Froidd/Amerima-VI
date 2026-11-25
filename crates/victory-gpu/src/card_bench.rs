@@ -1,0 +1,196 @@
+//! What our own passes over the copies in the card's memory cost on the
+//! card, timed alone on the host adapter, with no title (ignored by
+//! default; `cargo test -p victory-gpu --release --lib card_bench --
+//! --ignored --nocapture`). A run of the title splits the card's busy time
+//! per submission (`crate::submits`: copies up and their rehash, the
+//! title's lists, the compare after them); these say what each part of
+//! ours costs and what a change to it buys, without a run.
+//!
+//! The shapes are the opening's (speed-card-r4-cnt, 5k shots, a frame):
+//! some 500 ranges sent up to the card's copies (130-240 MB), each copy's
+//! pieces hashed again after its ranges, and some 17,000 pieces compared
+//! after the lists in a few hundred passes.
+
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::s;
+
+use crate::host::{host, transition};
+
+/// The compare as it was before it hashed a piece with a group: one thread
+/// walks a piece's 4,096 16-byte blocks alone.
+const ONE_THREAD: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first; uint skew; uint size; uint pieces; uint out_at; uint compare;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= pieces) return;
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+    [loop]
+    for (uint at = lo; at < hi; at += 16u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    if (compare != 0u) {
+        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+    } else {
+        hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+struct Pass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+fn compile(device: &ID3D12Device, source: &str) -> Pass {
+    let mut code: Option<ID3DBlob> = None;
+    // SAFETY: the source and names outlive the call; the blob's own bytes.
+    unsafe {
+        D3DCompile(source.as_ptr().cast(), source.len(), s!("bench"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)
+            .expect("the pass compiles");
+        let code = code.expect("compiled code");
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).expect("root signature");
+        let pso = device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            })
+            .expect("pipeline");
+        Pass { root, pso }
+    }
+}
+
+/// Milliseconds a list recorded by `record` takes, run and waited for,
+/// the best of five (the first run warms the pipeline up).
+fn timed(record: impl Fn(&crate::host::HostList)) -> f64 {
+    let host = host().expect("a host adapter");
+    let list = host.new_list().expect("a host list");
+    let mut best = f64::MAX;
+    for _ in 0..6 {
+        record(&list);
+        list.close();
+        let started = std::time::Instant::now();
+        host.execute(&[&list]);
+        best = best.min(started.elapsed().as_secs_f64() * 1e3);
+        list.reset();
+    }
+    best
+}
+
+/// The rehash and the compare, one thread a piece against a group a
+/// piece: one pass over 1,024 pieces (64 MiB), and 500 passes of 2 pieces
+/// (as after 500 ranges sent up, each a pass of its own).
+#[test]
+#[ignore = "a measurement on the host adapter: run with --ignored --nocapture"]
+fn card_bench_hash_passes() {
+    let Some(host) = host() else {
+        return;
+    };
+    const PIECES: u32 = 1024;
+    let size = u64::from(PIECES) << 16;
+    let (Some(now), Some(hashes), Some(differs)) =
+        (host.uav_buffer(size), host.uav_buffer(16 * u64::from(PIECES)), host.uav_buffer(4 * u64::from(PIECES)))
+    else {
+        return;
+    };
+    let one = compile(&host.device, ONE_THREAD);
+    let group = compile(&host.device, crate::host::CARD_COMPARE);
+    // SAFETY: live buffers.
+    let (now, hashes, differs) =
+        unsafe { (now.GetGPUVirtualAddress(), hashes.GetGPUVirtualAddress(), differs.GetGPUVirtualAddress()) };
+    for (name, pass, by_group) in [("one thread a piece", &one, false), ("a group a piece", &group, true)] {
+        for (passes, pieces) in [(1u32, PIECES), (500, 2)] {
+            let ms = timed(|list| {
+                // SAFETY: an open list; the pass's own root signature and
+                // pipeline; live buffers that hold every piece named.
+                unsafe {
+                    list.list.SetComputeRootSignature(&pass.root);
+                    list.list.SetPipelineState(&pass.pso);
+                    list.list.SetComputeRootShaderResourceView(1, now);
+                    list.list.SetComputeRootUnorderedAccessView(2, hashes);
+                    list.list.SetComputeRootUnorderedAccessView(3, differs);
+                    for k in 0..passes {
+                        let constants = [(k * pieces) % PIECES, 0, size as u32, pieces, 0, 1];
+                        if by_group {
+                            crate::host::card_compare_dispatch(&list.list, constants);
+                        } else {
+                            list.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.list.Dispatch(pieces.div_ceil(64), 1, 1);
+                        }
+                    }
+                }
+            });
+            println!("hash, {name}: {passes} passes of {pieces} pieces: {ms:.2} ms");
+        }
+    }
+}
+
+/// Copies up to a buffer in the card's memory from one in the PC's: 500
+/// ranges of 256 KiB (125 MB, about a frame's), with a barrier to a shader
+/// read after each copy's ranges, as `Host::card_before` recorded them,
+/// against one barrier after all of them.
+#[test]
+#[ignore = "a measurement on the host adapter: run with --ignored --nocapture"]
+fn card_bench_copies_up() {
+    let Some(host) = host() else {
+        return;
+    };
+    const RANGES: u64 = 500;
+    const RANGE: u64 = 256 << 10;
+    // Ten copies of 50 ranges each, as ten title buffers.
+    const COPIES: u64 = 10;
+    let size = RANGES / COPIES * RANGE;
+    let mut cards = Vec::new();
+    let mut stagings = Vec::new();
+    for _ in 0..COPIES {
+        let (Some(card), Some((staging, _))) = (host.uav_buffer(size), host.shared_buffer(size)) else {
+            return;
+        };
+        cards.push(card);
+        stagings.push(staging);
+    }
+    let copy = D3D12_RESOURCE_STATE_COPY_DEST;
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for each in [true, false] {
+        let ms = timed(|list| {
+            let mut moved = Vec::new();
+            // SAFETY: an open list; live buffers; the ranges lie in them;
+            // each card buffer is common, promoted to a copy destination,
+            // and moved to a shader read once.
+            unsafe {
+                for (card, staging) in cards.iter().zip(&stagings) {
+                    for r in 0..RANGES / COPIES {
+                        list.list.CopyBufferRegion(card, r * RANGE, staging, r * RANGE, RANGE);
+                    }
+                    if each {
+                        list.list.ResourceBarrier(&[transition(card, copy, read)]);
+                    } else {
+                        moved.push(transition(card, copy, read));
+                    }
+                }
+                if !each {
+                    list.list.ResourceBarrier(&moved);
+                }
+            }
+        });
+        let how = if each { "a barrier after each copy's ranges" } else { "one barrier after all" };
+        println!("copies up, {RANGES} ranges of {} KiB, {how}: {ms:.2} ms", RANGE >> 10);
+    }
+}
