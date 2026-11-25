@@ -462,9 +462,28 @@ pub fn emit(
             ("without early-outs", form(ir::without_early_outs(p, &dead))),
             ("without skips", form(ir::without_skips(p, false, &dead))),
         ];
+        // The forms below put group barriers where the program as written had none to meet
+        // at (code walked with EXEC clear, exchanges and LDS meetings in blocks only every
+        // lane runs there): kept only where every thread of the group is proved to reach each
+        // of them alike ([`bitcode::converge`]), unless `VICTORY_WAVE_WIDE=1` (the unproved
+        // forms, as before 2026-11-25).
+        let proof_on = std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "1");
+        let proved = |what: &str, r: Result<(HostShader, Option<u32>), ShaderError>| {
+            let alike = bitcode::converge::take();
+            match alike {
+                Some(Err(no)) if proof_on && matches!(r, Ok((_, Some(32)))) => {
+                    if why {
+                        eprintln!("WAVE64-RETRY {what}: barriers not proved: {no}");
+                    }
+                    Err(ShaderError::Unsupported { offset: 0, what: "group barriers not proved to be reached alike" })
+                }
+                _ => r,
+            }
+        };
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                bitcode::converge::ask();
+                let again = proved(name, emit_program(c, native, p, st, io, res));
                 report(name, &again);
                 if done(&again) {
                     return won(name, None, again);
@@ -514,7 +533,8 @@ pub fn emit(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 if let Some((p, st, io, res)) = deep() {
-                    let again = emit_program(c, native, p, st, io, res);
+                    bitcode::converge::ask();
+                    let again = proved("without skips, scalars followed", emit_program(c, native, p, st, io, res));
                     report("without skips, scalars followed", &again);
                     if done(&again) {
                         return won("without skips, scalars followed", None, again);
