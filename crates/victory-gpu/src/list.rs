@@ -675,7 +675,17 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
+    // An aliasing or UAV barrier names host resources the list must keep
+    // until it is reset: the title may release them before the list runs,
+    // and the host copy then went with them (a use after free on the card;
+    // upstream VIctory pull request #2298 by denkencar-sketch). Transitions
+    // keep theirs through `HostList::transition`.
+    let host = |r: This| {
+        crate::resource::host_resource(r).map(|h| {
+            list.keep(h);
+            h.as_raw().cast_const().cast()
+        })
+    };
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -2482,5 +2492,56 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// A UAV or aliasing barrier names host resources the list keeps until
+    /// it is reset: the title may release them before the list runs.
+    #[test]
+    fn uav_and_aliasing_barriers_keep_their_resources() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let (null, iid) = (std::ptr::null(), ID3D12Resource::IID);
+        let mut texture = null;
+        assert_eq!(
+            crate::resource::create_committed(
+                null,
+                std::ptr::from_ref(&heap).cast(),
+                0,
+                std::ptr::from_ref(&desc).cast(),
+                0x8, // unordered access
+                null.cast(),
+                std::ptr::from_ref(&iid).cast(),
+                &mut texture,
+            ),
+            S_OK
+        );
+        let list = host.new_list().unwrap();
+        for kind in [1, 2] {
+            let before = list.kept_count();
+            let barrier = Barrier { kind, flags: 0, first: texture, second: 0, last: 0 };
+            assert!(host_barrier(&list, &barrier).is_some());
+            assert_eq!(list.kept_count(), before + 1, "kind {kind}");
+        }
+        list.close();
+        slot::<extern "system" fn(This) -> u32>(texture, 0x10)(texture);
     }
 }
