@@ -35,6 +35,15 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// a texture). With it the shader takes the view's sizes from a handle of that
 /// kind, as it does for a descriptor whose use tells the kind.
 pub const SLOT_KINDS: u8 = 252;
+/// The root SRV `t<SLOT_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader that takes
+/// the address of a buffer view it picks from the view heap by an index it
+/// computes, to walk the memory there as title memory by address (the title's
+/// trace programs that find their ray-tracing structure this way): a raw buffer of
+/// 2 x [`SLOT_STRIDES_COUNT`] dwords the host keeps, dwords `2i` and `2i + 1` the
+/// low 32 bits and the bits from 32 up of the title address of the buffer view at
+/// heap slot `i` (0: none, or not a buffer).
+pub const SLOT_ADDRESSES: u8 = 251;
+
 /// [`SLOT_KINDS`]: a view that is unordered access.
 pub const SLOT_KIND_UAV: u32 = 0x100;
 

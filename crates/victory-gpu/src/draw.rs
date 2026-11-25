@@ -973,11 +973,13 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_KINDS {
+                    let addresses = slot == victory_shader::emit::SLOT_ADDRESSES;
+                    if srv && (slot == victory_shader::emit::SLOT_KINDS || addresses) {
                         // Ours: the kinds of the view heap's texture views by
                         // slot, for a shader that reads a texture's size from
-                        // its descriptor where nothing tells it its kind.
-                        match self.heap_kinds(list) {
+                        // its descriptor where nothing tells it its kind; or
+                        // the addresses of its buffer views by slot.
+                        match self.heap_kinds(list, addresses) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap, and the list holds both.
                             Some(gpu) => unsafe {
@@ -988,7 +990,7 @@ impl State {
                                 }
                             },
                             None => {
-                                once!("a shader reads view kinds from a view heap that is not set")
+                                once!(addresses, "a shader reads view kinds or addresses from a view heap that is not set")
                             }
                         }
                         continue;
@@ -1293,18 +1295,22 @@ impl State {
     /// address of the heap's table of texture view kinds by slot
     /// (`victory_shader::emit::SLOT_KINDS`), held by `list`. The sizes
     /// themselves come from the slot's host view, so nothing else is made
-    /// ready for it.
-    fn heap_kinds(&self, list: &HostList) -> Option<u64> {
+    /// ready for it. With `addresses`, the same for the heap's table of
+    /// buffer view addresses by slot (`SLOT_ADDRESSES`), for a shader that
+    /// takes the address of a buffer view it picks from the heap: the memory
+    /// there it reaches as title memory by address (`crate::memory`).
+    fn heap_kinds(&self, list: &HostList, addresses: bool) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
-        let (gpu, buffer) = heap.host()?.kinds()?;
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5f;
-        if list.first_use(ONCE) {
+        let host = heap.host()?;
+        let (gpu, buffer) = if addresses { host.addresses()? } else { host.kinds()? };
+        // One key per list and table, as textures have: no title resource is there.
+        let once = if addresses { usize::MAX - 0x60 } else { usize::MAX - 0x5f };
+        if list.first_use(once) {
             // The list may outlive the title's heap object, which owns the table.
             list.keep(buffer);
         }

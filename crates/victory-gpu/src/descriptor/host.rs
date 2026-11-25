@@ -59,6 +59,12 @@ pub(crate) struct HostHeap {
     /// size from its descriptor where nothing tells them its kind: an upload
     /// buffer of `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     kinds: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps: the title address of the buffer view at each title slot
+    /// (`victory_shader::emit::SLOT_ADDRESSES`), for shaders that take the
+    /// address of a buffer view they pick by an index they compute: an
+    /// upload buffer of two dwords (low, then high) per slot, its GPU
+    /// address and its mapping.
+    addresses: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -667,10 +673,10 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let table = |what: &'static str| {
+        let table = |what: &'static str, dwords: u64| {
             (!sampler)
                 .then(|| {
-                    let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                    let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * dwords * 4;
                     let (buffer, data) = host.upload_buffer(bytes)?;
                     // SAFETY: the buffer's whole mapping; a live buffer.
                     let gpu = unsafe {
@@ -682,8 +688,9 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot");
-        let kinds = table("texture view kinds by view heap slot");
+        let strides = table("element strides by view heap slot", 1);
+        let kinds = table("texture view kinds by view heap slot", 1);
+        let addresses = table("buffer view addresses by view heap slot", 2);
         let h = HostHeap {
             heap,
             cpu,
@@ -698,6 +705,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             kinds,
+            addresses,
             buffers: Mutex::default(),
             changed: Mutex::default(),
             textures: Mutex::default(),
@@ -862,6 +870,12 @@ impl HostHeap {
     /// its buffer for a list to hold.
     pub(crate) fn kinds(&self) -> Option<(u64, &ID3D12Resource)> {
         self.kinds.as_ref().map(|s| (s.1, &s.0))
+    }
+
+    /// The GPU address of the table of buffer view addresses by title slot (view
+    /// heaps), and its buffer for a list to hold.
+    pub(crate) fn addresses(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.addresses.as_ref().map(|s| (s.1, &s.0))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1144,6 +1158,19 @@ impl HostHeap {
             let kind = view.map_or(0, view_kind);
             // SAFETY: as the stride above.
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(kind) };
+        }
+        if let Some((_, _, data)) = &self.addresses
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let address = view.map_or(0, slot_address);
+            // SAFETY: as the stride above, two dwords inside the mapping. (A
+            // shader reading the slot while it is rewritten may see one half
+            // new; the title does not rewrite a slot a running dispatch reads.)
+            unsafe {
+                let at = (*data as *mut u32).add(2 * index as usize);
+                at.write_volatile(address as u32);
+                at.add(1).write_volatile((address >> 32) as u32);
+            }
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -1494,6 +1521,14 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     }
+}
+
+/// The `SLOT_ADDRESSES` entry of a slot holding `view`
+/// (`victory_shader::emit::SLOT_ADDRESSES`): the title address the console's
+/// descriptor of a buffer view holds in dwords 0 and 1, where the view's first
+/// element is ([`buffer_range`]); 0 for a texture view and anything else.
+fn slot_address(view: &View) -> u64 {
+    buffer_range(view).map_or(0, |range| range.0)
 }
 
 /// The title memory a buffer shader or unordered access view reads: its
@@ -2368,6 +2403,23 @@ mod tests {
             view_kind(&View::Unordered(0, 0, Some([2, 5, 0, 0, 0, 0, 0, 0, 0, 0]))),
             7 | victory_shader::emit::SLOT_KIND_UAV
         );
+    }
+
+    /// The address table by slot holds where a buffer view's first element is (the
+    /// title's trace programs walk the memory there), and 0 for a texture view.
+    #[test]
+    fn a_buffer_views_slot_address_is_its_first_elements() {
+        // a placed buffer (resource kind 1) at 0xab_cdef_0000, a structured view of it
+        // from element 7, 16 bytes each
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[0, 1, 0x1688, 0, 7, 0, 100, 16, 0, 0]);
+        desc[10] = 0xcdef_0000;
+        desc[11] = 0xab;
+        let buffer = [1, 0, 0, 0, 0x10_0000, 0, 1, 0x1_0001, 0, 1, 0, 0, 0, 0];
+        assert_eq!(slot_address(&View::Placed(false, buffer, desc)), 0xab_cdef_0000 + 7 * 16);
+        // the same memory as a 2D texture: no address
+        let texture = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        assert_eq!(slot_address(&View::Placed(false, texture, desc)), 0);
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's

@@ -26,6 +26,7 @@ runs of this tree on 2026-11-24:
 | Light in shadow | missing: what the sun does not hit is black (most of the ground in the opening shots) |
 | Speed in the world | 1-4 fps (230-1,000 ms per frame); 1,000-3,400 draws per frame, about 50 dropped |
 | Shaders | offline (`VICTORY_HOST_WAVE=32`), 6 of the 19,108 containers the world asked for do not translate (72 before the P-1 and P-2 work, 11 before the wave sums of doubles on 2026-11-25); a world run on the merged tree has not been counted yet |
+| Shaders | offline (`VICTORY_HOST_WAVE=32`), 7 of the 19,108 containers the world asked for do not translate (72 before the P-1 and P-2 work, 11 before the view addresses by heap slot); a world run on the merged tree has not been counted yet |
 | Stability | no device removal in two runs of 7 to 8 minutes; longer runs not made |
 
 ### What this tree is
@@ -137,6 +138,7 @@ logs print for its program.
 | Frame time split | the `fps,` lines: preparing (copies, textures), GPU, copying back; draws and drops per frame |
 | Refused programs | `shader does not translate` lines (reason and program hash) |
 | Dropped work | `dropped N/frame without a host pipeline` lines, by program |
+| Ray-tracing programs | offline: the `marks:` lines of `translate --list` (the ray test and where its nodes are, a spilled user-data table, title memory by address; `victory_shader::marks`) |
 | Approximate wave64 programs | `dispatch of a wave64 program translated approximately` lines, once per program; the last one's `programs=` is how many the run dispatched. Offline: the `wave64` lines of `translate --list` (form per program, the approximate ones by what keeps them from an exact form) |
 | Per-pipeline GPU time | `VICTORY_GPU_TIMING=1`: ms per frame, command count and the longest command per pipeline |
 | Device removal | `VICTORY_D3D12_DRED=1` names the commands that ran; costly, keep it off otherwise |

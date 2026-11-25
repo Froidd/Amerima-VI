@@ -24,6 +24,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// The address of a buffer view picked from the heap, read as a number.
+#[path = "slot_address.rs"]
+mod slot_address;
 
 type Why = &'static str;
 
@@ -6027,6 +6030,12 @@ impl<'a> Lower<'a> {
                     words.push((2, records));
                 }
                 self.write_descriptor_words(inst, code, count, 0, &words);
+                return Ok(());
+            }
+            // The same address for a buffer view picked from the heap by a computed
+            // index: the host's table of view addresses by slot has it.
+            if let Some((lo, hi)) = self.slot_view_address(site)? {
+                self.write_descriptor_words(inst, code, count, 0, &[(0, lo), (1, hi)]);
                 return Ok(());
             }
             // A view picked from the heap that nothing here uses as a descriptor: the host's
