@@ -15,6 +15,10 @@
 #                      button: unset, Enter is pressed at 12, 20, 30 and 45 s,
 #                      so a run nobody watches gets past it. Set it empty to
 #                      press nothing.
+#   VICTORY_BEFORE     a shell command run once the lock is held, before the
+#                      title starts and outside its <seconds>: the build and
+#                      `victory precompile` of a measured run belong here, so
+#                      that they never run during another session's run.
 #   any other VICTORY_* variable passes through to the run
 #
 # The log is <runs dir>/<run name>.txt (colour codes stripped); the last
@@ -92,6 +96,9 @@ pid=
 # However the script ends, its title ends with it and the lock goes.
 trap '[ -n "$pid" ] && taskkill //F //T //PID "$pid" >/dev/null 2>&1; rm -rf "$lock"; rm -f "$ticket"' EXIT
 rm -f "$ticket"
+if [ -n "${VICTORY_BEFORE-}" ]; then
+    sh -c "$VICTORY_BEFORE" || { echo "VICTORY_BEFORE failed: no run"; exit 1; }
+fi
 export VICTORY_GAME_DIR
 export VICTORY_KEYS="${VICTORY_KEYS-12:Enter,20:Enter,30:Enter,45:Enter}"
 "$exe" run "$VICTORY_GAME_DIR/${VICTORY_GAME_EXE:-game_scarlett_master.exe}" --execute \
