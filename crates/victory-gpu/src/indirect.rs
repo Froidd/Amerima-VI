@@ -26,6 +26,10 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
+//! A draw record of 2^23 vertices or indices an instance or more runs
+//! empty and charges nothing (`most_draw`): no draw of the title's, and a
+//! window's records are charged once however often they are drawn.
+//!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
 //! groups per dimension and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
@@ -47,7 +51,8 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
+    // run is left empty and costs nothing. Bit 2: a draw record of
+    // MOST_DRAW vertices or indices an instance or more runs empty.
     uint has_count;
     uint count_offset;
 };
@@ -58,6 +63,9 @@ RWByteAddressBuffer dst_args : register(u0);
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The vertices or indices an instance from which a draw record runs empty
+// (with bit 2 of `has_count`).
+static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
 // Each group charges the budget once: the costs of its records go here,
@@ -99,6 +107,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint count = min(asked.x, 1u << 24);
         uint instances = min(asked.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
+        // A record that asks for MOST_DRAW vertices or indices an instance
+        // or more is no draw of the title's: it runs empty and charges
+        // nothing (see `most_draw`).
+        if ((has_count & 4u) != 0 && count >= MOST_DRAW) {
+            count = 0;
+            instances = 0;
+            cost = 0;
+        }
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = min(src_args.Load3(src_at), uint3(65535u, 65535u, 65535u));
@@ -433,7 +449,8 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let constants =
+        [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1) | (u32::from(most_draw()) << 2), count_offset];
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
@@ -478,6 +495,23 @@ fn record_clamp_as(
         l.ResourceBarrier(&second[skip..]);
     }
     true
+}
+
+/// Whether a draw record that asks for 2^23 vertices or indices an
+/// instance or more runs empty and charges nothing (on by default;
+/// `VICTORY_INDIRECT_MOST_DRAW=0`: clamped to 2^24 and charged, as
+/// before). No mesh of a console title has 2.8 million triangles. After
+/// fxceless/victory-fork commit f85101b6 (fxceless): its window check
+/// (`VICTORY_INDIRECT_WINDOW_CHECK=1`) found one list drawing 90 records of
+/// 2^24 vertices and one instance each. Clamped one draw at a time, the
+/// list's budget lets eight of them run (2^27 in all) and empties the
+/// rest; served from a window, whose records are charged once however
+/// often they are drawn, all 90 ran: 1.5 thousand million vertices in one
+/// list, in the fork's runs that lost the device with windows on (an RTX
+/// 4070; windows are on by default here, `crate::draw`).
+fn most_draw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MOST_DRAW").is_none_or(|v| v != "0"))
 }
 
 /// Whether every draw served from a window is checked against a fresh
@@ -1438,9 +1472,11 @@ void main() {
 
         let mut initial_src = vec![0u8; total_bytes];
         for i in 0..RECORDS as usize {
+            // The first record is no draw (2^24 indices, `most_draw`): it
+            // runs empty and charges nothing.
             let words: [u32; 6] = [
-                u32::MAX,                    // IndexCount -> clamps to 1 << 24
-                u32::MAX,                    // InstanceCount -> clamps to 4 (cost = 1 << 26)
+                if i == 0 { 1 << 24 } else { 1 << 22 }, // IndexCount
+                if i == 0 { 1 } else { u32::MAX },      // InstanceCount -> clamps to 16 (cost = 1 << 26)
                 1000 + i as u32,             // StartIndexLocation
                 (-200i32 + i as i32) as u32, // BaseVertexLocation
                 5000 + i as u32,             // StartInstanceLocation
@@ -1505,7 +1541,8 @@ void main() {
         let mut zeroed = 0usize;
         for i in 0..RECORDS as usize {
             let rec = &out_words[i * 6..(i + 1) * 6];
-            if rec[0] == (1 << 24) && rec[1] == 4 {
+            if rec[0] == (1 << 22) && rec[1] == 16 {
+                assert!(i == 1 || i == 2, "the first two real draws fit the budget");
                 kept += 1;
             } else {
                 assert_eq!((rec[0], rec[1]), (0, 0), "excess draw must be zeroed");
@@ -1517,6 +1554,69 @@ void main() {
             assert_eq!(rec[5], 0xCAFE_0000 | (i as u32));
         }
         assert_eq!((kept, zeroed), (2, (RECORDS as usize) - 2));
+    }
+
+    /// A draw record of 2^23 vertices an instance or more runs empty and
+    /// charges nothing (`most_draw`); one just under it is a draw as any
+    /// other. After fxceless/victory-fork f85101b6.
+    #[test]
+    fn warp_a_draw_of_two_to_the_23_vertices_or_more_runs_empty() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_DRAW: u32 = 0;
+        const STRIDE: u32 = 16; // vertices, instances, first vertex, first instance
+        let asked: [(u32, u32); 5] = [((1 << 23) - 1, 1), (1 << 23, 1), (1 << 24, 1), (u32::MAX, 3), (3, 2)];
+        let records = asked.len() as u32;
+        let total = (STRIDE * records) as usize;
+        let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(total as u64);
+        let dst_buf = warp.default_uav(total as u64);
+        // SAFETY: mapped buffers of `total` and 256 bytes.
+        unsafe {
+            for (i, &(n, k)) in asked.iter().enumerate() {
+                let words = [n, k, 70 + i as u32, 90 + i as u32];
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr.add(i * STRIDE as usize), 16);
+            }
+            (budget_ptr as *mut u32).write_volatile(0);
+            std::ptr::write_bytes(readback_ptr, 0, total);
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (KIND_DRAW, STRIDE, records),
+            false,
+        ));
+        // SAFETY: an open list; the scratch buffer, left readable as
+        // arguments, is copied for the check.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; mapped buffers.
+        let (spent, out) = unsafe {
+            (
+                (budget_ptr as *const u32).read_volatile(),
+                std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
+            )
+        };
+        let rec = |i: usize| [out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]];
+        assert_eq!(rec(0), [(1 << 23) - 1, 1, 70, 90], "just under the limit: a draw");
+        for i in 1..4 {
+            assert_eq!(rec(i), [0, 0, 70 + i as u32, 90 + i as u32], "record {i} runs empty");
+        }
+        assert_eq!(rec(4), [3, 2, 74, 94]);
+        assert_eq!(spent, (1 << 23) - 1 + 6, "the empty records charge nothing");
     }
 
     /// Exercises `HostList::indirect_scratch`, `bound`, the scratch buffer's
