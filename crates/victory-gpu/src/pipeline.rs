@@ -283,7 +283,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
     /// Each of `pipelines`' stage: its number in the order the title made
-    /// them and its program's module name ([`stage_name`]).
+    /// them and its program's module name ([`module_name`]).
     stages: Vec<String>,
     /// Every one of `pipelines` has a host pipeline.
     whole: bool,
@@ -306,7 +306,7 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
 /// (ubiquitarianism/leonida, `docs/embedded_shaders.md`; our
 /// `docs/fork-ray-tracing.md`). `?` when there is none.
 #[cfg(windows)]
-fn stage_name(shaders: &[Arc<Shader>]) -> String {
+fn module_name(shaders: &[Arc<Shader>]) -> String {
     use victory_shader::{Container, FourCC};
     let name = shaders.first().and_then(|shader| {
         let c = Container::parse(&shader.container).ok()?;
@@ -629,7 +629,7 @@ fn hand_out(
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
-        let stage = format!("#{} {}", b.pipelines.len(), stage_name(&shaders));
+        let stage = format!("#{} {}", b.pipelines.len(), module_name(&shaders));
         tracing::debug!(%stage, programs = make::names(&host), "a pipeline of the ray-tracing structure builder");
         b.stages.push(stage);
         b.whole = false;
