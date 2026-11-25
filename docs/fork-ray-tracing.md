@@ -86,9 +86,10 @@ shaders and emulates the one instruction.
   bringing every numbered copy up to date around each such dispatch
   (`memory.rs`). Not yet run without quarantine: the builder's results rest
   on reads that gave zeros.
-- Five trace programs do not translate yet (`a descriptor's address or
-  format read as data`); none of them is bound in any run on record (see the
-  map below).
+- One trace program does not translate yet (`dbdbf36298727135`, `a lane
+  mask holding lanes elsewhere read as data`); it and the four made to
+  translate on 2026-11-25 are bound in no run on record (see the map
+  below).
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped), and there are at most 1,023 copies (`memory.rs`,
   `COPIES`): the next thing the builder needs.
@@ -121,7 +122,7 @@ such.
 
 | Part | Found | Translate (32-lane host) | Bound in a run | Dispatched in a captured frame |
 |---|---|---|---|---|
-| Trace programs (the ray test; every one reads its nodes by address, 40 only the 32-bit form, 24 only the 64-bit form) | 64 | 59 validate and get a host pipeline; 5 refused | 14 (13 in all three runs, `caf96a3229145fa6` in `fx2` only) | the same 14; 8 to 13 of them and 10 to 16 dispatches a frame, none dropped |
+| Trace programs (the ray test; every one reads its nodes by address, 40 only the 32-bit form, 24 only the 64-bit form) | 64 | 59 validate and get a host pipeline; 5 refused (63 and 1 since the view addresses by slot below) | 14 (13 in all three runs, `caf96a3229145fa6` in `fx2` only) | the same 14; 8 to 13 of them and 10 to 16 dispatches a frame, none dropped |
 | Builder programs (spilled user-data table) | 52 | 52, with host pipelines | 35 | every stage dropped while the builder is off: 182 to 2,716 a captured frame, 387 to 5,730 a frame in the `m4` log |
 | Other programs reading title memory by address | none among the programs resource tracking accepts | | | |
 
@@ -143,8 +144,17 @@ view addresses only for constant table places (`USER_VIEW_ADDRESS`), not
 by heap slot. **None of the five is bound in any log on record** (no
 `first bind` and no `shader does not translate` for them; translation
 happens at first use): they are not what keeps these scenes dark.
-(fxceless/victory-fork #156 adds view addresses by heap slot for them;
-unreviewed.)
+
+Since then the host keeps the buffer views' addresses by heap slot
+(`SLOT_ADDRESSES`, `emit/slot_address.rs`, 16 MB of upload memory per view
+heap) and four of the five translate, validate and get a host pipeline;
+`07c93bfb77fecebb` in an approximate wave64 form (a count or sum over the
+wave used as data, in its trace loop). `dbdbf36298727135` now stops at `a
+lane mask holding lanes elsewhere read as data`. (fxceless/victory-fork
+#156 does the same by extending the strides table, and reports the same
+one left.) shortcut: the memory behind such an address is not made ready
+before the dispatch (`memory.rs` names root views and constants only): the
+first frame's accesses there fault and read zeros.
 
 ### One frame's order (evidence: `cap-m4` 1360, builder off)
 
@@ -215,8 +225,9 @@ that cuts the frame elsewhere, or another path in gameplay).
    title memory by address that holds (`memory.rs`, the memory agent).
 4. **`f133e35efed2a48a`** (`a lane mask exchanged where not every lane
    runs`, others own it), dropped after the traces in some frames.
-5. Not in the way in these scenes: the five refused trace programs (never
-   bound) and the one approximate trace program (never bound).
+5. Not in the way in these scenes: the five trace programs that were
+   refused (never bound; four translate now) and the approximate trace
+   programs (`4e816e1ef600ddcf`, `07c93bfb77fecebb`; never bound).
 
 The shortest list for a first ray-traced light, in dependency order:
 (a) the two irradiance-cache programs translated; (b) 2da4/2cc4 with host

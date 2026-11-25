@@ -223,6 +223,108 @@ fn a_heap_textures_sizes_read_as_numbers_come_from_the_view_its_slot_holds() {
     assert!(ran > 0, "no SM 6.6 device");
 }
 
+/// The title's trace programs that find their ray-tracing structure through a buffer
+/// view picked from the heap: one thread loads the descriptor at heap slot s0 into
+/// s[20:23], masks the 40-bit address out of dwords 0 and 1 as they do, and stores dwords
+/// 0 and 1 and the two masked halves to dwords 0..3 of the UAV.
+fn address_program() -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25,   // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x8F0C_8500, // s_lshl_b32 s12, s0, 5
+        0xF408_0503,
+        0x1800_0000, // s_load_dwordx4 s[20:23], s[6:7], s12
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8710_FF14,
+        0xFFFF_FF00, // s_and_b32 s16, s20, 0xffffff00
+        0x8711_FF15,
+        0x0000_00FF, // s_and_b32 s17, s21, 0xff
+    ];
+    for (k, s) in [20u32, 21, 16, 17].into_iter().enumerate() {
+        words.push(0x7E00_0200 | (k as u32) << 17 | s); // v_mov_b32 vk, s
+    }
+    for k in 0..4u8 {
+        words.extend_from_slice(&buffer_store_dword(k, 4 * u16::from(k)));
+    }
+    words.push(S_ENDPGM);
+    NativeProgram {
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        ..program(1)
+    }
+}
+
+#[test]
+fn a_heap_buffer_views_address_read_as_a_number_comes_from_the_hosts_table() {
+    use super::SLOT_ADDRESSES;
+    let shader = lowered(&address_program()).expect("lower");
+    assert_eq!(shader.root_srvs, [SLOT_ADDRESSES], "{:?}", shader.root_srvs);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // heap: 0 the UAV the results go to, then buffers; the host's table holds two
+    // dwords per slot (the address's low 32 bits, then the rest), 0 for a slot with no
+    // buffer view
+    let views = vec![
+        View::RawUav(64),
+        View::RawUav(64),
+        View::RawUav(64),
+        View::RawUav(64),
+    ];
+    let addresses: [(u32, u32); 4] = [(0, 0), (0xCDEF_0100, 0xAB), (0xFFFF_FFFF, 0x1234), (0, 0)];
+    let table: Vec<u32> = addresses.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        for (slot, &(lo, hi)) in addresses.iter().enumerate().skip(1) {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => [slot as u32, 0, 0, 0][u.dword as usize],
+                    (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: table.clone(),
+                                },
+                            ),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let want = [lo, hi, lo & 0xFFFF_FF00, hi & 0xFF];
+            assert_eq!(out[0][..4], want, "{label}: slot {slot}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device");
+}
+
 #[test]
 fn slot_kinds_name_each_texture_view_dimension_and_nothing_else() {
     use super::slot_kind;
