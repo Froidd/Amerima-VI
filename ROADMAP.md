@@ -167,7 +167,9 @@ default with a switch back: `VICTORY_CARD_BUFFERS=0` (title buffer copies
 of `VICTORY_CARD_BUFFERS_MIN_MB`, 1, or more on the card, up to
 `VICTORY_CARD_BUFFERS_MB`, 1024), `VICTORY_MAPPING_RANGES=0` (texture
 reads and remappings wait for each other only where their bytes meet),
-`VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
+`VICTORY_INDIRECT_WINDOW=0` (indirect draws that walk an argument buffer
+read records clamped a window at a time, S-8), `VICTORY_INDIRECT_CARD_BUDGET=0`
+(the clamp's budget in the card's memory, S-8), `VICTORY_WAVE_WIDE=0` (the wave-wide form of wave64 programs, on since
 2026-11-25 where `emit/bitcode/converge.rs` proves its barriers, as the
 other wave64 forms that add barriers; `=1` the unproved forms).
 `VICTORY_SHADER_OPT=0` turns the shader clean-up passes off.
@@ -230,8 +232,8 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | S-4 | The slowest compute passes at half resolution or cheaper forms, once S-1 names them | GPU time per frame down, same picture | todo; with S-5 the slowest left are `5cf00dc39042edaf` (lights per tile, 94 samples per light) and `14264103296aa43a`, 6-10 ms each |
 | S-5 | Title buffer copies of 1 MiB or more on the card (`VICTORY_CARD_BUFFERS_MIN_MB` 16 to 1, `VICTORY_CARD_BUFFERS_MB` 512 to 1024) | the 5k shots faster, same picture | done (2026-11-25): section 5 |
 | S-6 | Texture refreshes no longer wait for every remapping (the lock over all of title memory, fork #95) | no "waiting for title memory to hold still" at scene changes | done (2026-11-25): 0 ms; the scene change's textures 67 to 13 ms median |
-| S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | todo |
-| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | todo |
+| S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | measured (2026-11-25), stays off: with 4,096 MB allowed 2.2 GB of windows went to the card (3,109 MB of copies there in all), the card stood at 12.6 of a 14.3 GB budget, 240 MB a frame went up to it (130 before), and the 5k shots were no faster on the card (GPU 167 ms against 154 in the run before it; frame 310 against 325, under a fifth). Section 5 |
+| S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone |
 
 ### Stability and tooling
 
@@ -444,3 +446,62 @@ was 1-9 ms a frame, a hundred-odd textures. Detiling on worker threads
 (fork pull requests #92, #271) would win those few ms; the fix is the
 lock by range (fork #95, carried over): a read in place and a change of
 mapping wait for each other only where their bytes meet.
+
+### The card's time on 2026-11-25 (S-7, S-8)
+
+Diagnostics builds of `0837d71` (base) and of it with S-8 (fork #220
+carried over, windows on), one shader cache for both
+(`VICTORY_SHADER_CACHE_TAG`; the translator is the same), each run 600 s
+from a fresh copy of a data folder with a profile and no world save. The
+runs went one at a time through the script's lock (after its fixes of
+that night: earlier pairs, with two or three titles at once, were thrown
+away), the titles and builds on the machine sampled every 20 s: the 5k
+shots of every run below ran with no other title and no build.
+
+| Run | 5k shots: ms (prep / GPU / back) | Clamps a frame | Notes |
+|---|---|---|---|
+| base (`speed-card-r1-base`) | 353 (88 / 200 / 44) | 4,672 | another title ran in its first 80 s (menus), not in the shots |
+| S-8 (`speed-card-r1-s8`), right after | 325 (91 / 154 / 41) | 2,542 | |
+| S-8 and `VICTORY_CARD_WINDOWS_MB=4096` (`speed-card-r1-s8-win`) | 310 (84 / 167 / 41) | | 525-621 copies on the card, 2.7-3.1 GB (941 MB before); the card at 12.6 of a 14.3 GB budget; 240 MB a frame sent up (130); another title ran during the opening's first shots, not the 5k shots |
+| S-8, clamps wait only after writes (`speed-card-r2-s8b`, an hour later) | 319 (86 / 160 / 39) | 2,559, 887 of them waiting | left out: no gain |
+
+S-8: what the clamp of an indirect execution cost was its waits, not its
+work. Every execution was clamped alone, between a wait for every earlier
+shader write and another, and followed by a move of the clamped records
+back to the common state: the card drained around each of some 4,700 a
+frame. Now (fork #220, read line by line and carried over in
+`indirect.rs`, `host.rs`, `draw.rs`): the clamped records stay readable
+as arguments until the next clamp (one state change per list, at its
+end), a clamp's group charges the budget once instead of 64 threads
+racing for it, the budget lives in the card's memory
+(`VICTORY_INDIRECT_CARD_BUDGET=0` puts it back in mapped memory), and
+windows (`draw.rs`, `windows`; before behind `VICTORY_INDIRECT_WINDOW=1`)
+clamp up to 64 records a draw walks to in one pass. The clamps fell from
+4,672 to 2,542 a frame and the card's time in the 5k shots from 200 to
+154 ms. Picture: the captures of both runs show whole shots with nothing
+missing (frames 150, 250 and 400 of the world; the runs reached
+different shots at those frames, so no frame-by-frame comparison).
+`VICTORY_INDIRECT_WINDOW_CHECK=1` (fork #220, diagnostics) clamps every
+record a window serves again just before its draw and compares; it was
+not run in the title. What can write a record between a window's clamp
+and its draw ends the window (a dispatch, a draw whose shaders can store,
+an indirect dispatch), and the title's copies into buffers are made on
+the CPU at submission, before any of the list runs.
+
+What is left of the clamps, from a captured frame's listing replayed
+against the window rules (frame 1,404 of `speed-card-r1-s8`): 1,566
+indirect dispatches, each clamped alone (a dispatch may write what the
+next one reads), and 1,184 of 2,161 mesh draws, whose records lie
+scattered over a buffer (one list reads them backwards, another 480
+bytes apart; a wider step limit gains nothing). A clamp that waits only
+where shader work that may write was recorded since the list's last wait
+(887 of 2,559 clamps a frame waited) gave no gain (`speed-card-r2-s8b`,
+GPU 160 ms against 154): the state changes of the scratch buffer around
+each clamp seem to cost what the waits did. Kept on a local branch
+(`card-s8b-wip`), not merged.
+
+S-7: windows outside buffers on the card gave no gain on the card in the
+5k shots (167 ms against 154) and cost memory the textures need (12.6 of
+14.3 GB in use; the textures' own rule stops at nine tenths of the
+budget). The passes that collapsed with S-5 read title buffers; the
+windows hold vertices and constants. Off; not worth more runs.
