@@ -27,6 +27,13 @@ pub(super) mod intersect;
 /// The address of a buffer view picked from the heap, read as a number.
 #[path = "slot_address.rs"]
 mod slot_address;
+/// Where the host waves of a console wave64 program can meet.
+mod regions;
+#[cfg(test)]
+pub(super) use regions::group_blocks;
+use regions::{branch_regions, meeting_blocks};
+/// Where a loop closed by jumps is stopped at the iteration limit.
+mod limit;
 
 type Why = &'static str;
 
@@ -308,6 +315,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loops closed by jumps whose limit their one exit tests (`limit::moved_limits`): by
+    /// exiting block, the header and the block it leaves to.
+    limit_at: HashMap<usize, (usize, usize)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -351,7 +361,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
-fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -362,71 +372,23 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+
+
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not strictly post-dominate it, which only some lanes run. Not the branches the wave takes
 /// together ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    let n = st.exits.len();
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (b, e) in st.exits.iter().enumerate() {
-        match *e {
-            LaneExit::Jump(t) => succ[b].push(t),
-            LaneExit::Branch { taken, not_taken, .. } => {
-                succ[b].push(taken);
-                succ[b].push(not_taken);
-            }
-            LaneExit::End => {}
-            LaneExit::Indirect => return None,
+    let mut regions = branch_regions(st)?;
+    regions.retain(|&(d, _)| match st.exits[d] {
+        // a wave-wide or uniform branch: all lanes go the same way
+        LaneExit::Branch { when, .. } => {
+            !(st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
         }
-    }
-    // post-dominators (bitsets; a virtual exit after every End)
-    let words = n.div_ceil(64);
-    let full = vec![u64::MAX; words];
-    let mut pdom: Vec<Vec<u64>> = (0..n).map(|b| if succ[b].is_empty() { let mut v = vec![0; words]; v[b / 64] |= 1 << (b % 64); v } else { full.clone() }).collect();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..n).rev() {
-            if succ[b].is_empty() {
-                continue;
-            }
-            let mut v = full.clone();
-            for &t in &succ[b] {
-                for w in 0..words {
-                    v[w] &= pdom[t][w];
-                }
-            }
-            v[b / 64] |= 1 << (b % 64);
-            if v != pdom[b] {
-                pdom[b] = v;
-                changed = true;
-            }
-        }
-    }
-    let mut regions = Vec::new();
-    for (d, e) in st.exits.iter().enumerate() {
-        let LaneExit::Branch { when, .. } = *e else { continue };
-        if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
-        }
-        // Blocks reachable from the branch that do not strictly post-dominate it. The
-        // branch's own block is one when a path from the branch comes back to it: a loop it
-        // leaves per lane runs it again only in the lanes that stayed. (Leaving it out made the
-        // block of a loop's per-lane exit a block every lane runs; a barrier there waited for
-        // lanes that had left the loop and stood at the next barrier after it.)
-        let mut seen = vec![false; n];
-        let mut stack: Vec<usize> = succ[d].clone();
-        while let Some(b) = stack.pop() {
-            if seen[b] || b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
-                continue;
-            }
-            seen[b] = true;
-            stack.extend(succ[b].iter().copied());
-        }
-        regions.push((d, seen));
-    }
+        _ => false,
+    });
     Some(regions)
 }
+
 
 /// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
 /// host waves must meet, [`take_needs`]): the ones to take wave-wide
@@ -506,39 +468,36 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> (HashSet<Value>, 
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
+            match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
-                {
-                    v.src.clone()
-                }
+                        && !name.contains("lane")
+                        && !name.contains("movrel") => {}
                 // an LDS read whose address is alike (not one that adds the lane's number)
-                Fields::Ds { addr: Some(a), gds: false, .. }
-                    if name.starts_with("ds_read") && !name.contains("addtid") =>
-                {
-                    vec![*a]
-                }
+                Fields::Ds { addr: Some(_), gds: false, .. }
+                    if name.starts_with("ds_read") && !name.contains("addtid") => {}
                 _ => continue,
-            };
+            }
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| alike_at(&same, x, b))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || alike_at(&same, &x, b))
-                }
-                _ => true,
+            // Every register it reads, the implicit ones too (VCC of a VOP2 `v_cndmask` or
+            // carry; the destination's old value where an accumulating or 16-bit operation
+            // keeps part of it, taken broadly by name): EXEC aside (the instruction is
+            // unguarded), a scalar is one value; a lane mask is not, unless a compare of such
+            // values made it. (As fxceless/victory-fork#354 proposes: the sources alone took a
+            // `v_fmac` onto a lane's own value as alike.)
+            let mut regs = crate::ir::operand_reads(p, inst);
+            if name.contains("mac") || name.contains("dot") || name.contains("16") {
+                regs.extend(inst.writes.iter().map(|w| w.0).filter(|r| matches!(r, Reg::V(_))));
+            }
+            let alike = regs.iter().all(|&r| match (r, inst.read(r)) {
+                (Reg::S(c), _) if c == EXEC || c == EXEC + 1 => true,
+                (Reg::V(_), x) => x.is_some_and(|x| alike_at(&same, &x, b)),
+                (_, x) => x.is_none_or(|x| !is_mask(x) || alike_at(&same, &x, b)),
             });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
@@ -1618,7 +1577,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
+                    if let Some(all) = meeting_blocks(p, x.st, cs, x.native.wave64) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().all(|inst| {
                                 !lds(inst) || all.get(b).copied().unwrap_or(false)
@@ -1677,13 +1636,21 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
-                        match all_lane_blocks(x.st) {
+                        match meeting_blocks(p, x.st, cs, x.native.wave64) {
                             None => why.push("an indirect exit"),
                             Some(all) if lds_meetings(p, x.st, &all).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
                         }
+                    }
+                    // (a group of several console waves: blocks one console wave runs whole but
+                    // the group not, behind a branch on a scalar of the wave's own)
+                    if group > 64
+                        && let (Some(group_all), Some(all)) = (meeting_blocks(p, x.st, cs, true), all_lane_blocks(x.st))
+                        && group_all != all
+                    {
+                        why.push("a branch the console waves of the group may take apart");
                     }
                     why.sort_unstable();
                     eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
@@ -1874,6 +1841,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            // (compute only: a pixel held at the limit is still discarded)
+            limit_at: if x.native.stage == HwStage::Cs { limit::moved_limits(p, x.st) } else { HashMap::new() },
         }
     }
 
@@ -4066,15 +4035,24 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
+        self.s.m.exchanged_read(lo);
+        self.s.m.exchanged_read(hi);
         // the slots are written again only after every thread read them
         self.group_sync(at);
         (lo, hi)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// block): a group of several console waves has a pair for each. A group of one console
+    /// wave has one pair, at a constant every thread knows alike (which the proof that every
+    /// thread reaches the barriers alike, `bitcode::converge`, can see).
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
+            return v;
+        }
+        if self.s.threads.is_some_and(|t| t.iter().product::<u32>() <= 64) {
+            let v = self.s.m.i32(slot);
+            self.pair = Some(v);
             return v;
         }
         let e = self.s.entry;
@@ -7976,6 +7954,7 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
+                    self.s.m.exchanged_read(r);
                     self.group_sync(c2);
                     return int(self, r);
                 }
@@ -11302,6 +11281,15 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.limit_at.values().any(|&(h, _)| h == t) =>
+            {
+                // (the loop's exit tests the limit)
+                let _ = self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -11340,7 +11328,17 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                let cond = if let Some(&(h, out)) = self.limit_at.get(&b) {
+                    // the one exit of a loop closed by jumps: taken at the limit too
+                    // (no `xor`: a compare each way, as at the back edges)
+                    if out == taken {
+                        let stop = self.at_limit(h, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    } else {
+                        let ok = self.at_limit(h, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -11381,6 +11379,16 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The iteration count a loop is cut at, by stage (see [`Lower::count_iteration`]).
+    fn limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
     /// its count at 0.
     fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
@@ -11411,18 +11419,27 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.limit());
         self.counters
             .get_mut(&to)
             .expect("header")
             .1
             .push((next, c));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// This round's count of the loop of header `h`, plus one, compared with [`LOOP_LIMIT`] by
+    /// `p` (below: go on; at or above: stop), as [`Lower::count_iteration`] does at a back
+    /// edge: for a loop closed by jumps whose exit tests the limit ([`limit::moved_limits`]).
+    fn at_limit(&mut self, h: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&h];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(next, Tag::Counter);
+        let limit = self.s.m.i32(self.limit());
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
@@ -11440,6 +11457,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
+        self.s.m.limit_exit(a);
         self.abort = Some(a);
         a
     }
