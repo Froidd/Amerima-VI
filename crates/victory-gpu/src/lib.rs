@@ -20,6 +20,8 @@ mod capture;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, test))]
+mod crash_tests;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
