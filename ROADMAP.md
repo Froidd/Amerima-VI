@@ -250,6 +250,7 @@ the preparing), and the card's time (S-7, S-8, S-4).
 | S-5 | Title buffer copies of 1 MiB or more on the card (`VICTORY_CARD_BUFFERS_MIN_MB` 16 to 1, `VICTORY_CARD_BUFFERS_MB` 512 to 1024) | the 5k shots faster, same picture | done (2026-11-25): section 5 |
 | S-6 | Texture refreshes no longer wait for every remapping (the lock over all of title memory, fork #95) | no "waiting for title memory to hold still" at scene changes | done (2026-11-25): 0 ms; the scene change's textures 67 to 13 ms median |
 | S-7 | Windows outside buffers on the card (`VICTORY_CARD_WINDOWS_MB`, off): 3,600 MB of vertices and constants still read over the bus | measured against S-5 | measured (2026-11-25), stays off: with 4,096 MB allowed 2.2 GB of windows went to the card (3,109 MB of copies there in all), the card stood at 12.6 of a 14.3 GB budget, 240 MB a frame went up to it (130 before), and the 5k shots were no faster on the card (GPU 167 ms against 154 in the run before it; frame 310 against 325, under a fifth). Section 5 |
+| S-9 | **The smaller console's profile** (`VICTORY_CONSOLE=series-s`, with the upscaler patch of fxceless/victory-fork#798): the title renders at a lower resolution with lighter settings; #798 measured 72-74 ms on the card against ~125 on a Series X (RTX 3090 Ti) | measured here against the default profile on the same save | measured (2026-11-25, `speed-ss-1`, section 5): the world renders, lit, but the card's time was about **twice** the default's in the same place (160-185 ms against 56-92 at 5-6k draws) and no frame was faster; the title's own HUD and messages are missing. Open: a `VICTORY_GPU_TIMING=1` run of each profile to see which passes cost more; why no UI reaches the picture |
 | S-8 | Indirect mesh draws: 3,600-4,900 a frame at 12-16 µs each (timing run); fork #220 removes our clamp's barrier per draw | measured | done (2026-11-25): fork #220 carried over and windows on by default; 5k shots 353 to 325 ms a frame, GPU 200 to 154 ms, clamps 4,672 to 2,542 a frame (section 5). Left: about 1,200 mesh draws a frame read records scattered over a buffer, which no window holds, and every indirect dispatch is clamped alone |
 
 ### Stability and tooling
@@ -266,7 +267,7 @@ the preparing), and the card's time (S-7, S-8, S-4).
 
 Character control and the HUD over the real picture, audio in the world,
 saves made and loaded in the world, release-build defaults, AMD and 8 GB
-cards, Series S mode.
+cards, Series S mode (the world renders since the upscaler patch; S-9).
 
 ## 5. Measurements on record
 
@@ -522,3 +523,50 @@ S-7: windows outside buffers on the card gave no gain on the card in the
 14.3 GB in use; the textures' own rule stops at nine tenths of the
 budget). The passes that collapsed with S-5 read title buffers; the
 windows hold vertices and constants. Off; not worth more runs.
+
+### The smaller console's profile on 2026-11-25 (S-9)
+
+Run `speed-ss-1`: this branch with `VICTORY_CONSOLE=series-s` and the
+upscaler patch of fxceless/victory-fork#798 (the log's two `title patch`
+lines), 420 s from a fresh copy of the user's save (it loads straight into
+the game), default keys, captures, a cold cache precompiled under the lock
+(19,108 containers, 317 s). Against `speed-main-m13`: main, default
+profile (Series X), the same save, 420 s. RTX 5080. Whether another
+session used the card during either run is not known.
+
+Picture: the world renders on the smaller profile and is lit: the deck,
+the sea, the garden and the palms, with shade that shows detail as on the
+default profile. The title presents 1920x1080 instead of 3840x2160 (the
+captures, halved: 960x540 against 1920x1080) and is visibly softer, with
+stair-stepped palm fronds; the render targets it makes come to 1,160 MB
+against 2,530. Missing on this profile only: the title's own HUD and
+messages (money, health, map, tips, texts), in every frame; and the first
+150 world frames (the load-in, 10,000 draws), white with a tip on the
+default profile, are black. The first frames after it have a strong blue
+cast that is gone 130 frames later, and the player's face and arms are
+dark in shade, as on the default profile.
+
+| Same place | Series S (`ss-1`) | Series X (`m13`) |
+|---|---|---|
+| load-in, ~10,000 draws | 550-1,090 ms; GPU 139-211 | 258-385 ms; GPU 134-190 |
+| on the deck, 5-7k draws | 625-835 ms (preparing 106-173, GPU 162-186, back 25-42, texture passes 17-995) | 214-283 ms (preparing 83-122, GPU 37-86, back 36-55, texture passes 20-210) |
+| last minute | 222-390 ms at 4,480 draws, standing under palms (preparing 62-120, GPU 128-174, back 17-31) | 141-222 ms at 2,200-2,500 draws, further along the walk (preparing 67-92, GPU 33-62, back 35-53) |
+
+So on this card the smaller profile costs the card about twice the time
+in the same place, where #798 measured 72-74 ms against ~125 on an
+RTX 3090 Ti; copying back falls with the smaller targets, preparing is
+the same, and the passes over textures picked by index take more. The
+compute programs differ: frame 1,440 of `ss-1` ran 186 programs, 50 of
+them not in frame 1,358 of `m13` (142, 6 not in `ss-1`). Which passes
+cost the extra time needs a `VICTORY_GPU_TIMING=1` run of each profile.
+
+Peak card memory 9,350 MB of 15,209 (PC memory shared 4,323 MB) against
+11,857 of 13,559 (5,631). Refused and dropped programs are the same as on
+the default profile (`f133e35efed2a48a` refused, `02384a60fda6f2d0`
+refused by the host, one dispatch a frame each; 13 approximate wave64
+programs dispatched in both). The ray-tracing builder runs on this profile
+too: its stages are dropped as on the default profile (`a stage of the
+ray-tracing structure builder, which is off`, 270-280 a frame against
+230-283). No container the default profile had not asked for (the
+requests folder stayed at 19,108; no shader translated during the run).
+No device removal, no title fault in either run.
