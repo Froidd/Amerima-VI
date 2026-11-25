@@ -63,6 +63,9 @@ pub(crate) struct Staging {
     /// yet: it holds another texture's texels, which a refresh that does
     /// not detile (memory all zero, or not there yet) must not upload.
     stale: std::sync::atomic::AtomicBool,
+    /// Let go of by the pass of textures picked by index right after the
+    /// one list that uploads it was recorded ([`unstage_uploaded`]).
+    once: std::sync::atomic::AtomicBool,
     /// The title texture object, and its host copy's interface pointer:
     /// what [`KNOWN`] keeps when the staging buffer goes.
     resource: usize,
@@ -484,11 +487,19 @@ impl Drop for Staging {
         // The lists that recorded a copy from it held it until they were
         // reset, after the card ran them: the card is done with it.
         give_back(self.buffer.clone(), self.data, self.capacity);
-        // What the host copy holds, if a list uploaded it from here and
-        // nothing was detiled after that upload.
+        // What the host copy holds, if the pass of textures picked by
+        // index uploaded it from here in one list and let go of it
+        // ([`unstage_uploaded`]): that list's copy ran after the check at its
+        // submission detiled, so the host copy has what that check saw.
+        // (Asking also that nothing was detiled after the upload was
+        // recorded kept nothing: the check at submission always detiles a
+        // new staging buffer, and 222 of 112,050 looks found a texture as
+        // uploaded in run speed-tex-on, 2026-11-25.) A texture draws read
+        // through tables is checked by every list that samples it, without
+        // a copy where nothing changed before: not kept.
         let last = self.last.get_mut().unwrap_or_else(|e| e.into_inner());
         if self.uploaded.load(Relaxed)
-            && !self.dirty.load(Relaxed)
+            && self.once.load(Relaxed)
             && (last.asked != 0 || last.hash.is_some())
             && last.partial.is_none()
         {
@@ -1091,6 +1102,24 @@ pub(crate) fn unstage(resource: This) {
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
+    // Its host copy may be let go with it (`resource::let_go_idle`): what
+    // was known of that copy goes too.
+    if let Some(known) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        known.remove(&(resource as usize));
+    }
+}
+
+/// [`unstage`] by the pass of textures picked by index, right after the
+/// one list that uploads the texture from it was recorded: when the
+/// staging buffer goes, what that upload put in the host copy is kept
+/// ([`KNOWN`]).
+pub(crate) fn unstage_uploaded(resource: This) {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = map.as_mut()
+        && let Some(staging) = map.remove(&(resource as usize))
+    {
+        staging.once.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -1351,6 +1380,7 @@ fn make_staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         capacity,
         stale: std::sync::atomic::AtomicBool::new(reused),
+        once: std::sync::atomic::AtomicBool::new(false),
         resource: resource as usize,
         texture: {
             use windows::core::Interface;
