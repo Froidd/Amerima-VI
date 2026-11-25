@@ -591,8 +591,12 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            crate::back::written(list, record.resource);
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
+            {
+                crate::capture::note_target(record.resource);
+                crate::readtrap::written(record.resource, "render target");
+            }
             rtvs.push(host.rtv(Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -605,7 +609,10 @@ impl State {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(record.resource);
+            {
+                crate::capture::note_target(record.resource);
+                crate::readtrap::written(record.resource, "depth target");
+            }
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         // SAFETY: an open list; the views were just made.
@@ -1970,6 +1977,10 @@ impl State {
             };
             self.op_text(kind, true)
         });
+        #[cfg(feature = "diagnostics")]
+        if crate::peek::wanted(&p.stages[0].shader.hash) {
+            self.peek(&p.stages[0].shader.hash, [gx, gy, gz]);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(gx, gy, gz) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -2369,6 +2380,32 @@ impl State {
         if frame.len() < 256 {
             frame.push(line);
         }
+    }
+
+    /// A dispatch of a program `VICTORY_PEEK` lists: the title memory its
+    /// table views name, for `crate::peek` (diagnostics builds).
+    #[cfg(feature = "diagnostics")]
+    fn peek(&self, hash: &str, groups: [u32; 3]) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let mut views = Vec::new();
+        for stage in &p.stages {
+            for u in &stage.translated().used {
+                let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(true).get(usize::from(u.slot))) else {
+                    continue;
+                };
+                let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+                let range = match &view {
+                    Some(View::Constant(address, size)) => Some((*address, u64::from(*size))),
+                    Some(v) => crate::descriptor::host::buffer_range(v),
+                    None => None,
+                };
+                let what = format!("{:?} s{}+{}", u.kind, u.slot, u.table_offset_dwords);
+                views.push((what, range, u.kind == ResourceType::Uav));
+            }
+        }
+        crate::peek::dispatch(hash, groups, &views);
     }
 
     /// What a draw's shaders read, one line per used resource (diagnostics
@@ -2951,7 +2988,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
+            {
+                crate::capture::note_target(*resource as This);
+                crate::readtrap::written(*resource as This, "unordered access");
+            }
+            crate::back::written(list, *resource as This);
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);

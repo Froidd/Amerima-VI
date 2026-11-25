@@ -1713,6 +1713,9 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Linear textures the list's GPU work writes, copied out at its close
+    /// for title memory (`crate::back`).
+    textures_back: Vec<usize>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, and in the list for the card's copy).
     budget_zeroed: bool,
@@ -5043,6 +5046,12 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         self.twins_to_depth();
+        // What the list wrote into linear textures, for title memory, after
+        // all of its work.
+        let back = std::mem::take(&mut self.deferred().textures_back);
+        if !back.is_empty() {
+            crate::back::record(self, &back);
+        }
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -5486,7 +5495,8 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
-                && deferred.backs.is_empty())
+                && deferred.backs.is_empty()
+                && deferred.textures_back.is_empty())
             {
                 return false;
             }
@@ -5631,6 +5641,15 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// The list's GPU work writes linear texture `resource`, which goes back
+    /// to title memory (`crate::back`): copied out when the list is closed.
+    pub(crate) fn defer_texture_back(&self, resource: usize) {
+        let mut deferred = self.deferred();
+        if !deferred.textures_back.contains(&resource) {
+            deferred.textures_back.push(resource);
+        }
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -6586,6 +6605,9 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        // Linear textures brought back to title memory (`crate::back`).
+        let [tex_back, tex_back_mb] =
+            [0, 1].map(|i| crate::back::BROUGHT[i].swap(0, Ordering::Relaxed) as f64 / [1.0, 1e6][i] / frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -6801,7 +6823,8 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                 GPU; {back_ms:.1} copying back {back_mb:.1} MB, textures back {tex_back:.1} ({tex_back_mb:.2} MB)), \
+                 {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \

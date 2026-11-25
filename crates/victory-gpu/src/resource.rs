@@ -2504,6 +2504,69 @@ mod tests {
         assert_eq!(t, u64::MAX, "no second subresource");
     }
 
+    /// What the card holds of a linear texture goes back to its title memory
+    /// (`crate::back`): for the formats the title reads back (R32_FLOAT,
+    /// R32G32_FLOAT, R16G16_UINT, R8G8_UINT), title memory is filled, the
+    /// card's texture made from it by the upload path, title memory spoiled,
+    /// and a list that "writes" the texture brings it back: each row at the
+    /// console's address, the bytes between rows left as they are.
+    #[cfg(windows)]
+    #[test]
+    fn linear_textures_come_back_to_title_memory() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if !crate::back::on() {
+            return;
+        }
+        for (w, h, format, bytes) in [(256u32, 256u32, 41u32, 4usize), (64, 64, 16, 8), (128, 128, 36, 4), (64, 64, 50, 2)] {
+            let null = std::ptr::null();
+            let mut image = null;
+            let desc = ResourceDesc { layout: 0x100, ..texture(u64::from(w), h, format, 1) };
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x400, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+            let (memory, _) = texture_memory(image).unwrap();
+            let t = texture_layout(&desc).unwrap();
+            let l = &t.planes[0].layout;
+            let size = t.size as usize;
+            let memory = memory.cast_mut();
+            // SAFETY: the texture's title memory, `size` bytes.
+            let title = unsafe { std::slice::from_raw_parts_mut(memory, size) };
+            let row = w as usize * bytes;
+            let at = |y: u32| l.offset(0, 0, y, 0).unwrap() as usize;
+            let value = |y: u32, i: usize| ((y as usize * 31 + i * 7 + format as usize) % 251) as u8;
+            for y in 0..h {
+                for i in 0..row {
+                    title[at(y) + i] = value(y, i);
+                }
+            }
+            // The card's texture from title memory (the upload path).
+            let texture = host_resource(image).unwrap();
+            let up = host.new_list().unwrap();
+            crate::texture::upload(&up, image, texture);
+            up.close();
+            host.execute(&[&up]);
+            // Title memory spoiled; the card's copy comes back.
+            title.fill(0xee);
+            let back = host.new_list().unwrap();
+            crate::back::written(&back, image);
+            let brought = crate::back::BROUGHT[0].load(Relaxed);
+            back.close();
+            assert!(crate::back::BROUGHT[0].load(Relaxed) > brought, "f{format}: no copy recorded");
+            host.execute(&[&back]);
+            for y in 0..h {
+                for i in 0..row {
+                    assert_eq!(title[at(y) + i], value(y, i), "f{format} row {y} byte {i}");
+                }
+                // The bytes between this row and the next stay the title's.
+                if y + 1 < h {
+                    assert!(title[at(y) + row..at(y + 1)].iter().all(|&b| b == 0xee), "f{format} padding after row {y}");
+                }
+            }
+            resource_release(image);
+        }
+    }
+
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
     #[cfg(windows)]
