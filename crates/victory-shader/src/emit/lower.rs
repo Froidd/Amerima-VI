@@ -39,7 +39,7 @@ use regions::{branch_regions, meeting_blocks};
 mod limit;
 /// LDS atomics DXIL has no operation for.
 mod lds;
-/// `ds_bpermute_b32`.
+/// `ds_bpermute_b32` and `ds_permute_b32`.
 mod permute;
 
 type Why = &'static str;
@@ -1556,10 +1556,10 @@ impl<'a> Lower<'a> {
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there, and
-            // `ds_bpermute` (the hardware, `lower/permute.rs`) – runs exactly in waves of 32:
+            // `ds_(b)permute` (the hardware, `lower/permute.rs`) – runs exactly in waves of 32:
             // the thread relabelling makes each host wave one half of a console wave (lanes
             // 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
+            // `v_readlane`, `v_writelane`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
@@ -1567,7 +1567,6 @@ impl<'a> Lower<'a> {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
-                        || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1627,8 +1626,6 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") {
-                            "ds_permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -4729,9 +4726,9 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if name == "ds_bpermute_b32" {
-            let at = addr.as_ref();
-            return self.lane_permute(inst, at, data.first(), offset, dst_reg, guard);
+        if matches!(name, "ds_bpermute_b32" | "ds_permute_b32") {
+            let (forward, at) = (name == "ds_permute_b32", addr.as_ref());
+            return self.lane_permute(inst, forward, at, data.first(), offset, dst_reg, guard);
         }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");

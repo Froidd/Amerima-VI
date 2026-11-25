@@ -341,11 +341,12 @@ fn a_wave_or_inside(skip: u32, name: &str) {
 /// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
 /// of the UAV; None (and a line) without a device that takes it.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
-    on_the_card_dwords(shader, constants, 1).map(|d| d[0])
+    on_the_card_dwords(shader, &constants, 1).map(|d| d[0])
 }
 
-/// [`on_the_card`] with a UAV of `dwords` dwords, all of which it gives.
-fn on_the_card_dwords(shader: &HostShader, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
+/// [`on_the_card`] with the root constants `s0`, `s1`, ... in `constants` and a UAV of
+/// `dwords` dwords, all of which it gives.
+fn on_the_card_dwords(shader: &HostShader, constants: &[u32], dwords: u32) -> Option<Vec<u32>> {
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -356,8 +357,10 @@ fn on_the_card_dwords(shader: &HostShader, constants: [u32; 2], dwords: u32) -> 
     };
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
-        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
-            ud[u.index as usize] = constants[d as usize];
+        if let (RootType::Constants, 0) = (u.root, u.slot)
+            && let Some(&k) = constants.get(u.dword as usize)
+        {
+            ud[u.index as usize] = k;
         }
     }
     let out = host
@@ -497,7 +500,7 @@ fn a_backward_permute_reads_its_own_half_and_nothing_past_the_group() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         for (s0, s1) in [(0u32, 99u32), (1, 99), (63, 99), (31, 99), (32, 99), (5, 20), (63, 40)] {
-            let Some(got) = on_the_card_dwords(&shader, [s0, s1], threads) else { return };
+            let Some(got) = on_the_card_dwords(&shader, &[s0, s1], threads) else { return };
             let want: Vec<u32> = (0..threads)
                 .map(|t| {
                     if t >= s1 {
@@ -511,4 +514,66 @@ fn a_backward_permute_reads_its_own_half_and_nothing_past_the_group() {
         }
     }
     eprintln!("ran on the hardware device: each lane read its own half");
+}
+
+/// `ds_permute_b32` in groups of `threads` threads of a console wave of 64 (`wave64`) or 32:
+/// inside `if (t < s1)` thread t gives t + 1000 to the lane `(t ^ s0) & s2 & 31` of its own
+/// 32-lane half. A lane no lane names receives 0, of several that name one the highest wins
+/// (s2 = 30: lanes 2k and 2k + 1 name one lane, and the odd ones receive nothing); a thread
+/// outside the branch keeps 0x5555_5555. It had no lowering (fxceless/victory-fork#454).
+#[test]
+fn a_forward_permute_gives_within_its_half_and_the_highest_lane_wins() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let groups = [(true, 64u32), (true, 48), (true, 128), (false, 32), (false, 48)];
+    for (wave64, threads) in groups {
+        // s_and_saveexec s12, vcc; s_mov exec, s12
+        let saveexec = if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A };
+        let restore = if wave64 { 0xBEFE_040C } else { 0xBEFE_030C };
+        let words = [
+            0x4A02_00FF,
+            1000,        // v_add_nc_u32 v1, 1000, v0
+            0x3A04_0000, // v_xor_b32 v2, s0, v0
+            0x3604_0402, // v_and_b32 v2, s2, v2
+            0x3404_0482, // v_lshlrev_b32 v2, 2, v2
+            0x7E06_02FF,
+            0x5555_5555, // v_mov_b32 v3, 0x55555555
+            0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0
+            saveexec,
+            0xDAC8_0000,
+            0x0300_0102, // ds_permute_b32 v3, v2, v1
+            restore,
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+        ];
+        let native = native_of(&words, wave64, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let what = format!("wave64 {wave64}, {threads} threads");
+        let shader =
+            lowered(&native, &p, &HashSet::new()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let cases = [(0u32, 99u32, 31u32), (63, 99, 31), (5, 20, 31), (1, 99, 30), (0, 40, 30)];
+        for (s0, s1, s2) in cases {
+            let Some(got) = on_the_card_dwords(&shader, &[s0, s1, s2], threads) else { return };
+            let gives = |i: u32| i < threads && i < s1;
+            let want: Vec<u32> = (0..threads)
+                .map(|t| {
+                    if t >= s1 {
+                        return 0x5555_5555;
+                    }
+                    let half = t & !31;
+                    (0..32)
+                        .map(|k| half | k)
+                        .filter(|&i| gives(i) && (i ^ s0) & s2 & 31 == t & 31)
+                        .max()
+                        .map_or(0, |i| i + 1000)
+                })
+                .collect();
+            assert_eq!(got, want, "{what}, s0 {s0}, s1 {s1}, s2 {s2}");
+        }
+    }
+    eprintln!("ran on the hardware device: each lane got what its half gave it");
 }
