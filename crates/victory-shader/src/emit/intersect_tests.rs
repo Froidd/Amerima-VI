@@ -422,6 +422,11 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
             }
         }
     }
+    // Every node and ray measured on RDNA2 (Leonida, `bvh_measured.rs`).
+    for (_, node, kind, ray, _) in nodes::measured_box_cases().into_iter().chain(nodes::measured_triangle_rows()) {
+        let n = s.add(node, if kind == 5 { 32 } else { 16 });
+        cases.push(Some((n, kind, ray)));
+    }
     // Kinds the instruction does not read, and threads masked out.
     let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
     cases.extend([
