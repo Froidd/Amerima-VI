@@ -242,12 +242,46 @@ pub(crate) fn remapped(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        // No pass has taken them for a while (no shader that picks
+        // textures by index is bound: a loading screen, while the runtime
+        // reads thousands of textures into mapped pages). Kept coarser,
+        // not forgotten: a texture uploaded before its memory was read
+        // into stays as it was until its slot is due again, and these
+        // ranges are all that makes it due.
+        let before = ranges.len();
+        *ranges = coarsened(std::mem::take(&mut *ranges));
+        STALE[2].fetch_add((before - ranges.len()) as u64, Relaxed);
+        if ranges.len() >= MOST {
+            // Memory all over the address space: one range of all of it.
+            let all = (
+                ranges.iter().map(|r| r.0).min().unwrap_or(start),
+                ranges.iter().map(|r| r.1).max().unwrap_or(end),
+            );
+            ranges.clear();
+            ranges.push(all);
+        }
     }
     ranges.push((start, end));
+}
+
+/// `ranges` widened to whole 4 MiB cells and joined where they then touch:
+/// what [`remapped`] keeps when it holds too many. Every address of a
+/// range is still in one; the slots of textures beside them in a cell
+/// become due too, which costs a look at each.
+fn coarsened(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    const CELL: u64 = 4 << 20;
+    for r in &mut ranges {
+        *r = (r.0 / CELL * CELL, r.1.div_ceil(CELL).max(r.0 / CELL + 1).saturating_mul(CELL));
+    }
+    ranges.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    joined
 }
 
 /// Frames for which a slot a draw read through a table counts as a table's
@@ -893,6 +927,22 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
+        slots.len()
+    }
+
+    /// Diagnostics (`VICTORY_TEXTURES_AGAIN`): every slot that holds a view
+    /// of a placed texture is due again from `frame`, as if the runtime had
+    /// mapped its memory now. Returns how many.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn texture_slots_again(&self, frame: u64) -> usize {
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.by_slot.keys().copied().collect()
+        };
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
         slots.len()
     }
 
@@ -2523,6 +2573,28 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [1]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// Ranges kept coarser hold every address they held, in whole cells,
+    /// joined where the cells touch.
+    #[test]
+    fn coarsened_ranges_hold_what_they_held() {
+        const CELL: u64 = 4 << 20;
+        let ranges = vec![
+            (5 * CELL + 100, 5 * CELL + 200),
+            (CELL + 7, CELL + 9),
+            (5 * CELL + 4000, 6 * CELL + 1),
+            (9 * CELL, 9 * CELL),
+            (2 * CELL - 1, 2 * CELL + 1),
+        ];
+        let coarse = coarsened(ranges.clone());
+        // Cells 1-2 (touching), 5-6 (one range reaches into the next cell)
+        // and 9 (an empty range still names its cell).
+        assert_eq!(coarse, [(CELL, 3 * CELL), (5 * CELL, 7 * CELL), (9 * CELL, 10 * CELL)]);
+        for (start, end) in ranges {
+            assert!(coarse.iter().any(|c| c.0 <= start && end <= c.1), "{start:#x}..{end:#x}");
+        }
+        assert_eq!(coarsened(Vec::new()), []);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's

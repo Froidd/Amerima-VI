@@ -5229,11 +5229,21 @@ struct Batch {
     index: std::collections::HashMap<usize, usize>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// With `VICTORY_STALE_CHECK=1`, on a listed frame: the ranges asked
+    /// for, each as asked (`refreshes` holds one span per copy, which
+    /// covers memory nothing asked for too), compared with title memory
+    /// once their copy is up to date (`crate::capture::stale_check`).
+    #[cfg(feature = "diagnostics")]
+    asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::stale_check_now() {
+            self.asked.push((shadow.clone(), address, end));
+        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         match self.index.get(&key) {
             Some(&at) => {
@@ -5259,6 +5269,15 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         Self::update(&shadow, from, to);
+        #[cfg(feature = "diagnostics")]
+        {
+            let of = std::sync::Arc::as_ptr(&shadow);
+            let (same, rest) = std::mem::take(&mut self.asked)
+                .into_iter()
+                .partition(|a| std::sync::Arc::as_ptr(&a.0) == of);
+            self.asked = rest;
+            crate::capture::stale_check(same);
+        }
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -5323,6 +5342,8 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        crate::capture::stale_check(std::mem::take(&mut self.asked));
     }
 }
 
