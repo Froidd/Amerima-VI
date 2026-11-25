@@ -510,10 +510,88 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+/// Whether a block's guard covers every address that shows its pages
+/// ([`protect`], [`open`]). On by default; `VICTORY_GUARD_ALIASES=0` guards
+/// the copied address alone, as before.
+///
+/// The title maps all of its physical pages as one view (6 GiB)
+/// and the same pages again where its resources lie (some 130,000 views of
+/// a few pages). A copy is taken at one of the two addresses, and a write
+/// through the other raised no fault there: the copy kept what the pages
+/// held before, for good. In the room after the title's opening that was
+/// 520 to 580 MB of the 4.2 GB a frame's lists asked for, with every write
+/// of the runtime's own told already (`writing`): walls, floor and ceiling
+/// were culled or drawn from nothing in every run through the whole
+/// opening. With the guards on every view it is 45 to 150 KB (what the
+/// title writes while a frame is compared) and the room is whole; guard
+/// faults go from some 195 to 406 a frame and the copies from 41-48 to
+/// 53-68 ms.
+/// shortcut: the other views of a block are looked up each time it is
+/// guarded or opened; keep them with the block if the faults' time shows.
+fn alias_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_ALIASES").is_none_or(|v| v != "0"))
+}
+
+/// The runtime mapped a view at `[at, at + len)` and told us what it shows
+/// (`crate::inplace::title_memory_view`). The view is writable and not
+/// guarded, so the same pages guarded at another address would miss what
+/// the title writes through it: those guards are opened and their blocks
+/// noted written, and the copy that takes them next guards the new view
+/// with them ([`protect`]). (The case is fxceless/victory-fork pull request
+/// 115's, found after the rest of this was written.)
+pub(crate) fn view_mapped(at: usize, len: usize) {
+    if !alias_guards() {
+        return;
+    }
+    let shown = crate::inplace::aliases(at, len);
+    if shown.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for (alias, bytes) in shown {
+        open(&mut g, alias, alias.saturating_add(bytes));
+    }
+}
+
+/// The blocks at the other addresses that show block `block`'s pages.
+fn alias_blocks(block: usize) -> Vec<usize> {
+    crate::inplace::aliases(block * BLOCK, BLOCK)
+        .into_iter()
+        .flat_map(|(at, len)| at / BLOCK..(at + len).div_ceil(BLOCK))
+        .collect()
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
-/// noting those not committed (unmapped) absent.
+/// noting those not committed (unmapped) absent. The blocks that show the
+/// same pages at other addresses are made read-only with them
+/// ([`alias_guards`]): guarded, not clean, since no copy was taken there.
 fn protect(g: &mut Guards, from: usize, to: usize) {
+    protect_at(g, from, to);
+    if !alias_guards() {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    for block in from..to {
+        if !g.protected.contains(&block) {
+            continue;
+        }
+        for alias in alias_blocks(block) {
+            if g.protected.contains(&alias) {
+                continue;
+            }
+            let mut old = 0;
+            // SAFETY: title view memory; only its protection changes.
+            if unsafe { VirtualProtect((alias * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
+                g.protected.insert(alias);
+            }
+        }
+    }
+}
+
+/// [`protect`] at the address asked for.
+fn protect_at(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -561,7 +639,9 @@ fn uncommitted_end(block: usize) -> usize {
 }
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
-/// notes them written; true if any was guarded.
+/// notes them written; true if any was guarded. With them the blocks that
+/// show the same pages at other addresses ([`alias_guards`]): a write
+/// through one address is a write of them all.
 fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let blocks: Vec<usize> = g
@@ -569,12 +649,22 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
         .range(start / BLOCK..end.div_ceil(BLOCK))
         .copied()
         .collect();
-    for &block in &blocks {
-        g.protected.remove(&block);
+    let release = |g: &mut Guards, block: usize| {
+        if !g.protected.remove(&block) {
+            return;
+        }
         g.clean.remove(&block);
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+    };
+    for &block in &blocks {
+        release(g, block);
+        if alias_guards() {
+            for alias in alias_blocks(block) {
+                release(g, alias);
+            }
+        }
     }
     !blocks.is_empty()
 }
@@ -866,6 +956,86 @@ mod tests {
             // SAFETY: our views.
             unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
         }
+    }
+
+    /// With the runtime's views known, a block's guard covers the other
+    /// address that shows its pages: a write through it faults, lands, and
+    /// the copied address counts as written.
+    #[test]
+    fn a_write_through_a_known_second_view_is_seen() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        if !alias_guards() {
+            return;
+        }
+        // SAFETY: a pagefile section of three blocks: all of it mapped
+        // once, its last two blocks a second time.
+        let (section, whole, part) = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (3 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let whole = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 3 * BLOCK).Value as usize;
+            let part = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, 2 * BLOCK).Value as usize;
+            (section, whole, part)
+        };
+        assert!(whole != 0 && part != 0);
+        // As the runtime tells them.
+        crate::inplace::title_memory_view(whole, 3 * BLOCK, section as usize, 0);
+        crate::inplace::title_memory_view(part, 2 * BLOCK, section as usize, BLOCK as u64);
+        let blocks = |written: Option<Vec<usize>>| -> Vec<usize> {
+            written.unwrap().into_iter().map(|page| page - part / PAGE).collect()
+        };
+        // A copy takes the two blocks at `part`.
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), [0, 1]);
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), []);
+        // The title writes the second of them through `whole` (its third).
+        // SAFETY: mapped memory; the write faults into our handler, which
+        // gives the access back.
+        unsafe { ((whole + 2 * BLOCK + 40) as *mut u8).write_volatile(7) };
+        // SAFETY: the same byte through the other view.
+        assert_eq!(unsafe { ((part + BLOCK + 40) as *const u8).read_volatile() }, 7);
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), [1], "the block written through the other view");
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), []);
+        // And the other way round: a write at `part` opens `whole`'s block,
+        // which a copy taken there would see.
+        // SAFETY: as above.
+        unsafe { ((part + 8) as *mut u8).write_volatile(9) };
+        assert!(writable(whole + BLOCK + 8));
+        // A block of `whole` that nothing else shows is not touched.
+        assert!(writable(whole));
+        // A third view of the last block, mapped while it is guarded and
+        // clean at `part`: writable and unguarded, so `part` checks the
+        // block again, and guards the new view with it.
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), [0]);
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), []);
+        // SAFETY: one more view of the section's last block.
+        let third = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, (2 * BLOCK) as u32, BLOCK).Value as usize };
+        assert_ne!(third, 0);
+        crate::inplace::title_memory_view(third, BLOCK, section as usize, 2 * BLOCK as u64);
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), [1]);
+        assert!(!writable(third), "guarded with the copied address");
+        // SAFETY: mapped; the write faults into our handler.
+        unsafe { (third as *mut u8).write_volatile(3) };
+        assert_eq!(blocks(guard(part, part + 2 * BLOCK)), [1]);
+        title_memory_remapped(third, BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: third as *mut _ }) };
+        for (view, len) in [(whole, 3 * BLOCK), (part, 2 * BLOCK)] {
+            title_memory_remapped(view, len);
+            // SAFETY: our views.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        }
+        // SAFETY: our handle.
+        unsafe { CloseHandle(section) };
     }
 
     #[test]
