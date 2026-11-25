@@ -5899,6 +5899,14 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                let [passes, handed, looked, empty, bytes, time, full] = [0, 1, 2, 3, 4, 5, 6]
+                    .map(|i| crate::draw::HEAP_TEXTURE_PASS[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "textures picked by index, the passes since the start: {passes} passes handed \
+                     {handed} due slots and looked at {looked}; {empty} had no texture of the \
+                     title to upload; stopped {bytes} times at the byte budget, {time} at the \
+                     time budget, {full} for want of room"
+                );
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(
