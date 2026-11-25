@@ -307,3 +307,73 @@ fn card_bench_tables() {
         }
     }
 }
+
+/// A one-group pass that counts its runs (the work of a tiny dispatch).
+const COUNT: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer hits : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint was;
+    hits.InterlockedAdd(0, 1, was);
+}
+"#;
+
+/// What an indirect dispatch's clamp costs the card (`crate::indirect`):
+/// 2,000 one-group dispatches (some 950 indirect dispatches and 1,200 mesh
+/// draws with scattered records are clamped one by one in an opening
+/// frame), direct, against indirect with a clamp each, as `crate::draw`
+/// records them: the clamp's waits and state changes, its pass, then the
+/// execution.
+#[test]
+#[ignore = "a measurement on the host adapter: run with --ignored --nocapture"]
+fn card_bench_clamps() {
+    let Some(host) = host() else {
+        return;
+    };
+    const RUNS: u32 = 2000;
+    let (Some(hits), Some((record, ptr))) = (host.uav_buffer(256), host.shared_buffer(64)) else {
+        return;
+    };
+    // SAFETY: the mapping holds 64 bytes; nothing runs yet.
+    unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), ptr, 12) };
+    let count = compile(&host.device, COUNT);
+    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a valid single-argument command signature description.
+    unsafe { host.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature) }
+        .expect("a command signature");
+    let signature = signature.expect("a command signature");
+    // SAFETY: a live buffer.
+    let hits = unsafe { hits.GetGPUVirtualAddress() };
+    for indirect in [false, true] {
+        let ms = timed(|list| {
+            for _ in 0..RUNS {
+                let scratch = if indirect {
+                    let Some(scratch) = crate::indirect::bound(list, (&record, 0), None, (2, 12, 1)) else {
+                        return;
+                    };
+                    Some(scratch)
+                } else {
+                    None
+                };
+                // SAFETY: an open list; the pass's own root signature and
+                // pipeline; live buffers; the scratch buffer holds the
+                // clamped record.
+                unsafe {
+                    list.list.SetComputeRootSignature(&count.root);
+                    list.list.SetPipelineState(&count.pso);
+                    list.list.SetComputeRootUnorderedAccessView(0, hits);
+                    match &scratch {
+                        Some(scratch) => list.list.ExecuteIndirect(&signature, 1, scratch, 0, None, 0),
+                        None => list.list.Dispatch(1, 1, 1),
+                    }
+                }
+            }
+        });
+        let how = if indirect { "indirect, a clamp each" } else { "direct" };
+        println!("{RUNS} one-group dispatches, {how}: {ms:.2} ms");
+    }
+}
