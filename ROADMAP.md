@@ -236,6 +236,18 @@ in every shot; the room 290-315 ms a frame at 4,720 draws (preparing 80,
 of it copies 53 ms / 207 MB; GPU 160; copying back 38 ms / 80 MB), the 5k
 shots 308 ms.
 
+Run `speed-main-m13` (2026-11-25; main with the relay as the default, the
+indirect window guard, the card passes by a group per piece, the tables by
+slot in card memory, the shader and view fixes, the dispatch flag and the
+overlay; 420 s from a save that loads into the open world, played by the
+user): no device removal, no exception, the house on the dock, the sea, the
+HUD and messages right; 146-222 ms a frame in the last minute at about
+2,500 draws (preparing 75, the card 50, copying back 40), median 255 ms.
+Open from it: nothing floats (the character walks on the sea bed, a boat
+sinks when its physics wakes) and the view under water is mostly black; the
+water-height query's answers reach title memory in time and are not the
+cause.
+
 Goal (set 2026-11-25): the opening and the first room at a frame rate one
 can play at. From 290 ms a frame in the 5k shots, the next marks are 100 ms
 (10 fps) and 33 ms. Two sessions work on it: the submitting thread (S-3,
