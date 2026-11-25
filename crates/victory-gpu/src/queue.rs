@@ -1099,11 +1099,15 @@ extern "system" fn copy_page_mappings(
     S_OK
 }
 
-extern "system" fn desc(this: This, out: *mut QueueDesc) {
+/// Returns `out`: a method that returns a struct through a hidden pointer
+/// hands that pointer back in RAX (the x64 ABI; after fxceless/victory-fork#819,
+/// MichaelSmithAI, from Marvisak/VIctory#1093 by BlueDragonReal).
+extern "system" fn desc(this: This, out: *mut QueueDesc) -> *mut QueueDesc {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };
     }
+    out
 }
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
