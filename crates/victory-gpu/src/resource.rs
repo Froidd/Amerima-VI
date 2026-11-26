@@ -1696,12 +1696,36 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+        Some([budget, used, shared_budget, shared_used]) => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            used < budget / 100 * room_percent()
+                || spill() && used + shared_used < budget / 100 * room_percent() + shared_budget / 2
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// `VICTORY_TEXTURE_SPILL=1`: past the card's share ([`room`]), host copies
+/// of textures go on being made while the card's and the shared memory in use
+/// stay under that share plus half the shared budget; the system places what
+/// does not fit in the PC's memory, read over the bus: slower, not black
+/// (after fxceless/victory-fork PR #601, DiogoPCastelos, a 6 GB card: skin,
+/// walls and clothes sampled black, with the shared memory taken too the same
+/// shots had their colours). On an RTX 4060 (budget 6.7 GB) 3,929 texture
+/// passes made nothing for want of room, slots waited 2,102 frames and the
+/// house and deck of the owner's save were black in the G-buffer's albedo
+/// (run t1-targets). Off by default: past the budget the system moving the
+/// card's memory ended runs 20 and 24 (above). Measured on that card: every
+/// texture made (7.5 GB) and the house textured, but the system then moved the
+/// card copies of title buffers out too and FSR 4 waited on the bus again: 2.3
+/// to 2.5 fps where 8 were, also with the texture blocks at a low residency
+/// priority (runs s1-spill, s2-spillprio).
+#[cfg(windows)]
+fn spill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_SPILL"))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
