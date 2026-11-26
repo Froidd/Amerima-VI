@@ -466,6 +466,8 @@ mod absent_tests {
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
         assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
     }
+}
+
 /// One title-code patch for [`victory_loader::PreparedImage::patch`], with
 /// the name the run logs.
 #[cfg(windows)]
