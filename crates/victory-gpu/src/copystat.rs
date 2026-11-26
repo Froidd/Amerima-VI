@@ -790,7 +790,12 @@ fn log_memory() {
     );
     {
         let [textures, staging] = crate::pool::memory();
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [ram, ram_most] = crate::pool::ram_held();
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers;              textures in the PC's memory (VICTORY_TEXTURE_RAM): {} MB of at most {} MB",
+            ram >> 20,
+            ram_most >> 20
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

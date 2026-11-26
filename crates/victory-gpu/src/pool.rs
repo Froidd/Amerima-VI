@@ -85,8 +85,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
-/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
-/// 0: none, and new blocks are used at once, as before).
+/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12, 4 on
+/// cards with a budget of 12 GiB or less; 0: none, and new blocks are used at
+/// once, as before).
 ///
 /// A page fault of lists already on the card, in a texture made the same
 /// tenth of a second as the first piece of a block made for it, lost the
@@ -98,7 +99,11 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    // 12 blocks are 768 MB: on a card with a budget of 12 GiB or less, 4.
+    let small = || crate::host::host().and_then(|h| h.video_memory()).is_some_and(|[budget, ..]| budget <= 12 << 30);
+    *AHEAD.get_or_init(|| {
+        std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if small() { 4 } else { 12 })
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -167,6 +172,15 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    /// Whether [`Ranges::take`] would find a place for `len` bytes.
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
 }
 
 /// A part of a block.
@@ -228,15 +242,22 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        // The fullest ripe block it fits in (best fit), not the first: pieces
+        // let go leave holes, and a first fit spread a few textures over many
+        // blocks; on an RTX 4060 1.6-2.0 GB of 4 GB of blocks were free while
+        // textures waited for room (run t2-ram2666). The emptiest blocks then
+        // drain and go back to the card (`rested`).
+        let fullest = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.fits(len, align)).map(|b| (b.free.free_bytes(), i)))
+            .min();
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
-            }
+        if let Some((_, i)) = fullest
+            && let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align))
+        {
+            found = Some((i, start));
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -356,6 +377,33 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Blocks of textures in the PC's memory, which only the card reads
+/// ([`ram_textures`]), and the bytes of pieces taken from them.
+static TEXTURES_RAM: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE));
+static RAM_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_TEXTURE_RAM=1`: textures that find the card at its line
+/// (`resource::card_room`) are made in blocks of the PC's memory instead of
+/// waiting, up to `VICTORY_TEXTURE_RAM_MB` (4096) and while the PC keeps 4 GiB
+/// free (`resource::room`). The card reads them over the bus: slower, not
+/// black, and at every level. Unlike `VICTORY_TEXTURE_SPILL`, the system is not
+/// left to choose what leaves the card's memory: there it moved the card
+/// copies of title buffers out and the world went from 8 to 2.3 fps (runs
+/// s1-spill, s2-spillprio). Off by default.
+pub(crate) fn ram_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_RAM"))
+}
+
+/// The bytes of textures in the PC's memory ([`ram_textures`]) and the most.
+pub(crate) fn ram_held() -> [u64; 2] {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_RAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20
+    });
+    [RAM_HELD.load(Ordering::Relaxed), most]
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
@@ -416,6 +464,8 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// A piece of [`TEXTURES_RAM`].
+    ram: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -452,8 +502,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if gone.ram {
+                RAM_HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&TEXTURES_RAM).give(gone.piece, now());
+            } else {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                lock(&TEXTURES).give(gone.piece, now());
+            }
         }
         left
     }
@@ -479,9 +534,9 @@ fn made_now(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, ram: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, ram }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -521,11 +576,25 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    // Past the card's line, the PC's memory ([`ram_textures`]).
+    let ram = ram_textures() && !crate::resource::card_room_lately();
+    let pool = if ram { &TEXTURES_RAM } else { &TEXTURES };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        let properties = if ram {
+            // System memory only the card reads.
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+        };
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Properties: properties,
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
         };
@@ -549,15 +618,19 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            if ram {
+                RAM_HELD.fetch_add(piece.len, Ordering::Relaxed);
+            } else {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+            }
+            give_back_with(&made, piece, ram);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -573,7 +646,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             None
         }
     }
@@ -595,6 +668,20 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn a_piece_goes_to_the_fullest_block_it_fits_in() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        // Block 0 empty, block 1 with a sixteenth free: a small piece goes to 1.
+        pool.add(0, 0);
+        pool.add(1, 0);
+        pool.blocks[1].as_mut().unwrap().free.take(BLOCK - BLOCK / 16, 1).unwrap();
+        let (c, _, _) = pool.take(BLOCK / 32, 1, 0, || None).unwrap();
+        assert_eq!(c.block, 1);
+        // One that only the emptier block holds goes there.
+        let (d, _, _) = pool.take(BLOCK / 8, 1, 0, || None).unwrap();
+        assert_eq!(d.block, 0);
     }
 
     #[test]

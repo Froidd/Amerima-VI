@@ -1705,6 +1705,22 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    card_room(memory) || ram_room()
+}
+
+/// Whether textures may go on into the PC's memory (`crate::pool::ram_textures`):
+/// under that pool's most, and while the PC has 4 GiB of memory and commit
+/// free (the title's own memory comes first).
+#[cfg(windows)]
+fn ram_room() -> bool {
+    let [held, most] = crate::pool::ram_held();
+    crate::pool::ram_textures() && held < most && crate::residency::headroom().is_some_and(|free| free > 4 << 30)
+}
+
+/// [`room`] in the card's memory alone: where a new texture is made
+/// (`crate::pool::texture`).
+#[cfg(windows)]
+pub(crate) fn card_room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1789,6 +1805,22 @@ pub(crate) fn targets_room_kept() -> u64 {
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
+}
+
+/// [`card_room`] as it was at most a tenth of a second ago (as
+/// [`room_lately`]), asked for each texture made.
+#[cfg(windows)]
+pub(crate) fn card_room_lately() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let room = card_room(crate::host::host().and_then(|h| h.video_memory()));
+    LAST.store((tenth << 1) | u64::from(room), Relaxed);
+    room
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
