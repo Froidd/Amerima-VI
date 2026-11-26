@@ -11,7 +11,7 @@ rem it in the console before running this file.
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%USERPROFILE%\Downloads\GTA\GTA6.Xbox.v1.0.2.1"
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\Froidd\Downloads\GTAVI"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo Set VICTORY_GAME_DIR to the folder containing game_scarlett_master.exe 1>&2
   echo Currently: %VICTORY_GAME_DIR% 1>&2
