@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast]
 rem   pareto-residency  the RTX-tested residency settings (default)
 rem   rtx4060           8 GB cards (RTX 4060): 1080p, ray-traced light on, textures
-rem                     no larger than 2,048 texels and the ones past the card's memory in
+rem                     no larger than 1,024 texels and the ones past the card's memory in
 rem                     the PC's (they were black on 8 GB otherwise)
 rem   rtx4060-fast      the same without ray-traced light: faster, darker in the shade
 set "profile=%~1"
@@ -27,8 +27,10 @@ if not exist "%runner%" (
 if /i "%profile%"=="pareto-residency" goto switches
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-4060"
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
-if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=2"
-if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=2048"
+if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
+if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
+rem A CPU read waits for the card only where shaders wrote lately (+20 % in light scenes).
+if not defined VICTORY_LEARNED_WRITES set "VICTORY_LEARNED_WRITES=1"
 if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
 rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).

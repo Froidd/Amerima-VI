@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Rtx4060      8 GB cards: Series S at 1080p, textures no larger than 2,048 texels and those past
+# -Rtx4060      8 GB cards: Series S at 1080p, textures no larger than 1,024 texels and those past
 #               the card's memory in the PC's (on 8 GB they were black otherwise), the 4060's warm cache
 # -FullTextures with -Rtx4060: every texture level (sharper, but black surfaces on 8 GB)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
@@ -36,7 +36,8 @@ if ($Rtx4060) {
     $settings.VICTORY_AMBIENT_AIR = '1.5'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
     $settings.VICTORY_THIN_THREADS = '5'; $settings.VICTORY_JOIN_PARTS = '4'
     $settings.VICTORY_TEXTURE_RAM = '1'
-    if (-not $FullTextures) { $settings.VICTORY_TEXTURE_DROP_MIPS = '2'; $settings.VICTORY_TEXTURE_DROP_MIPS_FLOOR = '2048' }
+    $settings.VICTORY_LEARNED_WRITES = '1'
+    if (-not $FullTextures) { $settings.VICTORY_TEXTURE_DROP_MIPS = '3'; $settings.VICTORY_TEXTURE_DROP_MIPS_FLOOR = '1024' }
     if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'VIctory\cache-4060' }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
