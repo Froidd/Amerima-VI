@@ -4006,9 +4006,10 @@ fn buffer_uav(
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
 /// typed resource's. A view of a typed texture in another format of its
-/// family takes the texture's format.
-/// shortcut: such a view (sRGB of UNORM, say) reads without its
-/// conversion; cast with castable formats if colors come out wrong.
+/// family takes the texture's format, except a shader view in the sRGB or
+/// the linear twin of the texture's format, which keeps it where the host
+/// casts fully typed formats ([`gamma_cast`]).
+/// shortcut: other such views read without their conversion.
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4059,10 +4060,59 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if let Some(format) = format
         && !typeless
+        && !gamma_cast(own, view, unordered)
     {
         *format = d.Format;
     }
     true
+}
+
+/// The (sRGB, linear) twins of the formats a title views both ways: RGBA8,
+/// BGRA8, BGRX8, BC1, BC2, BC3, BC7.
+const GAMMA_TWINS: [(u32, u32); 7] = [(29, 28), (91, 87), (93, 88), (72, 71), (75, 74), (78, 77), (99, 98)];
+
+/// Whether `view` is the sRGB or the linear twin of `own` ([`GAMMA_TWINS`]).
+fn gamma_twins(own: u32, view: u32) -> bool {
+    GAMMA_TWINS.iter().any(|&(s, l)| (own, view) == (s, l) || (own, view) == (l, s))
+}
+
+/// Whether a shader view in format `view` of a typed texture in format
+/// `own` keeps its format: `view` is its sRGB or linear twin
+/// ([`gamma_twins`]) and the host casts fully typed formats
+/// (`CastingFullyTypedFormatSupported`, D3D12 Options3). Giving such a view
+/// the texture's format dropped the conversion: an sRGB view of a UNORM
+/// texture read its texels as linear, brighter, and a linear view of an sRGB
+/// texture read them converted, darker and more saturated, as the owner of an
+/// RTX 4060 saw the picture. Unordered access views have no sRGB on the host
+/// and stay as they were. After Connor W.'s 13dd156 in Froidd/Amerima-VI,
+/// itself after fxceless/victory-fork#644 (RGBA8).
+fn gamma_cast(own: u32, view: u32, unordered: bool) -> bool {
+    if unordered || !gamma_twins(own, view) {
+        return false;
+    }
+    static CASTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let casts = *CASTS.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: writes `options`, of the size given.
+        let ok = host().is_some_and(|h| unsafe {
+            h.device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .is_ok()
+        });
+        let casts = ok && options.CastingFullyTypedFormatSupported.as_bool();
+        tracing::info!(casts, "host casts fully typed formats (sRGB views of linear textures)");
+        casts
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        static SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(own, view)) {
+            seen.push((own, view));
+            tracing::info!(texture = own, view, kept = casts, "a shader view in the sRGB or linear twin of its texture's format");
+        }
+    }
+    casts
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -4964,6 +5014,15 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamma_twins_are_the_srgb_and_linear_formats_of_one_family() {
+        // RGBA8 both ways, BC1 and BC7, BGRX8.
+        assert!(gamma_twins(28, 29) && gamma_twins(29, 28));
+        assert!(gamma_twins(71, 72) && gamma_twins(98, 99) && gamma_twins(93, 88));
+        // The same format, another member of the family, another family.
+        assert!(!gamma_twins(28, 28) && !gamma_twins(28, 30) && !gamma_twins(28, 71));
+    }
 
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.
