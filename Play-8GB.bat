@@ -58,16 +58,21 @@ rem texture levels the title does not hold are not allocated (saved ~3 GB of car
 if not defined VICTORY_LEVELS_ON_DEMAND    set "VICTORY_LEVELS_ON_DEMAND=1"
 
 :launch
-if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem info level: includes the per-frame timing lines I need to tune speed
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=info"
+set "LOGDIR=%~dp0..\victory-logs"
+mkdir "%LOGDIR%" >nul 2>&1
+set "LOGFILE=%LOGDIR%\last-run.log"
 echo.
 echo Game  : %VICTORY_GAME_DIR%\game_scarlett_master.exe
 echo Runner: %runner%
+echo Log   : %LOGFILE%
 echo Starting - close the game window to quit.
 rem Series X: on 8 GB NVIDIA cards series-s was reported to lose head/skin meshes.
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath $env:LOGFILE"
 set "rc=%errorlevel%"
 echo.
-echo victory.exe exited with code %rc%
+echo Game exited. Log saved to %LOGFILE%
 pause
 exit /b %rc%
 
