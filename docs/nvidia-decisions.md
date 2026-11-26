@@ -60,6 +60,13 @@ Branch `nvidia-lowmem`, started 2026-11-26 from `f4b48ad`.
 
 ## Needs the owner
 
+- **RAM speed (BIOS).** Two unmatched modules run at 2,400 MT/s: a Kingston
+  FURY KF3200C16D4/16GX (3,200 with XMP) and a Kingston 99U5734-036.A00G
+  (2,666). The submitting thread spends 30-40 ms a frame copying title memory
+  (about 117 MB a frame): 2,666 (both modules' rating) is about 11 % more
+  bandwidth, 3,200 with XMP about 33 % if the 2,666 module holds it (test with
+  a memory test before playing). Not changed here: a firmware setting.
+
 - The page file is system-managed (32 GB allocated), not a fixed 48-64 GB.
   Changing it is a system setting left to the owner.
 - NVIDIA Control Panel > Manage 3D settings > Shader Cache Size: set it to
