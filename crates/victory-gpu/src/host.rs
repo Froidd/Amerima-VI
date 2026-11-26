@@ -8657,6 +8657,36 @@ struct Presenter {
     panel: panel::Panel,
 }
 
+/// Debugging aid: `VICTORY_FRAME_TIMES=<file>` writes a line per presented
+/// frame, the seconds since the first, the milliseconds since the one
+/// before and its draws, for medians and 1% lows of a run (the frame-rate
+/// line averages a second).
+#[cfg(feature = "diagnostics")]
+fn note_frame_time() {
+    use std::io::Write;
+    static FILE: OnceLock<Option<Mutex<(std::fs::File, std::time::Instant, std::time::Instant, u64)>>> = OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_FRAME_TIMES")?;
+        let now = std::time::Instant::now();
+        std::fs::File::create(path).ok().map(|f| Mutex::new((f, now, now, crate::draw::drawn())))
+    }) else {
+        return;
+    };
+    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let (start, last) = (file.1, file.2);
+    file.2 = now;
+    let drawn = crate::draw::drawn();
+    let draws = drawn.saturating_sub(std::mem::replace(&mut file.3, drawn));
+    // Unbuffered: a run is ended by stopping the process.
+    let _ = writeln!(
+        file.0,
+        "{:.3} {:.2} {draws}",
+        (now - start).as_secs_f64(),
+        (now - last).as_secs_f64() * 1e3
+    );
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -8696,6 +8726,8 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        #[cfg(feature = "diagnostics")]
+        note_frame_time();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
