@@ -2962,7 +2962,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
-                    if let Some(_read) = copy_blocked(written, dst, src, len) {
+                    if let Some(_read) = copy_blocked(written, dst, src, len)
+                        && (learned_must_wait(src, src + len) || learned_must_wait(dst, dst + len))
+                    {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
@@ -2976,7 +2978,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
-                    if read_blocked(written, src, len) {
+                    if read_blocked(written, src, len) && learned_must_wait(src, src + len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
@@ -2987,7 +2989,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    if touches(written, at, at + len) {
+                    if touches(written, at, at + len) && learned_must_wait(at, at + len) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
@@ -8458,6 +8460,78 @@ unsafe extern "system" {
 fn direct_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LEARNED_WRITES=1` (off by default): a CPU read that meets what
+/// flights declare written ([`blocked_by`]) waits only if shaders were seen
+/// writing a 64 KiB page of it lately ([`LEARN_FRAMES`] frames). Flights
+/// declare whole buffers (the title's 174 MB heap buffer is one unordered
+/// view), so a fill of 480 bytes or a 20 KB buffer copy far from anything the
+/// card writes waited for the whole line (34-50 ms a frame on an i5-12400F,
+/// 57-100 ms in Ace-Jay/mandy-help- d09671f, whose idea this is). Pages are
+/// learned where what shaders wrote goes into title memory
+/// (`crate::watch::landing`: buffer copies, card copies and landings;
+/// `crate::texback`: textures), not only in [`write_mapped`] as there, which a
+/// card copy's merge does not go through. Until [`LEARN_WARMUP`] frames after
+/// the first page every such read waits, as before.
+/// Risk: a page shaders write for the first time after the warm-up is read a
+/// flight early once.
+fn learned_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LEARNED_WRITES"))
+}
+
+/// 64 KiB pages of title memory shaders wrote, with the frame they last did,
+/// and the frame of the first.
+static LEARNED: Mutex<Option<(std::collections::HashMap<usize, u64>, u64)>> = Mutex::new(None);
+const LEARN_FRAMES: u64 = 64;
+const LEARN_WARMUP: u64 = 300;
+/// Reads that met a declared write: waited, and let through.
+static LEARNED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What shaders wrote goes into title memory at `[at, at + len)`.
+pub(crate) fn learn_written(at: usize, len: usize) {
+    if len == 0 || !learned_writes() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut learned = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let (pages, _) = learned.get_or_insert_with(|| (std::collections::HashMap::new(), frame));
+    for page in (at >> 16)..=((at + len - 1) >> 16) {
+        pages.insert(page, frame);
+    }
+}
+
+/// Whether a read of `[from, to)` that meets a declared write still waits
+/// ([`learned_writes`]).
+fn learned_must_wait(from: usize, to: usize) -> bool {
+    if !learned_writes() || to <= from {
+        return true;
+    }
+    let frame = crate::frame::current();
+    let learned = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let wait = match learned.as_ref() {
+        None => true,
+        Some((_, first)) if frame < first + LEARN_WARMUP => true,
+        Some((pages, _)) => {
+            ((from >> 16)..=((to - 1) >> 16)).any(|page| pages.get(&page).is_some_and(|&seen| seen + LEARN_FRAMES >= frame))
+        }
+    };
+    let pages = learned.as_ref().map_or(0, |(p, _)| p.len());
+    drop(learned);
+    LEARNED_STATS[usize::from(!wait)].fetch_add(1, Ordering::Relaxed);
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    if now.saturating_sub(SAID.load(Ordering::Relaxed)) > 5_000 {
+        SAID.store(now, Ordering::Relaxed);
+        tracing::info!(
+            pages,
+            waited = LEARNED_STATS[0].load(Ordering::Relaxed),
+            let_through = LEARNED_STATS[1].load(Ordering::Relaxed),
+            "learned GPU writes (VICTORY_LEARNED_WRITES): reads that met a declared write, since the start"
+        );
+    }
+    wait
 }
 
 /// Copies host memory into title memory after a submission (what shaders
