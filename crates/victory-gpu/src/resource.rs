@@ -1271,8 +1271,8 @@ fn fills(desc: &ResourceDesc) -> bool {
 }
 
 /// How many of its largest levels the host copy of a texture described by
-/// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the
-/// default, leaves out none). Each level left out divides the
+/// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0 leaves none;
+/// unset, it is 1 on a card whose memory budget is under 8.5 GiB, else 0). Each level left out divides the
 /// texture's bytes by about four: on an 8 GB card the textures picked by index
 /// stop at the memory budget with about 15,000 more due, and the GPU time
 /// per frame triples (RTX 4060 Ti, first room). Only 2D textures the
@@ -1287,10 +1287,19 @@ pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
     const TEXTURE_2D: u32 = 3;
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let n = *N.get_or_init(|| {
+        // Unset: one level on a card whose memory budget is under 8.5 GiB
+        // (an 8 GB card's is about 7 GiB; 10 and 12 GB cards stay above it),
+        // none elsewhere. Fixed for the run: views shift their levels by it.
+        let auto = || {
+            let budget = crate::host::host()
+                .and_then(|h| h.video_memory())
+                .map_or(u64::MAX, |m| m[0]);
+            u32::from(budget < (17u64 << 29))
+        };
         std::env::var("VICTORY_TEXTURE_DROP_MIPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
+            .unwrap_or_else(auto)
             .min(4)
     });
     if n == 0 || !fills(desc) || desc.dimension != TEXTURE_2D || desc.sample_count > 1 {

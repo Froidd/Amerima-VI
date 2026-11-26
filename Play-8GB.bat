@@ -47,6 +47,7 @@ if not defined VICTORY_WIDE_TEXTURES      set "VICTORY_WIDE_TEXTURES=1"
 rem --- 8 GB VRAM: keep card-resident buffers to 1 GB so textures have room ---
 if not defined VICTORY_CARD_BUFFERS_MIN_MB set "VICTORY_CARD_BUFFERS_MIN_MB=1"
 if not defined VICTORY_CARD_BUFFERS_MB     set "VICTORY_CARD_BUFFERS_MB=1024"
+rem (automatic on cards under 8.5 GiB budget; set here too so it is explicit)
 rem drop each big texture's largest mip: ~210 ms/frame instead of ~430 on a 4060 Ti 8 GB
 if not defined VICTORY_TEXTURE_DROP_MIPS   set "VICTORY_TEXTURE_DROP_MIPS=1"
 rem texture levels the title does not hold are not allocated (saved ~3 GB of card)
