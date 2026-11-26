@@ -68,3 +68,38 @@ before). Same picture.
    recorder's captures hang the card in a replay (0x887A0006, as the doc says).
 
 Not planned: anything DXR-based; changing what the title sees of memory.
+
+## Progress (2026-11-26 evening)
+
+Done and measured (owner's save, Series S, 1080p): the card budget for buffer
+copies (3.6 -> 8 fps), five list threads and four parts on six cores
+(158 -> 120 ms), the owner's RAM from 2,400 to 2,666 MT/s in the BIOS
+(120 -> 111 ms, 9.0 fps), black textures with `VICTORY_TEXTURE_DROP_MIPS=3`
+(capped at 1,024 texels) in the rtx4060 profiles.
+
+Notes taken from Froidd/Amerima-VI (ROADMAP P-6, P-7; commits by Connor W.):
+
+- Black faces and posters there were the same cause as here: slots picked by
+  index that no host copy was made for yet. Their open item: serve the slots
+  draws read on screen first, not every slot alike (a priority by what is
+  drawn, as an engine's streamer does).
+- `VICTORY_MISSING_TEXTURES=magenta` (006c497, cherry-picked): a slot without
+  a texture reads magenta, so a surface black for want of a texture and one
+  black for want of light show apart in one picture.
+- sRGB and linear twin views (13dd156, ported): a linear view of an sRGB
+  texture read converted texels, darker and more saturated. Not yet run in
+  the title.
+
+In the tree, not committed until measured: the texture pool picks the
+fullest block a piece fits (1.6-2.0 GB of 4 GB of blocks were free while
+textures waited), makes 4 blocks ahead on cards of 12 GiB or less (12 were
+768 MB), and with `VICTORY_TEXTURE_RAM=1` makes textures that find the card
+at its line in blocks of the PC's memory (custom heap, L0, no CPU access)
+instead of letting the system move the card copies out. The aim: every
+texture level and ray tracing together on 8 GB.
+
+Next research item: the title's own streamer chooses texture levels by
+distance within a budget for the console's memory; if that budget can be
+found (a number in code or data, or an answer of the runtime's), lowering
+it would make the title keep what fits, by distance, without capping
+textures.
