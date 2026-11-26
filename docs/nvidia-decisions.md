@@ -37,6 +37,27 @@ Branch `nvidia-lowmem`, started 2026-11-26 from `f4b48ad`.
   owner asked for 1080p and the monitor is 1080p. Not a hidden quality cut: it
   is the owner's resolution.
 
+## Decisions made while working
+
+- **Black textures (asked for by the owner twice).** The house, deck and
+  railings of the owner's save were black in the G-buffer's albedo: their
+  textures waited for room on the card (6.2 GB of them in slots against about
+  2 GB of room). Letting them go past the budget (`VICTORY_TEXTURE_SPILL=1`)
+  textured them but cut the frame rate to a third. Leaving out the largest
+  levels does it without that: `VICTORY_TEXTURE_DROP_MIPS=3` with
+  `VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024` (no level over 1,024 texels; 1.35 GB
+  less on the card) textured them (run d5). That is a quality cut: textures
+  are blurrier up close. It stays a named option (off in the code); **the
+  4060 profiles turn it on**, because without it the same surfaces are black,
+  which the acceptance rules rank worse. `-FullTextures` in `scripts\play.ps1`
+  turns it off.
+- **Saturated colours (owner's report).** Not the presentation: the title
+  presents two R8G8B8A8_UNORM planes in color space 0 (sRGB, SDR; HDR is off),
+  and the compositor converts nothing twice. What remains is the title's own
+  frame: with rays off everything the sun does not hit lacks its bounce light
+  (high contrast, trees orange-brown), and on Series S the title upscales with
+  FSR 4, whose 8-bit network runs translated (the sky is banded).
+
 ## Needs the owner
 
 - The page file is system-managed (32 GB allocated), not a fixed 48-64 GB.
