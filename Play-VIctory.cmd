@@ -1,7 +1,14 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not "%~1"=="" if /i not "%~1"=="pareto-residency" (
-  echo Usage: Play-VIctory.cmd pareto-residency 1>&2
+rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast]
+rem   pareto-residency  the RTX-tested residency settings (default)
+rem   rtx4060           8 GB cards (RTX 4060): 1080p, ray-traced light on, textures
+rem                     no larger than 1,024 texels (they were black on 8 GB otherwise)
+rem   rtx4060-fast      the same without ray-traced light: faster, darker in the shade
+set "profile=%~1"
+if "%profile%"=="" set "profile=pareto-residency"
+if /i not "%profile%"=="pareto-residency" if /i not "%profile%"=="rtx4060" if /i not "%profile%"=="rtx4060-fast" (
+  echo Usage: Play-VIctory.cmd [pareto-residency ^| rtx4060 ^| rtx4060-fast] 1>&2
   exit /b 2
 )
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
@@ -10,11 +17,19 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   exit /b 2
 )
 set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+if /i not "%profile%"=="pareto-residency" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
 )
+if /i "%profile%"=="pareto-residency" goto switches
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-4060"
+if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
+if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
+if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
+if /i "%profile%"=="rtx4060" if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
+:switches
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
@@ -36,5 +51,14 @@ if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem After a crash the title leaves a minidump in its temp folder, and the next
+rem boots crash or hang on the loading screen (Ace-Jay/mandy-help- handoff):
+rem moved aside first.
+set "data=%VICTORY_DATA_DIR%"
+if not defined data set "data=%LOCALAPPDATA%\VIctory\data"
+if exist "%data%\7952987A\temp\" (
+  if not exist "%data%\crash-reports\" mkdir "%data%\crash-reports"
+  move /y "%data%\7952987A\temp" "%data%\crash-reports\temp-%RANDOM%%RANDOM%" >nul
+)
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%

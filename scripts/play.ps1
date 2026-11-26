@@ -2,6 +2,9 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -Rtx4060      8 GB cards: Series S at 1080p, textures no larger than 1,024 texels (on 8 GB
+#               they were black otherwise; blurrier up close), the 4060's warm cache
+# -FullTextures with -Rtx4060: every texture level (sharper, but black surfaces on 8 GB)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -9,6 +12,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$Rtx4060,
+    [switch]$FullTextures,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -24,6 +29,14 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+$console = @()
+if ($Rtx4060) {
+    $console = @('--console', 'series-s')
+    $settings.VICTORY_DISPLAY_MODE = '1920x1080'; $settings.VICTORY_LEVELS_ON_DEMAND = '1'
+    $settings.VICTORY_AMBIENT_AIR = '1.5'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    if (-not $FullTextures) { $settings.VICTORY_TEXTURE_DROP_MIPS = '3'; $settings.VICTORY_TEXTURE_DROP_MIPS_FLOOR = '1024' }
+    if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'VIctory\cache-4060' }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
@@ -35,4 +48,4 @@ Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-O
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try { & $victory run $Exe @console --execute } finally { Pop-Location }
