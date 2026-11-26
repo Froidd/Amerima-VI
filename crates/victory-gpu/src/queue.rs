@@ -671,6 +671,21 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
     // caller using a different layout can still present its base plane safely.
     let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
+    // The color spaces the title gives its planes, once (they are not used:
+    // presentation is SDR).
+    static SPACES: std::sync::Once = std::sync::Once::new();
+    SPACES.call_once(|| {
+        let space = |plane: *const u8| {
+            let mut word = [0; 4];
+            crate::host::read_into(plane.wrapping_add(std::mem::offset_of!(RetailPlane, color_space)), &mut word)
+                .then(|| u32::from_ne_bytes(word))
+        };
+        tracing::info!(
+            first = ?space(parameters.cast()),
+            second = ?space(second),
+            "the color spaces of the presented planes"
+        );
+    });
     let mut prefix = [0; size_of::<Plane>()];
     if !crate::host::read_into(second, &mut prefix) {
         return None;

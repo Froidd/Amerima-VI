@@ -8860,7 +8860,8 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
             }
-            if crate::resource::held_only() {
+            // (Also when `VICTORY_TEXTURE_DROP_MIPS` begins host copies below level 0.)
+            if crate::resource::held_only() || crate::resource::HELD[0].load(Ordering::Relaxed) > 0 {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(
@@ -9034,6 +9035,18 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
+        if let Some((over, ..)) = planes {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            // SAFETY: a live overlay resource.
+            let over_format = unsafe { over.GetDesc() }.Format.0;
+            ONCE.call_once(|| {
+                tracing::info!(
+                    scene = desc.Format.0,
+                    over = over_format,
+                    "two presented planes composed into R8G8B8A8_UNORM (formats as DXGI numbers)"
+                )
+            });
+        }
         let format = if planes.is_some() {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
