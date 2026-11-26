@@ -1296,6 +1296,34 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+/// `VICTORY_TEXTURE_DROP_MIPS=<n>` (off: 0) and `VICTORY_TEXTURE_DROP_MIPS_FLOOR=<texels>`
+/// (2048): the host copy of a 2D texture the title fills begins below its
+/// largest levels, up to n of those whose longer side is over the floor
+/// ([`levels_dropped`]), as it begins at the first level views show
+/// ([`base_level`]; views shift by `descriptor::host` `from_base`). A named
+/// option, off by default: up close such textures are blurrier. On an RTX
+/// 4060 (budget 6.7 GB) the title's textures in slots took 6.2 GB beside 1.2
+/// GB of render targets and 1 GB of buffer copies; 1,300 slots waited for
+/// room, the oldest 2,102 frames, and the house and deck of the owner's save
+/// were black in the albedo (run t1-targets). Other 8 GB forks do the same
+/// (fxceless/victory-fork PR #610, soldsawn/victory-nvidia-8gb).
+#[cfg(windows)]
+fn drop_mips() -> (u32, u64) {
+    static DROP: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (read("VICTORY_TEXTURE_DROP_MIPS").unwrap_or(0).min(8) as u32, read("VICTORY_TEXTURE_DROP_MIPS_FLOOR").unwrap_or(2048))
+    })
+}
+
+/// How many of the largest levels [`drop_mips`] leaves out of a texture
+/// described by `desc`: at most `n`, each with its longer side over `floor`.
+#[cfg(any(windows, test))]
+fn levels_dropped(desc: &ResourceDesc, (n, floor): (u32, u64)) -> u32 {
+    let side = desc.width.max(u64::from(desc.height));
+    (0..n).take_while(|&level| side >> level > floor).count() as u32
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
@@ -1584,6 +1612,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }
+        }
+        if shape_fits && texture.is_none() && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+            base = base.max(base_level(&r.desc, levels_dropped(&r.desc, drop_mips())));
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -3325,6 +3356,28 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn drop_mips_leaves_out_only_levels_over_the_floor() {
+        let desc = |width: u64, height: u32| ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width,
+            height,
+            depth_or_array_size: 1,
+            mip_levels: 13,
+            format: 71,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(levels_dropped(&desc(4096, 4096), (0, 2048)), 0);
+        assert_eq!(levels_dropped(&desc(4096, 4096), (2, 2048)), 1);
+        assert_eq!(levels_dropped(&desc(4096, 2048), (3, 1024)), 2);
+        assert_eq!(levels_dropped(&desc(2048, 512), (2, 2048)), 0);
+        assert_eq!(levels_dropped(&desc(1024, 4096), (4, 512)), 3);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
