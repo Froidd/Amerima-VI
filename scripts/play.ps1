@@ -34,6 +34,7 @@ if ($Rtx4060) {
     $console = @('--console', 'series-s')
     $settings.VICTORY_DISPLAY_MODE = '1920x1080'; $settings.VICTORY_LEVELS_ON_DEMAND = '1'
     $settings.VICTORY_AMBIENT_AIR = '1.5'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    $settings.VICTORY_THIN_THREADS = '5'; $settings.VICTORY_JOIN_PARTS = '4'
     if (-not $FullTextures) { $settings.VICTORY_TEXTURE_DROP_MIPS = '3'; $settings.VICTORY_TEXTURE_DROP_MIPS_FLOOR = '1024' }
     if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'VIctory\cache-4060' }
 }

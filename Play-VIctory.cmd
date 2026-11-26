@@ -28,6 +28,10 @@ if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\c
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
 if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
 if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
+rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
+rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
+if not defined VICTORY_THIN_THREADS set "VICTORY_THIN_THREADS=5"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=4"
 if /i "%profile%"=="rtx4060" if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
 :switches
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
