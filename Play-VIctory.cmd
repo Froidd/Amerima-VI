@@ -1,0 +1,72 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast]
+rem   pareto-residency  the RTX-tested residency settings (default)
+rem   rtx4060           8 GB cards (RTX 4060): 1080p, ray-traced light on, textures
+rem                     no larger than 1,024 texels and the ones past the card's memory in
+rem                     the PC's (they were black on 8 GB otherwise)
+rem   rtx4060-fast      the same without ray-traced light: faster, darker in the shade
+set "profile=%~1"
+if "%profile%"=="" set "profile=pareto-residency"
+if /i not "%profile%"=="pareto-residency" if /i not "%profile%"=="rtx4060" if /i not "%profile%"=="rtx4060-fast" (
+  echo Usage: Play-VIctory.cmd [pareto-residency ^| rtx4060 ^| rtx4060-fast] 1>&2
+  exit /b 2
+)
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+  echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
+  exit /b 2
+)
+set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+if /i not "%profile%"=="pareto-residency" set "runner=%~dp0target\release\victory.exe"
+if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
+if not exist "%runner%" (
+  echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
+  exit /b 2
+)
+if /i "%profile%"=="pareto-residency" goto switches
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-4060"
+if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
+if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
+if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
+rem A CPU read waits for the card only where shaders wrote lately (+20 % in light scenes).
+if not defined VICTORY_LEARNED_WRITES set "VICTORY_LEARNED_WRITES=1"
+if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
+rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
+rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
+if not defined VICTORY_THIN_THREADS set "VICTORY_THIN_THREADS=5"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=4"
+if /i "%profile%"=="rtx4060" if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
+:switches
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
+if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
+if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"
+if not defined VICTORY_CARD_REHASH_RUNS set "VICTORY_CARD_REHASH_RUNS=1"
+if not defined VICTORY_JOIN_COPIES set "VICTORY_JOIN_COPIES=1"
+if not defined VICTORY_INDIRECT_WINDOW set "VICTORY_INDIRECT_WINDOW=1"
+if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
+if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
+if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
+if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
+if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
+if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
+if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
+if not defined VICTORY_THIN set "VICTORY_THIN=1"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
+if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
+if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
+if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem After a crash the title leaves a minidump in its temp folder, and the next
+rem boots crash or hang on the loading screen (Ace-Jay/mandy-help- handoff):
+rem moved aside first.
+set "data=%VICTORY_DATA_DIR%"
+if not defined data set "data=%LOCALAPPDATA%\VIctory\data"
+if exist "%data%\7952987A\temp\" (
+  if not exist "%data%\crash-reports\" mkdir "%data%\crash-reports"
+  move /y "%data%\7952987A\temp" "%data%\crash-reports\temp-%RANDOM%%RANDOM%" >nul
+)
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+exit /b %errorlevel%

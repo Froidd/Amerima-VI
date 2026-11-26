@@ -4,6 +4,37 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(any(windows, test))]
+const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
+
+#[cfg(any(windows, test))]
+fn skip_cpu_check(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(any(windows, test))]
+fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
+    if has_avx2 || skip_cpu_check(skip_env) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this CPU does not support AVX2, which Xbox Series titles require; \
+         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+    );
+}
+
+/// Pre-flight check before executing title code: Xbox Series binaries are
+/// compiled for Zen 2 and require AVX2.
+#[cfg(windows)]
+fn check_cpu_features() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = true;
+    let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
+    check_cpu_features_with(has_avx2, skip.as_deref())
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -16,6 +47,9 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    if execute {
+        check_cpu_features()?;
+    }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
@@ -36,6 +70,7 @@ pub fn run(
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
+    let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -78,6 +113,32 @@ pub fn run(
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
+    let imported: Vec<&str> = image
+        .info()
+        .imports
+        .iter()
+        .map(|m| m.dll.as_str())
+        .collect();
+    let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
+    let absent = absent_title_dlls(&imported, &mapped, &wanted);
+    if !absent.is_empty() {
+        let message = format!(
+            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+             incomplete; copy every file of the package next to the executable",
+            absent.join(", "),
+            title_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" },
+        );
+        println!("missing dlls   {message}");
+        // None of their imports can be bound, so the title stops at its first
+        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        if execute && matches!(unimplemented, Unimplemented::Trap) {
+            anyhow::bail!(
+                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+            );
+        }
+    }
 
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
@@ -104,6 +165,11 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -138,9 +204,14 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
+    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+<<<<<<< HEAD
     rage_debug_info(image.base(), image.info().size_of_image as usize);
+=======
+    poke(image.base(), image.info().size_of_image as usize);
+>>>>>>> nvidia-lowmem
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -188,6 +259,7 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+<<<<<<< HEAD
 /// Debugging aid: `VICTORY_RAGE_DEBUGINFO=<seconds>` has the title write
 /// its own "DEBUG INFO" block (the one its crash handler attaches: frame,
 /// streaming requests, tile heap, memory, mission, camera, pools) every that
@@ -246,6 +318,32 @@ fn rage_debug_info(base: usize, size: usize) {
                 field("Game State:")
             ));
             std::thread::sleep(std::time::Duration::from_secs(every));
+=======
+/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
+/// each title+rva twice a second. A title that ends itself when its main
+/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// through slower frames with its tick flag poked. The address must be
+/// writable title data.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn poke(base: usize, size: usize) {
+    let Ok(list) = std::env::var("VICTORY_POKE") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let pokes: Vec<(usize, u8)> = list
+        .split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect();
+    std::thread::spawn(move || {
+        loop {
+            for &(rva, byte) in &pokes {
+                // SAFETY: a byte inside the mapped image, checked above.
+                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+>>>>>>> nvidia-lowmem
         }
     });
 }
@@ -254,6 +352,25 @@ fn rage_debug_info(base: usize, size: usize) {
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// The DLLs among `imported` (the main image's static imports) that must
+/// come from the title's folder (`wanted`) but were not mapped from it:
+/// none of their imports can be bound. Each named once, case ignored.
+#[cfg(any(windows, test))]
+fn absent_title_dlls(
+    imported: &[&str],
+    mapped: &[&str],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut absent: Vec<String> = Vec::new();
+    for &dll in imported {
+        let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(dll));
+        if wanted(dll) && !known(mapped) && !absent.iter().any(|a| a.eq_ignore_ascii_case(dll)) {
+            absent.push(dll.to_owned());
+        }
+    }
+    absent
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
@@ -380,9 +497,179 @@ impl LoaderLock {
     }
 }
 
+#[cfg(test)]
+mod absent_tests {
+    use super::absent_title_dlls;
+
+    #[test]
+    fn title_dlls_missing_from_the_folder_are_named_once() {
+        // The host provides kernel32, our runtime d3d12_xs; the rest are the
+        // title's own (#930: the four DLLs beside the executable missing).
+        let wanted = |dll: &str| {
+            !["KERNEL32.dll", "d3d12_xs.dll"]
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(dll))
+        };
+        let imported = [
+            "KERNEL32.dll",
+            "d3d12_xs.dll",
+            "XboxBvhBuilder.dll",
+            "MSVCP140.dll",
+            "Bink2Scarlett.dll",
+            "xboxbvhbuilder.dll",
+        ];
+        let mapped = ["msvcp140.dll"];
+        assert_eq!(
+            absent_title_dlls(&imported, &mapped, &wanted),
+            ["XboxBvhBuilder.dll", "Bink2Scarlett.dll"]
+        );
+    }
+
+    #[test]
+    fn a_complete_package_has_nothing_absent() {
+        let wanted = |dll: &str| dll.starts_with("Title");
+        assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
+        assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+/// One title-code patch for [`victory_loader::PreparedImage::patch`], with
+/// the name the run logs.
+#[cfg(windows)]
+type TitlePatch = (String, u32, Vec<u8>, Vec<u8>);
+
+/// Makes the known build's code patches in the prepared copy, then any
+/// given by hand, and logs each. The bytes each expects must all be there
+/// before any is written (a patch for another build of the title is an
+/// error and changes nothing), and a patched copy has a file name of its
+/// own. After fxceless/victory-fork#798 (Kyle S).
+#[cfg(windows)]
+fn apply_title_patches(
+    prepared: &mut victory_loader::PreparedImage,
+    build: Option<&victory_game::KnownBuild>,
+) -> Result<()> {
+    let patches = title_patches(
+        build,
+        // `VICTORY_TITLE_PATCHES=0`: none of the known build's patches (for
+        // whoever brings the title's FSR 4 path up).
+        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0"),
+        // `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`: more, for
+        // experiments; each checked like the known ones.
+        &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
+    )?;
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let runs: Vec<_> = patches
+        .iter()
+        .map(|(_, rva, old, new)| (*rva, old.clone(), new.clone()))
+        .collect();
+    prepared
+        .patch(&runs)
+        .context("title patches (VICTORY_TITLE_PATCHES=0 leaves the known build's out)")?;
+    for (name, rva, old, new) in &patches {
+        println!(
+            "title patch    +{rva:#x} {name}: {} -> {}",
+            hex(old),
+            hex(new)
+        );
+    }
+    Ok(())
+}
+
+/// The patches a run makes: the known build's when `known` (none for an
+/// unknown build), then those of `spec`, `<rva>:<old hex>:<new hex>`
+/// entries separated by commas.
+#[cfg(windows)]
+fn title_patches(
+    build: Option<&victory_game::KnownBuild>,
+    known: bool,
+    spec: &str,
+) -> Result<Vec<TitlePatch>> {
+    let mut patches = Vec::new();
+    if known {
+        for p in build.map_or(&[][..], |b| b.patches) {
+            patches.push((
+                p.name.to_owned(),
+                p.rva,
+                p.expect.to_vec(),
+                p.write.to_vec(),
+            ));
+        }
+    }
+    for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
+        let parts: Vec<&str> = one.split(':').collect();
+        anyhow::ensure!(
+            parts.len() == 3,
+            "VICTORY_TITLE_PATCH entry is not <rva>:<old>:<new>: {one}"
+        );
+        let rva = parts[0].trim();
+        let rva = rva
+            .strip_prefix("0x")
+            .or_else(|| rva.strip_prefix("0X"))
+            .unwrap_or(rva);
+        let rva = u32::from_str_radix(rva, 16)
+            .with_context(|| format!("VICTORY_TITLE_PATCH entry's RVA: {one}"))?;
+        patches.push((
+            "VICTORY_TITLE_PATCH".to_owned(),
+            rva,
+            from_hex(parts[1])?,
+            from_hex(parts[2])?,
+        ));
+    }
+    Ok(patches)
+}
+
+/// Bytes as lower-case hex.
+#[cfg(windows)]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Bytes from hex digits.
+#[cfg(windows)]
+fn from_hex(s: &str) -> Result<Vec<u8>> {
+    let s = s.trim();
+    anyhow::ensure!(
+        s.is_ascii() && s.len().is_multiple_of(2),
+        "not an even number of hex digits: {s}"
+    );
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).with_context(|| format!("not hex: {s}")))
+        .collect()
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn title_patches_come_from_the_build_and_the_switch() {
+        let build = &victory_game::KNOWN_BUILDS[0];
+        let known = super::title_patches(Some(build), true, "").unwrap();
+        assert_eq!(known.len(), build.patches.len());
+        assert!(
+            super::title_patches(Some(build), false, "")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(super::title_patches(None, true, " ").unwrap().is_empty());
+
+        let extra = super::title_patches(None, true, "0x1A2b:9090:cc90, 30:00:01").unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0].1, 0x1a2b);
+        assert_eq!(extra[0].2, [0x90, 0x90]);
+        assert_eq!(extra[0].3, [0xcc, 0x90]);
+        assert_eq!(extra[1].1, 0x30);
+        assert_eq!(super::hex(&extra[0].3), "cc90");
+        let both = super::title_patches(Some(build), true, "30:00:01").unwrap();
+        assert_eq!(both.len(), build.patches.len() + 1);
+
+        for bad in ["30:00", "zz:00:01", "30:0:01", "30:00:0g", "30:é0:01"] {
+            assert!(super::title_patches(None, true, bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn loader_lock_is_reentrant_and_exclusive() {
@@ -400,6 +687,45 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn cpu_feature_check_matches_host() {
+        let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
+        #[cfg(target_arch = "x86_64")]
+        let expected_ok =
+            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_ok = true;
+        assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod cpu_check_tests {
+    use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};
+
+    #[test]
+    fn avx2_present_passes() {
+        assert!(check_cpu_features_with(true, None).is_ok());
+        assert!(check_cpu_features_with(true, Some("0")).is_ok());
+        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn avx2_missing_fails_with_clear_error() {
+        for skip in [None, Some(""), Some("0"), Some("true")] {
+            let err = check_cpu_features_with(false, skip).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("AVX2"), "unexpected error: {msg}");
+            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
+            assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn skip_env_var_bypasses_missing_avx2() {
+        assert!(check_cpu_features_with(false, Some("1")).is_ok());
     }
 }
 
