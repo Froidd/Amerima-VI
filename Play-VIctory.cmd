@@ -31,6 +31,10 @@ if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
 if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
 rem A CPU read waits for the card only where shaders wrote lately (+20 % in light scenes).
 if not defined VICTORY_LEARNED_WRITES set "VICTORY_LEARNED_WRITES=1"
+rem The memory manager (docs\artificial-uma.md): card memory held under its budget, no residency waits
+rem for private memory, and windows in private memory read by the card in place, not copied.
+if not defined VICTORY_UMA set "VICTORY_UMA=1"
+if not defined VICTORY_INPLACE set "VICTORY_INPLACE=1"
 if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
 rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
