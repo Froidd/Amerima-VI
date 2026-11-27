@@ -858,6 +858,21 @@ Those are what the copy-back of shader writes carries.
 - A part refused is asked again a second later. The report says how many
   parts are open.
 
+### Stage 3d: parts closed for others
+
+**Runs O and P** (2026-11-27, rays on, card copies on) *(measured)*:
+
+- **World frames: p50 126 and 134 ms**, against 167 in run N without them.
+  p90 187-195 ms against 397.
+- **The CPU's copies fell to 22-25 ms** from 37.
+- **The card copied 2.3-2.8 GB every 10 s.**
+- **But 32 parts (505 of 512 MB) were opened early and kept**, and 5,500
+  to 7,000 pages a second went on to the CPU for want of a part.
+
+**Changed:** a part no copy came from for 2 s may be closed, the longest
+idle first, when another is needed under the cap (`dma::make_room`). It is
+kept 10 s for lists in the air. The report counts the parts closed.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the

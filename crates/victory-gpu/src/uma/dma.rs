@@ -139,8 +139,9 @@ fn room(size: u64) -> bool {
 }
 
 enum Part {
-    /// The heap over the part, and a buffer over all of the heap.
-    Open(ID3D12Heap, ID3D12Resource, u64),
+    /// The heap over the part, a buffer over all of the heap, its bytes, and
+    /// when a copy last came from it (`crate::host::now_ms`).
+    Open(ID3D12Heap, ID3D12Resource, u64, u64),
     /// Not opened; not asked again before this moment (`crate::host::now_ms`).
     Refused(u64),
 }
@@ -166,8 +167,41 @@ static SECTIONS: std::sync::LazyLock<Mutex<Sections>> = std::sync::LazyLock::new
 /// Since the start: bytes and copies the card made for refreshes; pages
 /// that could not go that way (no view known, a section not committed, no
 /// part opened); runs not eligible; copies taken whole by the CPU again
-/// after being declared written.
-pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// after being declared written; parts closed for others ([`make_room`]).
+pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A part no copy came from for this long may be closed for another.
+const IDLE_MS: u64 = 2000;
+
+/// Closes the parts no copy came from for [`IDLE_MS`], the longest idle
+/// first, until `size` more bytes fit under [`most`]. Closed parts are kept
+/// ten seconds (`retired`) for lists in the air that still copy from them.
+///
+/// Runs O and P (2026-11-27, rays on) opened 32 parts, 505 of the 512 MB,
+/// early, and kept them: 5,500 to 7,000 pages a second went on to the CPU
+/// for want of a part, while the parts the title wrote then were others.
+fn make_room(s: &mut Sections, size: u64, now: u64) {
+    while s.bytes + size > most() {
+        let idlest = s
+            .parts
+            .iter()
+            .filter_map(|(key, part)| match part {
+                Part::Open(_, _, _, used) if now >= used + IDLE_MS => Some((*used, *key)),
+                _ => None,
+            })
+            .min();
+        let Some((_, key)) = idlest else {
+            return;
+        };
+        if let Some(part) = s.parts.remove(&key) {
+            if let Part::Open(_, _, bytes, _) = &part {
+                s.bytes = s.bytes.saturating_sub(*bytes);
+            }
+            s.retired.push((now, part));
+            STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// The buffer to copy `len` bytes at `offset` of `section` from, and the
 /// offset in it; opens the part the first time ([`PART`], [`room`]). `None`
@@ -182,8 +216,11 @@ pub(crate) fn source(section: usize, offset: u64, len: u64) -> Option<(ID3D12Res
     let now = crate::host::now_ms();
     // Ten seconds after the title let one go, nothing in the air names it.
     s.retired.retain(|(gone, _)| now < gone + 10_000);
-    match s.parts.get(&(section, at)) {
-        Some(Part::Open(_, buffer, _)) => return Some((buffer.clone(), offset - at)),
+    match s.parts.get_mut(&(section, at)) {
+        Some(Part::Open(_, buffer, _, used)) => {
+            *used = now;
+            return Some((buffer.clone(), offset - at));
+        }
         Some(Part::Refused(until)) if now < *until => return None,
         _ => {}
     }
@@ -196,6 +233,9 @@ pub(crate) fn source(section: usize, offset: u64, len: u64) -> Option<(ID3D12Res
         return None;
     }
     // (Asked again a second later.)
+    if s.bytes + size > most() {
+        make_room(&mut s, size, now);
+    }
     if s.bytes + size > most() || !room(size) {
         s.parts.insert((section, at), Part::Refused(now + 1000));
         return None;
@@ -211,7 +251,7 @@ pub(crate) fn source(section: usize, offset: u64, len: u64) -> Option<(ID3D12Res
         Ok((heap, buffer)) => {
             crate::host::name(&buffer, || format!("title memory section {section:#x} at {at:#x}"));
             s.bytes += size;
-            s.parts.insert((section, at), Part::Open(heap, buffer.clone(), size));
+            s.parts.insert((section, at), Part::Open(heap, buffer.clone(), size, now));
             Some((buffer, offset - at))
         }
         Err(e) => {
@@ -239,7 +279,7 @@ pub(crate) fn section_gone(section: usize) {
     let now = crate::host::now_ms();
     for key in keys {
         if let Some(part) = s.parts.remove(&key) {
-            if let Part::Open(_, _, size) = &part {
+            if let Part::Open(_, _, size, _) = &part {
                 s.bytes = s.bytes.saturating_sub(*size);
             }
             s.retired.push((now, part));
@@ -253,8 +293,8 @@ pub(crate) fn report() -> Option<String> {
     if !on() {
         return None;
     }
-    static SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-    let d: Vec<u64> = (0..5)
+    static SEEN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    let d: Vec<u64> = (0..6)
         .map(|i| {
             let now = STATS[i].load(Ordering::Relaxed);
             now - SEEN[i].swap(now, Ordering::Relaxed)
@@ -265,7 +305,7 @@ pub(crate) fn report() -> Option<String> {
         (s.parts.values().filter(|p| matches!(p, Part::Open(..))).count(), s.bytes)
     };
     Some(format!(
-        "uma dma, the last ten seconds: the card copied {} MB in {} copies for refreshes of card copies; {} pages left to the CPU (no view known, a section not committed, or no part opened), {} not eligible runs, {} copies taken whole again after shaders were declared to write them; {parts} parts of sections open, {} MB of at most {} MB",
+        "uma dma, the last ten seconds: the card copied {} MB in {} copies for refreshes of card copies; {} pages left to the CPU (no view known, a section not committed, or no part opened), {} not eligible runs, {} copies taken whole again after shaders were declared to write them; {parts} parts of sections open, {} MB of at most {} MB, {} closed for others",
         d[0] >> 20,
         d[1],
         d[2],
@@ -273,5 +313,6 @@ pub(crate) fn report() -> Option<String> {
         d[4],
         bytes >> 20,
         most() >> 20,
+        d[5],
     ))
 }
