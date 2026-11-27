@@ -66,6 +66,28 @@ pub(crate) fn target(budget: u64) -> u64 {
     budget.saturating_sub(margin(budget))
 }
 
+/// With `VICTORY_UMA=1`: whether `bytes` more of the card's memory keep the
+/// process at or under the target, by the reading `memory` (`[budget, used,
+/// ..]` from `Host::video_memory`). `None` with the switch off or without a
+/// reading: the caller's own rule then.
+///
+/// The callers' own rules let the card fill to 97 % of the budget (card
+/// copies of title buffers, title memory by address) with no margin for what
+/// is made without a test (render targets, the driver's own), and the budget
+/// itself moves: the run of 2026-11-27 stood at 6,812 MB of 6,776, 6,403 of
+/// them ours. The system then moves our memory to the PC's, and each new
+/// allocation waits while it does.
+pub(crate) fn admits(memory: Option<[u64; 4]>, bytes: u64) -> Option<bool> {
+    if !super::on() {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    if budget == 0 {
+        return None;
+    }
+    Some(used.saturating_add(bytes) <= target(budget))
+}
+
 /// The state for `used` of `budget`, given the state before (hysteresis: a
 /// state is left only 3 % of the target below where it was entered, so a
 /// use that hovers at a line does not flip the rules every second).
@@ -187,7 +209,10 @@ pub(crate) fn report() {
         }
     }
     let ours_card = ledger::bytes_in(Place::Card);
-    tracing::info!(
+    // At the launchers' default level (warnings) when the card is at or past
+    // its target, where the breakdown is what is needed.
+    let hot = pressure() >= Pressure::Critical;
+    let line = format!(
         "uma: the card {}: {} MB in use of {} (target {}); ours counted {} MB: {}not counted {} MB. The PC's memory shared with the card: {} MB of {}; ours counted {} MB: {}. Over the budget since the start: {:.1} s in {} readings, the worst {} MB of {}",
         pressure().name(),
         mb(used),
@@ -205,6 +230,11 @@ pub(crate) fn report() {
         WORST[0].load(Ordering::Relaxed),
         WORST[1].load(Ordering::Relaxed),
     );
+    if hot {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
     // Waits since the last report.
     static SEEN: [[[AtomicU64; 2]; PURPOSES]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; PURPOSES] }; 2];
     let mut text = String::new();
@@ -228,12 +258,18 @@ pub(crate) fn report() {
             (n > 0).then(|| format!("{} {n}", p.name()))
         })
         .collect();
-    tracing::info!(
+    let line = format!(
         "uma: waits for residency in the last ten seconds: {:.1} ms in all; {}not waited for since the start (private memory, VICTORY_UMA_NO_WAIT): {}",
         total as f64 / 1000.0,
         text,
         if skipped.is_empty() { "none".to_owned() } else { skipped.join(", ") },
     );
+    // A tenth of the ten seconds or more spent waiting is worth a warning.
+    if total >= 1_000_000 {
+        tracing::warn!("{line}");
+    } else {
+        tracing::info!("{line}");
+    }
     if ledger::untracked() > 0 {
         tracing::info!("uma: {} objects could not be counted", ledger::untracked());
     }

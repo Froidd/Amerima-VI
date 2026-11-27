@@ -404,7 +404,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && !crate::uma::budget::admits(Some([budget, used, 0, 0]), size).unwrap_or(used + size <= budget / 100 * hundredths)
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -5206,7 +5206,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|m| crate::uma::budget::admits(Some(m), len).unwrap_or(m[1] + len < m[0] / 100 * 97));
     let (staging, data) = host.shared_buffer_as(len, crate::uma::Purpose::Arena)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer_as(len, crate::uma::Purpose::Arena)

@@ -1738,6 +1738,12 @@ pub(crate) fn card_room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    // With `VICTORY_UMA=1`, none past the memory manager's target
+    // (`crate::uma::budget::admits`): the rule below counts room kept for
+    // other copies, but not the budget falling under what is made.
+    if crate::uma::budget::admits(memory, 0) == Some(false) {
+        return false;
+    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a

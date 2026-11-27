@@ -581,6 +581,31 @@ windows, arenas, textures, targets, list scratch and descriptor buffers.
 - Whether skipping the waits shortens frames is unmeasured. It removes only the
   private memory's share of the waits, and the report will show that share.
 
+### Stage 2a: the budget gate
+
+This followed run A of 2026-11-27, which logged warnings only: 6,812 MB in use
+of 6,776, 6,403 MB of it ours.
+
+**What changes with `VICTORY_UMA=1`:**
+
+- Card copies of title buffers, card sides of title memory by address
+  (arenas), and new card textures past the texture floor are made only while
+  the card stays under the target: the budget less `max(4 %, 256 MB)`.
+- Before this, the copies and arenas went to 97 % of the budget, and textures
+  had a rule that does not see the budget fall.
+- Each path already has a PC-memory fallback: copies keep one side, arenas put
+  the side shaders see in the PC's memory, and textures go to the RAM pool or
+  wait.
+
+**What changes always:** the 10-second `uma:` report is logged as a warning
+while the card is critical or over budget, and the waits line as a warning
+when waits took 1 s or more of the 10. So the launchers' default level shows
+them.
+
+**Seen in run A, not changed yet:** the RAM texture pool needs 4 GiB of the
+PC's memory free (`resource::ram_room`). Run A had 2.5 GB free, so textures
+past the card's line wait, which leaves them missing.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
