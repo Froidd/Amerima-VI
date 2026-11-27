@@ -115,11 +115,12 @@ pub fn frame_phase() -> u32 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 
 /// Whether the runtime should make the title's page pool of committed
-/// sections, which the card can copy from (`VICTORY_UMA_DMA=1` with
-/// `VICTORY_UMA=1`; the memory manager's stage 3, `docs/artificial-uma.md`).
+/// sections (with `VICTORY_UMA=1` unless `VICTORY_UMA_COMMIT=0`), which the
+/// card can also copy from with `VICTORY_UMA_DMA=1` (the memory manager's
+/// stage 3, `docs/artificial-uma.md`).
 #[cfg(windows)]
 pub fn title_sections_committed() -> bool {
-    uma::dma::on()
+    uma::dma::sections_committed()
 }
 #[cfg(windows)]
 pub use watch::{

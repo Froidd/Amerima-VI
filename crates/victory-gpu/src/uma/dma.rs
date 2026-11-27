@@ -47,6 +47,25 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| super::on() && crate::switch::on("VICTORY_UMA_DMA"))
 }
 
+/// Whether the title's page pool is made of committed sections: with
+/// [`on`], and on its own with [`super::on`] unless `VICTORY_UMA_COMMIT=0`.
+///
+/// Run J (2026-11-27 19:40, `VICTORY_UMA_DMA=1`): world frames p50 81 ms
+/// (113 in run I, 107 in run H), the submitting thread 87 ms a frame
+/// against 101, its copies 16 ms against 21; but the card copied less than
+/// 1 MB every ten seconds (60,000 runs not eligible, of copies shaders
+/// write, and 7,000-8,500 pages without a section view). What changed for
+/// all the rest is that the sections are committed: the kernel reads of
+/// guarded title pages (`crate::host::copy_mapped`) no longer meet pages
+/// never committed, which fail a read and have it taken apart. Not proven:
+/// to be told apart from the heaps by a run with this alone. The opened
+/// heaps themselves held some 4.5 GB of the PC's memory the system counts
+/// shared with the card (14.4 GB of 15.5 in use), and textures went missing.
+pub(crate) fn sections_committed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() || (super::on() && std::env::var_os("VICTORY_UMA_COMMIT").is_none_or(|v| v != "0")))
+}
+
 /// A copy the card makes: `len` bytes from `src` at `src_offset` (a buffer
 /// over a part of a section, [`source`]) to offset `to` of a copy's card
 /// side. The source is found when the copy is noted, so that recording it

@@ -764,6 +764,34 @@ The card then copies them from the CPU side.
 - More bytes cross the bus, since whole runs go up and not changed dwords.
   That is about 11-12 GB/s of card time.
 
+### Stage 3b: committed sections on their own
+
+**Run J** (2026-11-27 19:40, `rtx4060-fast`, `VICTORY_UMA_DMA=1`) *(measured)*:
+
+- **World frames: p50 81 ms, p90 130.** Run I had 113 and 151, run H 107 and
+  162.
+- **The submitting thread:** 87 ms a frame against 101, its copies 16 ms
+  against 21.
+- **But the card copied less than 1 MB every 10 s.** About 60,000 runs were
+  not eligible (copies shaders write) and 7,000-8,500 pages had no section
+  view.
+- **The opened heaps took about 4.5 GB of the PC memory counted as shared**
+  with the card (14.4 of 15.5 GB in use), and the owner saw a few textures
+  missing.
+
+**Not proven:** the gain is more likely the committed sections than the
+card's copies. The kernel reads of guarded title pages no longer meet pages
+never committed, which make a read fail and be taken apart.
+
+**Changed:**
+
+- `VICTORY_UMA=1` makes the sections committed on its own
+  (`VICTORY_UMA_COMMIT=0`: reserved, as before).
+- `VICTORY_UMA_DMA=1` stays opt-in for the card's copies and the heaps.
+
+**To tell them apart:** two runs, the default (committed, no heaps) and
+`VICTORY_UMA_DMA=1`.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
