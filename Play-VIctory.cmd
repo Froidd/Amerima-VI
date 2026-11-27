@@ -47,6 +47,9 @@ rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
 if not defined VICTORY_THIN_THREADS set "VICTORY_THIN_THREADS=5"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=4"
 if /i "%profile%"=="rtx4060" if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
+rem Rays off: the screen probes' BVH ray tracing (f22a76fcb967ee59) walks structures nothing built; the owner found it
+rem behind NPCs' stretched vertices and black flicker in shops. VICTORY_SKIP_PIPELINES=none runs it again.
+if /i "%profile%"=="rtx4060-fast" if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=f22a76fcb967ee59"
 :switches
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
