@@ -404,6 +404,16 @@ pub(crate) fn ram_held() -> [u64; 2] {
     [RAM_HELD.load(Ordering::Relaxed), most]
 }
 
+/// Whether a texture may still be cut from the card's blocks with them held
+/// to `cap` bytes (`crate::uma::budget::texture_card_cap`): a new block fits
+/// under it, or half a block is free in those there are (a piece that does
+/// not fit there makes a new block: past the cap by one block at most, in
+/// the target's margin).
+pub(crate) fn card_textures_fit(cap: u64) -> bool {
+    let blocks = lock(&TEXTURES).blocks() as u64 * BLOCK;
+    blocks + BLOCK <= cap || texture_room() >= BLOCK / 2
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {

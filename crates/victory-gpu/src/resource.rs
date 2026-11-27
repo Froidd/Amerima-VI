@@ -1744,6 +1744,13 @@ pub(crate) fn card_room(memory: Option<[u64; 4]>) -> bool {
     if crate::uma::budget::admits(memory, 0) == Some(false) {
         return false;
     }
+    // And the blocks of textures held to what the targets, card copies and
+    // the driver leave of the target (`crate::uma::budget::texture_card_cap`).
+    if let Some(cap) = crate::uma::budget::texture_card_cap(memory)
+        && !crate::pool::card_textures_fit(cap)
+    {
+        return false;
+    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a

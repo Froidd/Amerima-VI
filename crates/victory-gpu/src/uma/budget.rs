@@ -88,6 +88,46 @@ pub(crate) fn admits(memory: Option<[u64; 4]>, bytes: u64) -> Option<bool> {
     Some(used.saturating_add(bytes) <= target(budget))
 }
 
+/// The card's memory kept for everything but the textures the title fills,
+/// at least: `VICTORY_UMA_CARD_RESERVE_MB`, 3,584 by default.
+///
+/// Measured on the RTX 4060 (run of 2026-11-27 17:55, Series S at 1080p,
+/// rays on), once in the world: render targets 1,282 MB, card copies of
+/// title buffers 959 MB, our other card buffers 328 MB, arenas 144 MB and
+/// 732 MB the driver and objects not counted hold: 3,445 MB. The texture
+/// queue had taken 4,160 MB of blocks while the world loaded, before most
+/// of those were made, and the card stood 800 MB past its budget for six
+/// minutes (frames of 170 to 1,800 ms, up to 1.2 s of them on the card).
+fn reserve_floor() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_UMA_CARD_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3584)
+    }) << 20
+}
+
+/// With `VICTORY_UMA=1`: the most bytes of texture blocks in the card's
+/// memory, by the reading `memory`: the target less what everything else
+/// holds now, or less [`reserve_floor`] if that is more. `None` with the
+/// switch off or without a reading.
+pub(crate) fn texture_card_cap(memory: Option<[u64; 4]>) -> Option<u64> {
+    if !super::on() {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    if budget == 0 {
+        return None;
+    }
+    let (bytes, _) = ledger::totals();
+    let textures = bytes[Place::Card as usize][Purpose::Texture as usize];
+    Some(cap(budget, used, textures, reserve_floor()))
+}
+
+/// [`texture_card_cap`]'s rule: of `used`, `textures` are texture blocks.
+fn cap(budget: u64, used: u64, textures: u64, floor: u64) -> u64 {
+    let others = used.saturating_sub(textures);
+    target(budget).saturating_sub(others.max(floor))
+}
+
 /// The state for `used` of `budget`, given the state before (hysteresis: a
 /// state is left only 3 % of the target below where it was entered, so a
 /// use that hovers at a line does not flip the rules every second).
@@ -285,6 +325,20 @@ mod tests {
     fn the_margin_is_four_percent_and_at_least_256_mb() {
         assert_eq!(margin(4 * GB), 256 << 20);
         assert_eq!(margin(25 * GB), GB);
+    }
+
+    #[test]
+    fn textures_get_the_target_less_the_larger_reserve() {
+        const MB: u64 = 1 << 20;
+        // The 4060 in the world: 6,814 budget, 7,606 used of which 4,160 textures.
+        let budget = 6814 * MB;
+        let t = target(budget);
+        assert_eq!(cap(budget, 7606 * MB, 4160 * MB, 3584 * MB), t - 3584 * MB);
+        // While loading, the others are few: the floor holds their room.
+        assert_eq!(cap(budget, 1240 * MB, 640 * MB, 3584 * MB), t - 3584 * MB);
+        // Others past the floor take what they hold.
+        assert_eq!(cap(budget, 7000 * MB, 2000 * MB, 3584 * MB), t - 5000 * MB);
+        assert_eq!(cap(budget, 20000 * MB, 0, 0), 0);
     }
 
     #[test]

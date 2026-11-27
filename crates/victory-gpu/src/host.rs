@@ -466,7 +466,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    // With `VICTORY_UMA=1` only when commit runs out: the spare chunks are
+    // 128 MB at most on a PC of 32 GB or less (`give_chunks`), and dropping
+    // them every second the PC's memory stays pressured had each list make
+    // its chunks again, a `MakeResident` wait each: 200 to 765 of them every
+    // ten seconds, 0.2 to 2.3 s of waiting (run of 2026-11-27 17:55, 2.1 GB
+    // free all along).
+    if crate::residency::pressured() && (!crate::uma::on() || crate::residency::critical_commit()) {
         trim_spare_chunks();
     }
     let memory = host().and_then(|h| h.video_memory());
@@ -1962,6 +1968,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             let back = if scratch_pool() {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
+                } else if crate::uma::on() {
+                    // Lists held 160 to 226 MB of scratch at once in the
+                    // world on the RTX 4060's PC (run of 2026-11-27 17:55):
+                    // a chunk given back past 128 MB was made again soon.
+                    2 * SPARE_MOST
                 } else {
                     SPARE_MOST
                 };

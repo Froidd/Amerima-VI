@@ -606,6 +606,41 @@ them.
 PC's memory free (`resource::ram_room`). Run A had 2.5 GB free, so textures
 past the card's line wait, which leaves them missing.
 
+### Stage 2b: the texture cap and the scratch churn
+
+Run C (2026-11-27 17:55) had `VICTORY_UMA=0` and `VICTORY_LOG=info` *(measured)*:
+
+- **Over the budget for 381 of ~420 s:** 7,606 MB in use of 6,814.
+  - Ours: textures 4,160 MB (65 blocks), render targets 1,282 MB, card copies
+    959 MB, other card buffers 328 MB, arenas 144 MB.
+  - Not counted: 732 MB.
+- **The textures took their blocks while the world loaded**, before most of
+  the rest was made.
+- **Frames in the world: median 237 ms**, 170 to 1,840 ms, with up to 1.2 s
+  of a frame on the card.
+- **The PC's memory shared with the card: 13.1 of 15.5 GB.** Ours: RAM-pool
+  textures 5,056 MB, windows 3,172 MB, arenas' CPU sides 2,064 MB, title buffer
+  copies 980 MB, sent up 568 MB. 2.1 GB of physical memory was free.
+- **Residency waits: 0.5-3.2 s of every 10 s**, mostly list scratch (200-765
+  new chunks every 10 s) and list uploads.
+  - The cause of the scratch churn: under the PC's memory pressure, the sweep
+    dropped every spare chunk every second.
+
+**What changes with `VICTORY_UMA=1`:**
+
+- **The texture cap.** Card texture blocks are held to the target less the
+  larger of what everything else holds now and `VICTORY_UMA_CARD_RESERVE_MB`
+  (3,584). On the 4060 that is about 2.9 GB of card textures instead of 4.2.
+  The rest go to the RAM pool, or wait while the PC has less than 4 GiB free.
+- **No more scratch churn.** Spare chunks are no longer dropped every second
+  while pressured, only when commit is critical. Up to 256 MB of them are kept
+  (128 MB before).
+
+**The expected trade-off:** less time over budget and shorter card time, but
+more textures in the PC's memory or waiting, and so possibly more missing.
+Stage 3 is what gives the PC's memory back: windows, title buffer mirrors and
+arenas' CPU sides come to about 6 GB.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
