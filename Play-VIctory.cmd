@@ -35,6 +35,8 @@ rem The memory manager (docs\artificial-uma.md): card memory held under its budg
 rem for private memory, and windows in private memory read by the card in place, not copied.
 if not defined VICTORY_UMA set "VICTORY_UMA=1"
 if not defined VICTORY_INPLACE set "VICTORY_INPLACE=1"
+rem Float colour outputs held to the range 16-bit targets hold: the brightest parts (sky, sun) went black on NVIDIA.
+if not defined VICTORY_COLOR_CLAMP set "VICTORY_COLOR_CLAMP=1"
 if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
 rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).

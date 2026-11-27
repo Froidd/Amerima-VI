@@ -96,6 +96,25 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// and store). Not where a group barrier would wait for lanes that left, nor
 /// where two host waves of 32 stand for a console wave (they exchange, which
 /// takes all lanes).
+/// `VICTORY_COLOR_CLAMP=1`: a pixel shader's float colour outputs are held to
+/// ±65,000 and NaN goes out as 0 (`Lower::clamp_color`).
+///
+/// The owner's screenshot (2026-11-27 ~20:40, RTX 4060, rays off, indoors):
+/// the picture overexposed and banded, and the brightest parts (the sky
+/// through windows, sun glare) black, with black blots spreading from them.
+/// A value past a half's range written to a 16-bit or R11G11B10 float target
+/// is infinity on the host; the tonemapper's arithmetic on it makes NaN,
+/// which shows black, and blurs and bloom spread NaN to their neighbours.
+/// Held to the range, the brightest parts stay the brightest. The translator
+/// does not know a target's format (a shader is translated once for every
+/// pipeline), so 32-bit float targets are held too: a colour target holding
+/// more than 65,000 is rare. Part of the translation cache's key, as every
+/// `VICTORY_*` switch the translator reads.
+fn color_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLOR_CLAMP").is_some_and(|v| v != "0"))
+}
+
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -3700,6 +3719,23 @@ impl<'a> Lower<'a> {
                 })
             }
         }
+    }
+
+    /// A pixel shader's float colour output held to what every float target
+    /// format holds ([`color_clamp`]): NaN as 0, and at most 65,000 either
+    /// way (R11G11B10 floats end at 65,024, halves at 65,504).
+    fn clamp_color(&mut self, f: V) -> V {
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        let f = self.s.m.select(c, nan, zero, f);
+        let most = self.s.m.f32(65000.0f32.to_bits());
+        let least = self.s.m.f32((-65000.0f32).to_bits());
+        // Ordered: infinities are held too.
+        let over = self.s.m.cmp(c, pred::OGT, f, most);
+        let f = self.s.m.select(c, over, most, f);
+        let under = self.s.m.cmp(c, pred::OLT, f, least);
+        self.s.m.select(c, under, least, f)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -12310,6 +12346,11 @@ impl<'a> Lower<'a> {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
+                    };
+                    let f = if color_clamp() && self.s.pixel && !mesh && matches!(e.target, Target::Color(_)) {
+                        self.clamp_color(f)
+                    } else {
+                        f
                     };
                     (".f32", f)
                 }
