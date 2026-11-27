@@ -584,6 +584,27 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     (base != 0).then(|| base + offset as usize)
 }
 
+/// The base address of our own view of the whole of `section` ([`beside`]'s),
+/// mapped the first time; `None` if the host gives none.
+pub(crate) fn whole_view(section: usize) -> Option<usize> {
+    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let mut v = views_mut();
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made and has not let go
+    // (it is in `sections`), so its handle is open.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    (base != 0).then_some(base)
+}
+
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
 /// and every address the title sees it at (0: no more); `None` if the page is
 /// in no view of a section, or in very many. While the caller holds

@@ -103,103 +103,147 @@ pub(crate) struct CardCopy {
     pub(crate) via_cpu_side: bool,
 }
 
-/// The source buffers are placed over a section in parts of this many bytes
-/// (a buffer of 4 GB over the biggest section was not tried).
-const PART: u64 = 256 << 20;
+/// The parts of a section opened on their own, a heap each, in bytes.
+///
+/// A heap opened on a whole section counted all of it against the PC memory
+/// the system gives the card, used or not: the three sections of the title's
+/// page pool are 4.46 GB, and with the texture staging of the world's
+/// loading that budget (15.5 GB) ran out and a command list could not be
+/// made (run L, 2026-11-27 20:13: `E_OUTOFMEMORY`, the run ended). Now only
+/// the parts the card copies from are opened, from our own view of the
+/// section (`crate::inplace::whole_view`; `OpenExistingHeapFromAddress1`
+/// takes a committed view of a section, the probe says), while that budget
+/// and the PC's memory keep room ([`room`]).
+const PART: u64 = 16 << 20;
 
 /// Bytes from `offset` of a section to the end of its part.
 pub(crate) fn part_left(offset: u64) -> usize {
     (PART - offset % PART) as usize
 }
 
-/// A section opened as a heap, and the buffers placed over its parts.
-struct Opened {
-    section: usize,
-    heap: ID3D12Heap,
-    bytes: u64,
-    parts: Vec<Option<ID3D12Resource>>,
+/// The most bytes of parts open at once (`VICTORY_UMA_DMA_MB`, 512): a part
+/// opened from an address is locked into the PC's memory whole.
+fn most() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| std::env::var("VICTORY_UMA_DMA_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512)) << 20
 }
 
-/// Opened sections; and handles the host refused, not asked again.
+/// Whether a part of `size` bytes may be opened now: the PC memory the
+/// system counts shared with the card keeps 1.5 GiB of its budget, and the
+/// PC keeps 2 GiB free.
+fn room(size: u64) -> bool {
+    let shared = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_none_or(|[_, _, budget, used]| used + size + (3 << 29) <= budget);
+    shared && crate::residency::headroom().is_none_or(|free| free > (2 << 30) + size)
+}
+
+enum Part {
+    /// The heap over the part, and a buffer over all of the heap.
+    Open(ID3D12Heap, ID3D12Resource, u64),
+    /// Not opened; not asked again before this moment (`crate::host::now_ms`).
+    Refused(u64),
+}
+
 struct Sections {
-    opened: Vec<Opened>,
-    refused: Vec<usize>,
-    /// Sections the title let go: kept a while for lists still in the air.
-    retired: Vec<(u64, Opened)>,
+    /// By section and the offset of the part.
+    parts: std::collections::HashMap<(usize, u64), Part>,
+    /// Bytes of the parts open.
+    bytes: u64,
+    /// Sections of which we have no view of our own.
+    viewless: Vec<usize>,
+    /// Parts of sections the title let go: kept a while for lists in the air.
+    retired: Vec<(u64, Part)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Sections {}
 
-static SECTIONS: Mutex<Sections> = Mutex::new(Sections { opened: Vec::new(), refused: Vec::new(), retired: Vec::new() });
+static SECTIONS: std::sync::LazyLock<Mutex<Sections>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Sections { parts: std::collections::HashMap::new(), bytes: 0, viewless: Vec::new(), retired: Vec::new() })
+});
 
 /// Since the start: bytes and copies the card made for refreshes; pages
-/// that could not go that way (no view known, a section not committed or
-/// refused); copies taken whole by the CPU again after being declared
-/// written.
+/// that could not go that way (no view known, a section not committed, no
+/// part opened); runs not eligible; copies taken whole by the CPU again
+/// after being declared written.
 pub(crate) static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The buffer to copy `len` bytes at `offset` of `section` from, and the
-/// offset in it; opens the section the first time. `None` if the host
-/// refuses, or the bytes cross a part.
+/// offset in it; opens the part the first time ([`PART`], [`room`]). `None`
+/// if it is not opened, or the bytes cross a part.
 pub(crate) fn source(section: usize, offset: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     let part = offset / PART;
     if (offset + len.max(1) - 1) / PART != part {
         return None;
     }
+    let at = part * PART;
     let mut s = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let now = crate::host::now_ms();
     // Ten seconds after the title let one go, nothing in the air names it.
-    s.retired.retain(|(at, _)| now < at + 10_000);
-    if s.refused.contains(&section) {
+    s.retired.retain(|(gone, _)| now < gone + 10_000);
+    match s.parts.get(&(section, at)) {
+        Some(Part::Open(_, buffer, _)) => return Some((buffer.clone(), offset - at)),
+        Some(Part::Refused(until)) if now < *until => return None,
+        _ => {}
+    }
+    if s.viewless.contains(&section) {
         return None;
     }
-    let device = &crate::host::host()?.device;
-    let i = match s.opened.iter().position(|o| o.section == section) {
-        Some(i) => i,
-        None => {
-            let bytes = crate::inplace::section_bytes(section)?;
-            match crate::inplace::open(device, crate::inplace::From::Section(section)) {
-                Ok(heap) => {
-                    let parts = (0..bytes.div_ceil(PART)).map(|_| None).collect();
-                    s.opened.push(Opened { section, heap, bytes, parts });
-                    tracing::info!("uma dma: a section of {} MB of title memory opened as a heap", bytes >> 20);
-                    s.opened.len() - 1
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, mb = bytes >> 20, "uma dma: a section of title memory is not opened (its pages are copied by the CPU)");
-                    s.refused.push(section);
-                    return None;
-                }
-            }
-        }
+    let bytes = crate::inplace::section_bytes(section)?;
+    let size = PART.min(bytes.saturating_sub(at));
+    if size == 0 {
+        return None;
+    }
+    // (Asked again a second later.)
+    if s.bytes + size > most() || !room(size) {
+        s.parts.insert((section, at), Part::Refused(now + 1000));
+        return None;
+    }
+    let Some(base) = crate::inplace::whole_view(section) else {
+        s.viewless.push(section);
+        return None;
     };
-    let o = &mut s.opened[i];
-    let at = part * PART;
-    if o.parts[part as usize].is_none() {
-        let size = PART.min(o.bytes - at);
-        match crate::inplace::place(device, &o.heap, at, size) {
-            Ok(buffer) => {
-                crate::host::name(&buffer, || format!("title memory section {section:#x} part {part}"));
-                o.parts[part as usize] = Some(buffer);
+    let device = &crate::host::host()?.device;
+    let opened = crate::inplace::open(device, crate::inplace::From::Part(base + at as usize, size as usize))
+        .and_then(|heap| crate::inplace::place(device, &heap, 0, size).map(|buffer| (heap, buffer)));
+    match opened {
+        Ok((heap, buffer)) => {
+            crate::host::name(&buffer, || format!("title memory section {section:#x} at {at:#x}"));
+            s.bytes += size;
+            s.parts.insert((section, at), Part::Open(heap, buffer.clone(), size));
+            Some((buffer, offset - at))
+        }
+        Err(e) => {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(error = %e, "uma dma: a part of a section of title memory is not opened (its pages are copied by the CPU)");
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "uma dma: no buffer over a part of a section");
-                return None;
-            }
+            s.parts.insert((section, at), Part::Refused(now + 10_000));
+            None
         }
     }
-    o.parts[part as usize].clone().map(|b| (b, offset - at))
 }
 
 /// The title let go of `section` (or its handle is given out again): its
-/// heap is no source any more.
+/// parts are no source any more.
+///
+/// shortcut: our own view of the section cannot be unmapped while heaps
+/// opened on it stand (`crate::inplace::title_memory_section_gone` tries at
+/// once and fails then): it stays mapped, and the section's memory with it.
+/// The title's page pool is made once and kept.
 pub(crate) fn section_gone(section: usize) {
     let mut s = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    s.refused.retain(|&r| r != section);
-    if let Some(i) = s.opened.iter().position(|o| o.section == section) {
-        let gone = s.opened.swap_remove(i);
-        s.retired.push((crate::host::now_ms(), gone));
+    s.viewless.retain(|&v| v != section);
+    let keys: Vec<(usize, u64)> = s.parts.keys().filter(|k| k.0 == section).copied().collect();
+    let now = crate::host::now_ms();
+    for key in keys {
+        if let Some(part) = s.parts.remove(&key) {
+            if let Part::Open(_, _, size) = &part {
+                s.bytes = s.bytes.saturating_sub(*size);
+            }
+            s.retired.push((now, part));
+        }
     }
 }
 
@@ -216,13 +260,18 @@ pub(crate) fn report() -> Option<String> {
             now - SEEN[i].swap(now, Ordering::Relaxed)
         })
         .collect();
-    let opened = SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).opened.len();
+    let (parts, bytes) = {
+        let s = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        (s.parts.values().filter(|p| matches!(p, Part::Open(..))).count(), s.bytes)
+    };
     Some(format!(
-        "uma dma, the last ten seconds: the card copied {} MB in {} copies for refreshes of card copies; {} pages left to the CPU (no view known, or a section not opened), {} not eligible runs, {} copies taken whole again after shaders were declared to write them; {opened} sections open",
+        "uma dma, the last ten seconds: the card copied {} MB in {} copies for refreshes of card copies; {} pages left to the CPU (no view known, a section not committed, or no part opened), {} not eligible runs, {} copies taken whole again after shaders were declared to write them; {parts} parts of sections open, {} MB of at most {} MB",
         d[0] >> 20,
         d[1],
         d[2],
         d[3],
         d[4],
+        bytes >> 20,
+        most() >> 20,
     ))
 }
