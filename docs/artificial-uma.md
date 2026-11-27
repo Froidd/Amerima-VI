@@ -689,6 +689,26 @@ Run F (2026-11-27 18:22) had `VICTORY_UMA=1` and `VICTORY_INPLACE=1` *(measured)
   committed resource. A host texture that fails once is never asked for again
   (`hosted` sets `refused`), so a missing texture would stay missing.
 
+### Stage 2e: the reserve once the world is loaded
+
+**Run H** (2026-11-27 18:57, `rtx4060-fast` with rays off, UMA and in-place
+on by the profile) *(measured)*:
+
+- **World frames: p50 107 ms, p90 162.** The CPU prepared for 64 ms (copies
+  24 ms, 62 MB), the card ran 20 ms, and copying back took 19 ms.
+- **Never over the budget.**
+- **But the card ended at 5,524 MB of a 6,363 MB target**, with textures held
+  at 2,304 MB by the 4,096 MB floor, while the rest held only 2,427-3,216 MB.
+- **Texture queue:** 7,587 slots due and 2,953 waiting for memory. The RAM
+  pool wanted 4 GiB of the PC free, and the PC had 2.9 GB.
+
+**Changed (with `VICTORY_UMA=1`):**
+
+- **The floor applies only until the world is loaded**, which is when card
+  copies of title buffers reach 256 MB, made in a burst at its first frame.
+  After that the reserve is the most the rest held plus 768 MB.
+- **The RAM pool takes textures while 2 GiB of the PC stay free.**
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the

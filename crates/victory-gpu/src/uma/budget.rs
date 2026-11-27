@@ -124,9 +124,9 @@ fn cautious_budget(budget: u64) -> u64 {
 static FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// With `VICTORY_UMA=1`: the most bytes of texture blocks in the card's
-/// memory, by the reading `memory`: the target less what everything else
-/// holds now, or less [`reserve_floor`] if that is more. `None` with the
-/// switch off or without a reading.
+/// memory, by the reading `memory`: the target less the room kept for
+/// everything else ([`reserve`]). `None` with the switch off or without a
+/// reading.
 pub(crate) fn texture_card_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     if !super::on() {
         return None;
@@ -137,7 +137,35 @@ pub(crate) fn texture_card_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     }
     let (bytes, _) = ledger::totals();
     let textures = bytes[Place::Card as usize][Purpose::Texture as usize];
-    Some(cap(cautious_budget(budget), used, textures, reserve_floor()))
+    let others = used.saturating_sub(textures);
+    let peak = PEAK_OTHERS.fetch_max(others, Ordering::Relaxed).max(others);
+    let loaded = bytes[Place::Card as usize][Purpose::TitleBufferCard as usize] >= LOADED;
+    Some(target(cautious_budget(budget)).saturating_sub(reserve(others, peak, loaded, reserve_floor())))
+}
+
+/// The most the card's memory other than texture blocks held at a reading
+/// of [`texture_card_cap`].
+static PEAK_OTHERS: AtomicU64 = AtomicU64::new(0);
+
+/// Card copies of title buffers of so many bytes mean the world is loaded:
+/// they are made in one burst at its first frame (896 to 984 MB of them on
+/// the 4060 in runs G and H), with its render targets.
+const LOADED: u64 = 256 << 20;
+
+/// Room the card's memory other than textures may still grow by once the
+/// world is loaded: its render targets grew by 280 MB over eight minutes
+/// of run H (2026-11-27 18:57), the rest by 510 MB in all. Title memory by
+/// address grows more with rays on (144 to 976 MB in run G), but it is made
+/// only under the target (`admits`) and goes to the PC's memory past it.
+const GROWTH: u64 = 768 << 20;
+
+/// The room kept on the card for all but the textures the title fills:
+/// [`reserve_floor`] until the world is loaded (`loaded`), as what it will
+/// hold is not made yet; after, the most it held (`peak`, or `others` now)
+/// and [`GROWTH`]. Run H (rays off) ended with 840 MB of the card idle under
+/// the floor while textures of buildings and people waited.
+fn reserve(others: u64, peak: u64, loaded: bool, floor: u64) -> u64 {
+    if loaded { others.max(peak) + GROWTH } else { others.max(floor) }
 }
 
 /// [`texture_card_cap`] by the last reading ([`note`], once a second),
@@ -153,11 +181,6 @@ pub(crate) fn texture_card_cap_last() -> Option<u64> {
     texture_card_cap(Some([budget, used, shared_budget, shared_used]))
 }
 
-/// [`texture_card_cap`]'s rule: of `used`, `textures` are texture blocks.
-fn cap(budget: u64, used: u64, textures: u64, floor: u64) -> u64 {
-    let others = used.saturating_sub(textures);
-    target(budget).saturating_sub(others.max(floor))
-}
 
 /// The state for `used` of `budget`, given the state before (hysteresis: a
 /// state is left only 3 % of the target below where it was entered, so a
@@ -362,17 +385,16 @@ mod tests {
     }
 
     #[test]
-    fn textures_get_the_target_less_the_larger_reserve() {
+    fn the_reserve_is_the_floor_until_the_world_is_loaded() {
         const MB: u64 = 1 << 20;
-        // The 4060 in the world: 6,814 budget, 7,606 used of which 4,160 textures.
-        let budget = 6814 * MB;
-        let t = target(budget);
-        assert_eq!(cap(budget, 7606 * MB, 4160 * MB, 3584 * MB), t - 3584 * MB);
+        let floor = 4096 * MB;
         // While loading, the others are few: the floor holds their room.
-        assert_eq!(cap(budget, 1240 * MB, 640 * MB, 3584 * MB), t - 3584 * MB);
-        // Others past the floor take what they hold.
-        assert_eq!(cap(budget, 7000 * MB, 2000 * MB, 3584 * MB), t - 5000 * MB);
-        assert_eq!(cap(budget, 20000 * MB, 0, 0), 0);
+        assert_eq!(reserve(600 * MB, 600 * MB, false, floor), floor);
+        assert_eq!(reserve(5000 * MB, 5000 * MB, false, floor), 5000 * MB);
+        // Run H once loaded: 2,427 MB of others, 840 MB of the card idle under the floor.
+        assert_eq!(reserve(2427 * MB, 2427 * MB, true, floor), 2427 * MB + GROWTH);
+        // The most they held counts, not what they hold for a moment.
+        assert_eq!(reserve(3000 * MB, 3216 * MB, true, floor), 3216 * MB + GROWTH);
     }
 
     #[test]

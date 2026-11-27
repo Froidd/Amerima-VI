@@ -1714,7 +1714,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 fn ram_room() -> bool {
     let [held, most] = crate::pool::ram_held();
-    crate::pool::ram_textures() && held < most && crate::residency::headroom().is_some_and(|free| free > 4 << 30)
+    // With `VICTORY_UMA=1`, while 2 GiB stay free: run H (2026-11-27 18:57)
+    // had 2.9 GB free for most of its eight minutes, and 2,953 texture slots
+    // waited for memory while this asked for 4 (the PC's blocks themselves
+    // keep 1 GiB free, `crate::pool::block_allowed`).
+    let free = if crate::uma::on() { 2u64 << 30 } else { 4 << 30 };
+    crate::pool::ram_textures() && held < most && crate::residency::headroom().is_some_and(|f| f > free)
 }
 
 /// [`room`] in the card's memory alone: where a new texture is made
