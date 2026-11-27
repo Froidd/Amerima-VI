@@ -586,47 +586,41 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    // Past the card's line, the PC's memory ([`ram_textures`]).
-    let ram = ram_textures() && !crate::resource::card_room_lately();
-    let pool = if ram { &TEXTURES_RAM } else { &TEXTURES };
+    // Past the card's line, the PC's memory ([`ram_textures`]). With
+    // `VICTORY_UMA=1` the card's blocks are also held to the memory
+    // manager's cap where they are made ([`block_allowed`]): a texture
+    // that would need a new card block past it goes to the PC's blocks.
+    // (Run F, 2026-11-27 18:22: the card's blocks went from 704 to 3,968 MB
+    // in the ten seconds the world loaded, with the cap at about 2,300 MB,
+    // as the texture queue's rule lets textures under its floor through and
+    // the blocks are made here.)
+    let first = ram_textures() && !crate::resource::card_room_lately();
+    let tries: &[bool] = if first {
+        &[true]
+    } else if crate::uma::on() && ram_textures() {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut taken = None;
+    for &ram in tries {
+        let pool = if ram { &TEXTURES_RAM } else { &TEXTURES };
+        let uma = crate::uma::on();
+        taken = lock(pool)
+            .take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+                if uma && !block_allowed(ram) {
+                    return None;
+                }
+                make_texture_block(device, ram)
+            })
+            .map(|t| (t, ram));
+        if taken.is_some() {
+            break;
+        }
+    }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let properties = if ram {
-            // System memory only the card reads.
-            D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            }
-        } else {
-            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
-        };
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: properties,
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        let purpose = crate::uma::Purpose::Texture;
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident_as(device, h, purpose).and_then(|()| crate::host::mapped_as(device, purpose))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        if let Some(h) = &heap {
-            let place = if ram { crate::uma::Place::Pc } else { crate::uma::Place::Card };
-            crate::uma::ledger::track(h, purpose, place, BLOCK);
-        }
-        heap
-    })?;
+    let ((piece, heap, again), ram) = taken?;
+    let pool = if ram { &TEXTURES_RAM } else { &TEXTURES };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -665,6 +659,63 @@ pub(crate) unsafe fn texture(
             None
         }
     }
+}
+
+/// With `VICTORY_UMA=1`, whether a new block of textures may be made: in
+/// the card's memory while its texture blocks stay under the memory
+/// manager's cap (`crate::uma::budget::texture_card_cap_last`); in the PC's
+/// while it keeps 1 GiB free, as the blocks there are locked into its
+/// memory (2.0 GB were free in run F, its RAM blocks at 4,416 MB). Reads
+/// only counters: it is asked with a pool's lock held.
+fn block_allowed(ram: bool) -> bool {
+    if ram {
+        return crate::residency::headroom().is_none_or(|free| free > 1 << 30);
+    }
+    let Some(cap) = crate::uma::budget::texture_card_cap_last() else {
+        return true;
+    };
+    let (bytes, _) = crate::uma::ledger::totals();
+    bytes[crate::uma::Place::Card as usize][crate::uma::Purpose::Texture as usize] + BLOCK <= cap
+}
+
+/// A new block of texture memory (in the PC's memory with `ram`), resident
+/// and counted; `None` if the host refused.
+fn make_texture_block(device: &ID3D12Device, ram: bool) -> Option<ID3D12Heap> {
+    let properties = if ram {
+        // System memory only the card reads.
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: properties,
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, "no block of texture memory");
+    }
+    let purpose = crate::uma::Purpose::Texture;
+    if let Some(h) = &heap
+        && let Err(e) = crate::host::resident_as(device, h, purpose).and_then(|()| crate::host::mapped_as(device, purpose))
+    {
+        tracing::warn!(error = %e, "a block of texture memory is not resident");
+        return None;
+    }
+    if let Some(h) = &heap {
+        let place = if ram { crate::uma::Place::Pc } else { crate::uma::Place::Card };
+        crate::uma::ledger::track(h, purpose, place, BLOCK);
+    }
+    heap
 }
 
 #[cfg(test)]

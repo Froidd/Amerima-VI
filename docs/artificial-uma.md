@@ -664,6 +664,31 @@ Run D (2026-11-27 18:08) had `VICTORY_UMA=1` *(measured)*:
 
 `VICTORY_UMA_CARD_RESERVE_MB=3584` gives run D's rule back.
 
+### Stage 2d: the cap where blocks are made
+
+Run F (2026-11-27 18:22) had `VICTORY_UMA=1` and `VICTORY_INPLACE=1` *(measured)*:
+
+- **Card textures reached 4,096 MB despite stage 2c's cap of about 2.3 GB.**
+  They went from 704 to 3,968 MB in the 10 s the world loaded.
+- **Why:** the cap was asked only in the texture queue's rule, which lets
+  textures under its floor through, while `pool::texture` makes new card
+  blocks (and blocks made ahead) without asking.
+- **Over the budget 354 of ~440 s**; world frames p50 269 ms, p90 430.
+- **In place:** 80 windows, 388 MB, with no copy; 1,847 turned down as view
+  memory or not private memory committed whole.
+
+**Changed (with `VICTORY_UMA=1`):**
+
+- A new card block of textures is made only while the card's texture blocks
+  stay under the cap (`pool::block_allowed`). A texture that would need one
+  is cut from the PC's blocks instead (with `VICTORY_TEXTURE_RAM=1`, as the
+  rtx4060 profiles set).
+- A new PC block is made only while the PC keeps 1 GiB free, since those
+  blocks are locked into its memory.
+- **Kept on purpose:** if both pools refuse, the texture is still made as a
+  committed resource. A host texture that fails once is never asked for again
+  (`hosted` sets `refused`), so a missing texture would stay missing.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the

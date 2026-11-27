@@ -140,6 +140,19 @@ pub(crate) fn texture_card_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     Some(cap(cautious_budget(budget), used, textures, reserve_floor()))
 }
 
+/// [`texture_card_cap`] by the last reading ([`note`], once a second),
+/// without asking the system: for questions asked with locks held.
+pub(crate) fn texture_card_cap_last() -> Option<u64> {
+    let [budget, used, shared_budget, shared_used] = LAST.each_ref().map(|v| v.load(Ordering::Relaxed));
+    if budget == 0 {
+        return None;
+    }
+    // (`used` is up to a second old and the texture blocks are counted now:
+    // what the others hold is read low while textures come fast, which the
+    // reserve floor covers.)
+    texture_card_cap(Some([budget, used, shared_budget, shared_used]))
+}
+
 /// [`texture_card_cap`]'s rule: of `used`, `textures` are texture blocks.
 fn cap(budget: u64, used: u64, textures: u64, floor: u64) -> u64 {
     let others = used.saturating_sub(textures);
