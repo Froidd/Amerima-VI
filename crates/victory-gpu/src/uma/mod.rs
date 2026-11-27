@@ -12,6 +12,7 @@
 
 pub(crate) mod budget;
 pub(crate) mod caps;
+pub(crate) mod dma;
 pub(crate) mod ledger;
 
 pub(crate) use ledger::{Place, Purpose};

@@ -301,6 +301,9 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    // A handle's number given out again: what was opened of the section
+    // that had it is no source any more (`crate::uma::dma`).
+    crate::uma::dma::section_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -312,6 +315,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::uma::dma::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -323,6 +327,21 @@ pub fn title_memory_section_gone(section: usize) {
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
+}
+
+/// The bytes of `section` if it was made committed (so it can be opened as a
+/// heap: `OpenExistingHeapFromFileMapping` refuses a reserved one).
+pub(crate) fn section_bytes(section: usize) -> Option<u64> {
+    views().sections.iter().find(|s| s.0 == section && s.2).map(|s| s.1)
+}
+
+/// What shows title address `at` now, if a view of a section does: the
+/// section's handle, the offset of `at` in it, and how many bytes from `at`
+/// on the same view shows (they lie on in the section).
+pub(crate) fn section_page(at: usize) -> Option<(usize, u64, usize)> {
+    let v = views();
+    let (&base, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (at < base + len).then(|| (section, offset + (at - base) as u64, base + len - at))
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from

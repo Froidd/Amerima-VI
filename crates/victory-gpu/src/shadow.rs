@@ -102,6 +102,13 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Copies the card makes from the title's pages to the card side before
+    /// the next submission (`crate::uma::dma`, [`Shadow::take_by_dma`]).
+    dma: Mutex<Vec<crate::uma::dma::CardCopy>>,
+    /// Whether any refresh of it went that way: its CPU side is then not
+    /// what the card side holds, and the CPU takes pages whole, not by the
+    /// dwords that differ from it.
+    dma_used: std::sync::atomic::AtomicBool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -650,6 +657,67 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         true
     });
     out
+}
+
+/// The copies the card is to make from the title's pages to card copies
+/// before the next submission (`crate::uma::dma`), by copy; taken.
+pub(crate) fn card_dma() -> Vec<(Arc<Shadow>, Vec<crate::uma::dma::CardCopy>)> {
+    if !crate::uma::dma::on() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    for shadow in carded.iter().filter_map(std::sync::Weak::upgrade) {
+        let copies = std::mem::take(&mut *shadow.dma.lock().unwrap_or_else(|e| e.into_inner()));
+        if !copies.is_empty() {
+            out.push((shadow, copies));
+        }
+    }
+    out
+}
+
+impl Shadow {
+    /// A refresh of title addresses `[from, to)` of a card copy done by the
+    /// card (`crate::uma::dma`): a copy from the section bytes that show
+    /// each page to the card side is noted, and the CPU reads nothing.
+    /// Whether it went so; if not, the caller takes the range as before.
+    ///
+    /// Only for card copies of title buffers no shader was ever declared to
+    /// write: no landing, merge or compare reads their CPU side then. Not
+    /// windows or title memory by address, whose CPU sides are sent again
+    /// (`Shadow::resend`), nor copies that keep the title's stores apart
+    /// (`keep_stores`).
+    fn take_by_dma(&self, from: usize, to: usize) -> bool {
+        if !crate::uma::dma::on() || self.card.is_none() || from >= to {
+            return false;
+        }
+        if self.window || self.written() || self.changes_only.load(Ordering::Relaxed) || crate::host::upcheck::on() {
+            crate::uma::dma::STATS[3].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let start = self.start as usize;
+        let mut copies = Vec::new();
+        let mut at = from;
+        while at < to {
+            let Some((section, offset, left)) = crate::inplace::section_page(at) else {
+                crate::uma::dma::STATS[2].fetch_add((to - at).div_ceil(PAGE) as u64, Ordering::Relaxed);
+                return false;
+            };
+            // Within the view, and within one part of the section.
+            let n = left.min(to - at).min(crate::uma::dma::part_left(offset));
+            let Some((src, src_offset)) = crate::uma::dma::source(section, offset, n as u64) else {
+                crate::uma::dma::STATS[2].fetch_add((to - at).div_ceil(PAGE) as u64, Ordering::Relaxed);
+                return false;
+            };
+            copies.push(crate::uma::dma::CardCopy { to: at - start, src, src_offset, len: n });
+            at += n;
+        }
+        crate::uma::dma::STATS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        crate::uma::dma::STATS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
+        self.dma_used.store(true, Ordering::Relaxed);
+        self.dma.lock().unwrap_or_else(|e| e.into_inner()).extend(copies);
+        true
+    }
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -3000,6 +3068,8 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            dma: Mutex::default(),
+            dma_used: Default::default(),
         }
     }
 
@@ -3028,7 +3098,14 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        if !self.written.swap(true, Ordering::Relaxed) && self.dma_used.load(Ordering::Relaxed) {
+            // Its CPU side is behind (the card took its pages,
+            // `crate::uma::dma`): every page is taken again, whole, by the
+            // CPU, as the merges of shader writes compare with it.
+            self.copied.lock().unwrap_or_else(|e| e.into_inner()).fill(0);
+            *self.ranged.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            crate::uma::dma::STATS[4].fetch_add(1, Ordering::Relaxed);
+        }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -4031,13 +4108,19 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        if self.take_by_dma(from, to) {
+            return to - from;
+        }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        // (After the card took pages of it, the CPU side is not what the card
+        // side holds: whole, not the dwords that differ from it.)
+        let whole = (!known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+            || self.dma_used.load(Ordering::Relaxed);
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);

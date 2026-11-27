@@ -367,6 +367,9 @@ pub(crate) fn report() {
     } else {
         tracing::info!("{line}");
     }
+    if let Some(line) = super::dma::report() {
+        tracing::info!("{line}");
+    }
     if ledger::untracked() > 0 {
         tracing::info!("uma: {} objects could not be counted", ledger::untracked());
     }

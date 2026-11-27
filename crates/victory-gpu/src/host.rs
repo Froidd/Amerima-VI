@@ -4308,8 +4308,12 @@ impl Host {
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        // What the card copies from the title's pages itself
+        // (`crate::uma::dma`): in the same list, after the copies from the
+        // CPU sides (the card's copy of a page is then the newer one).
+        let dma = crate::shadow::card_dma();
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && dma.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4335,7 +4339,7 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !dma.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4383,6 +4387,14 @@ impl Host {
                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 ));
                             }
+                        }
+                    }
+                    // The card's own copies from the title's pages
+                    // (`crate::uma::dma`): only of copies no shader writes,
+                    // which have no "before" twin and no pass below.
+                    for (shadow, copies) in &dma {
+                        for c in copies {
+                            list.CopyBufferRegion(&shadow.buffer, c.to as u64, &c.src, c.src_offset, c.len as u64);
                         }
                     }
                     if !sent.is_empty() {
@@ -4440,7 +4452,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(dma.into_iter().map(|(shadow, _)| shadow)).collect(),
             lists: used,
             sent_as,
             looks,

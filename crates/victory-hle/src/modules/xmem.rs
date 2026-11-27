@@ -648,21 +648,34 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
+    // Under Wine a committed section is a sparse file, free until touched,
+    // and committing a reserved one page by page costs a wineserver request
+    // each that scans every range committed so far: commit it whole there.
+    // With `committed_sections` too (the GPU side opens them as heaps).
+    let make = |kind: u32| {
+        // SAFETY: plain section creation.
+        unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | kind,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        }
     };
+    let wanted_committed = on_wine() || committed_sections();
+    let mut handle = make(if wanted_committed { SEC_COMMIT } else { SEC_RESERVE });
+    let mut committed = wanted_committed && !handle.is_null();
+    if handle.is_null() && wanted_committed && !on_wine() {
+        tracing::warn!(n, error = %std::io::Error::last_os_error(), "a committed section of title pages refused: made reserved (its pages are copied by the CPU)");
+        handle = make(SEC_RESERVE);
+        committed = false;
+        ALL_COMMITTED.store(2, Ordering::Relaxed);
+    } else if committed && !on_wine() {
+        let _ = ALL_COMMITTED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -677,7 +690,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64, committed);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1669,15 +1682,51 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
+    if on_wine() || ALL_COMMITTED.load(Ordering::Relaxed) == 1 {
         return true; // sections are committed whole there
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
+    // SAFETY: `[base, base + len)` is a view of a section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        return true;
+    }
+    // A view of a section made committed (`committed_sections`, some of
+    // them made reserved after all): its pages are there already.
+    if ALL_COMMITTED.load(Ordering::Relaxed) == 2 && committed_already(base) {
         return true;
     }
     commit_refused(len, "physical pages", std::io::Error::last_os_error());
     false
+}
+
+/// With `committed_sections`: 1 while every section was made committed, 2
+/// once one had to be made reserved (the host's commit limit), 0 without.
+static ALL_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's page pool is made of committed sections
+/// (`SEC_COMMIT`), so that the GPU side can open them as heaps and the card
+/// copy title pages itself (`VICTORY_UMA_DMA=1` with `VICTORY_UMA=1`,
+/// `victory_gpu::title_sections_committed`). The whole section is charged
+/// to the system's commit when it is made (the title asks for up to 6.1 GiB
+/// at once); its pages take physical memory only when touched. A section the
+/// host will not commit is made reserved, as without the switch.
+fn committed_sections() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(victory_gpu::title_sections_committed);
+    *ON
+}
+
+/// Whether the page at `base` is committed (a view of a committed section).
+fn committed_already(base: usize) -> bool {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own process into a correctly sized structure.
+    let got = unsafe {
+        VirtualQueryEx(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            base as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    got != 0 && info.State == MEM_COMMIT
 }
 
 /// Reports memory the host would not give: at the Windows commit limit to

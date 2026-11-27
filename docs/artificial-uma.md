@@ -709,6 +709,61 @@ on by the profile) *(measured)*:
   After that the reserve is the most the rest held plus 768 MB.
 - **The RAM pool takes textures while 2 GiB of the PC stay free.**
 
+### Stage 3a: the card refreshes card copies from the title's pages (`VICTORY_UMA_DMA=1`)
+
+**Off by default until measured. Needs `VICTORY_UMA=1`.**
+
+**Why:** with rays off and the card under its budget, the frame is the CPU's.
+In run I (2026-11-27 19:23), of about 113 ms the preparing thread took 63, of
+which 21 ms were "copies" (44 MB). For each page the title wrote, the CPU:
+
+1. reads it through the kernel (the pages are guarded);
+2. compares it dword by dword with the copy's CPU side;
+3. writes the changed dwords there.
+
+The card then copies them from the CPU side.
+
+**How:**
+
+- `xmem` makes the title's page pool sections committed (`SEC_COMMIT`). If
+  the host refuses that, it makes them reserved, as before. The whole section
+  is charged to commit when made; pages take physical memory only when
+  touched.
+- `crate::uma::dma` opens each section as a heap
+  (`OpenExistingHeapFromFileMapping`, which the probe passed on the owner's
+  driver), with buffers placed over it in 256 MB parts.
+- A refresh of a card copy of a title buffer that no shader was ever declared
+  to write resolves each page to the section bytes that show it
+  (`inplace::section_page`), and notes a copy section → card side.
+  `Host::card_before` records those copies in the same list, after the copies
+  from CPU sides. The CPU reads nothing.
+
+**What it holds to:**
+
+- **Not for** windows, title memory by address, or copies shaders write: their
+  CPU sides are read by `resend`, landings and merges.
+- **A copy declared written later** has every page taken again, whole, by the
+  CPU.
+- **After a copy has been DMA'd once**, the CPU never sends it by changed
+  dwords again, only whole pages, since its CPU side is behind.
+- **The card reads pages when the copy runs, not at preparing.** What the
+  title wrote in between goes up as well and is seen as written again by the
+  write watch.
+
+**The report** adds a line every 10 s:
+
+- bytes and copies the card made;
+- pages left to the CPU (no view, or a section not opened);
+- runs not eligible;
+- copies taken whole again.
+
+**Expected, not measured:**
+
+- Part of the 14-37 ms of "copies" leaves the preparing thread. The private
+  memory of title buffers is not covered yet.
+- More bytes cross the bus, since whole runs go up and not changed dwords.
+  That is about 11-12 GB/s of card time.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
