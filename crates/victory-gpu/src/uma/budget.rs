@@ -89,21 +89,39 @@ pub(crate) fn admits(memory: Option<[u64; 4]>, bytes: u64) -> Option<bool> {
 }
 
 /// The card's memory kept for everything but the textures the title fills,
-/// at least: `VICTORY_UMA_CARD_RESERVE_MB`, 3,584 by default.
+/// at least: `VICTORY_UMA_CARD_RESERVE_MB`, 4,096 by default.
 ///
-/// Measured on the RTX 4060 (run of 2026-11-27 17:55, Series S at 1080p,
-/// rays on), once in the world: render targets 1,282 MB, card copies of
-/// title buffers 959 MB, our other card buffers 328 MB, arenas 144 MB and
-/// 732 MB the driver and objects not counted hold: 3,445 MB. The texture
+/// Measured on the RTX 4060 (Series S at 1080p, rays on), once in the
+/// world: in run C (2026-11-27 17:55) render targets 1,282 MB, card copies
+/// of title buffers 959 MB, our other card buffers 328 MB, arenas 144 MB and
+/// 732 MB the driver and objects not counted hold: 3,445 MB; the texture
 /// queue had taken 4,160 MB of blocks while the world loaded, before most
 /// of those were made, and the card stood 800 MB past its budget for six
 /// minutes (frames of 170 to 1,800 ms, up to 1.2 s of them on the card).
+/// With a floor of 3,584 (run D, 18:08) the textures stopped at 3,584 MB
+/// and the rest grew to 3,730 MB (arenas 464, targets 1,273, other 324, not
+/// counted 689): still 500 MB past the budget. Textures on the card are
+/// not moved out again yet, so their room must be right when they come.
 fn reserve_floor() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_UMA_CARD_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3584)
+        std::env::var("VICTORY_UMA_CARD_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096)
     }) << 20
 }
+
+/// The budget the texture cap reckons with: the one read now, and at most
+/// 93 hundredths of the first one read ([`FIRST`]), which is the budget
+/// before the world. The system lowers it as the world loads, while the
+/// texture queue is filling the card by the higher one: 7,189 MB to
+/// 6,700-6,800 in runs C and D (6 to 7 %, with a dip to 6,385 in D) and to
+/// 6,703-6,924 in the probe run.
+fn cautious_budget(budget: u64) -> u64 {
+    let first = FIRST.load(Ordering::Relaxed);
+    if first == 0 { budget } else { budget.min(first / 100 * 93) }
+}
+
+/// The first budget read ([`note`]); 0 before.
+static FIRST: AtomicU64 = AtomicU64::new(0);
 
 /// With `VICTORY_UMA=1`: the most bytes of texture blocks in the card's
 /// memory, by the reading `memory`: the target less what everything else
@@ -119,7 +137,7 @@ pub(crate) fn texture_card_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     }
     let (bytes, _) = ledger::totals();
     let textures = bytes[Place::Card as usize][Purpose::Texture as usize];
-    Some(cap(budget, used, textures, reserve_floor()))
+    Some(cap(cautious_budget(budget), used, textures, reserve_floor()))
 }
 
 /// [`texture_card_cap`]'s rule: of `used`, `textures` are texture blocks.
@@ -168,6 +186,9 @@ pub(crate) fn note(memory: Option<[u64; 4]>, ms: u64) {
         slot.store(v, Ordering::Relaxed);
     }
     let [budget, used, ..] = m;
+    if budget > 0 {
+        let _ = FIRST.compare_exchange(0, budget, Ordering::Relaxed, Ordering::Relaxed);
+    }
     let was = pressure();
     let now = next(was, budget, used);
     PRESSURE.store(now as u8, Ordering::Relaxed);

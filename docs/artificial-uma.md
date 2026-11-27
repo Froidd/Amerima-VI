@@ -641,6 +641,29 @@ more textures in the PC's memory or waiting, and so possibly more missing.
 Stage 3 is what gives the PC's memory back: windows, title buffer mirrors and
 arenas' CPU sides come to about 6 GB.
 
+### Stage 2c: the reserve from run D
+
+Run D (2026-11-27 18:08) had `VICTORY_UMA=1` *(measured)*:
+
+- **Card textures stopped at 3,584 MB**, against 4,160 MB in run C.
+- **Residency waits fell to 0.2-0.5 s of every 10 s**, from 0.5-3.2 s. 4,033
+  list-upload waits were skipped.
+- **The rest of the card grew to 3,730 MB** (arenas 464, targets 1,273, other
+  324, not counted 689), so the card was still about 500 MB past its budget.
+- **World frames: p50 241 ms, p90 336.** The CPU prepared for 99 ms (33 ms of
+  it copies of 84 MB), the card ran 79 ms (49 ms when under budget on
+  2026-11-26), and copying back took 36 ms. The submitting thread waited 79 ms
+  for the card.
+
+**Changed:**
+
+- The reserve floor is now 4,096 MB.
+- The cap reckons with at most 93 % of the first budget read, because the
+  system lowers the budget as the world loads, while textures are being placed.
+- On the 4060 that gives about 2.3 GB of card textures.
+
+`VICTORY_UMA_CARD_RESERVE_MB=3584` gives run D's rule back.
+
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
