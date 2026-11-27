@@ -551,11 +551,22 @@ pub fn emit(
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // `VICTORY_WAVE_WIDE=<digest>,<digest>,...` (hex, as `VICTORY_WAVE_WHY`
+        // prints them; a prefix will do): the wave-wide form for those programs
+        // only, besides the scene kernels. All 23 programs that take it with
+        // `=1` lost the device on the RTX 4060 within three minutes
+        // (2026-11-27 22:02), so it is given program by program.
+        let listed = wide_option.as_ref().and_then(|v| v.to_str()).filter(|v| *v != "1" && *v != "0").map(|list| {
+            list.split(',').map(str::trim).any(|p| p.len() >= 6 && digest.starts_with(&p.to_ascii_lowercase()))
+        });
+        let wide_on = match listed {
+            Some(named) => named || scene_kernel,
+            None => wide_option.as_ref().map_or(scene_kernel, |v| v == "1"),
+        };
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
-        let driver_loop = wide_option.is_none()
+        let driver_loop = (wide_option.is_none() || listed.is_some())
             && c.part(FourCC::DXIL).is_none()
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
