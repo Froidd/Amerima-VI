@@ -2623,10 +2623,14 @@ fn host_texture_as(
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
+    // Render targets, depth and unordered access (flags 0x1, 0x2, 0x4) are
+    // the host's own writes; the rest the title fills.
+    let purpose = if d.flags & 0x7 != 0 { crate::uma::Purpose::Target } else { crate::uma::Purpose::Texture };
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err(e) =
+            crate::host::resident_as(&host.device, t, purpose).and_then(|()| crate::host::mapped_as(&host.device, purpose))
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
@@ -2635,6 +2639,13 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        if !reserved {
+            // SAFETY: a plain query of a live resource's description.
+            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]).SizeInBytes };
+            if bytes != u64::MAX {
+                crate::uma::ledger::track(t, purpose, crate::uma::Place::Card, bytes);
+            }
+        }
     }
     texture
 }

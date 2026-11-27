@@ -225,6 +225,19 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// The flags memory for `purpose` is made with, and whether it is then
+/// waited for ([`resident_as`], [`mapped_as`]): private memory
+/// (`crate::uma::Purpose::private`) with `crate::uma::skip_private_waits`
+/// is made resident by its creation and not waited for.
+pub(crate) fn residency_for(purpose: crate::uma::Purpose) -> (D3D12_HEAP_FLAGS, bool) {
+    if purpose.private() && crate::uma::skip_private_waits() {
+        crate::uma::budget::skipped(purpose);
+        (D3D12_HEAP_FLAG_NONE, false)
+    } else {
+        (not_resident(), true)
+    }
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -245,6 +258,11 @@ unsafe impl Send for Aside {}
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_as(device, crate::uma::Purpose::Other)
+}
+
+/// [`mapped`], its wait counted as made for `purpose` (`crate::uma::budget`).
+pub(crate) fn mapped_as(device: &ID3D12Device, purpose: crate::uma::Purpose) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
@@ -304,6 +322,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    crate::uma::budget::waited(purpose, crate::uma::budget::Wait::Mapped, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -323,6 +342,11 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_as(device, object, crate::uma::Purpose::Other)
+}
+
+/// [`resident`], its wait counted as made for `purpose` (`crate::uma::budget`).
+pub(crate) fn resident_as(device: &ID3D12Device, object: &impl Interface, purpose: crate::uma::Purpose) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -331,6 +355,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    crate::uma::budget::waited(purpose, crate::uma::budget::Wait::Resident, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -444,7 +469,9 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    crate::uma::tick(memory);
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -967,6 +994,7 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::uma::caps::detect(&device, adapter.as_ref());
         Ok(Host {
             device,
             queue,
@@ -1910,7 +1938,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = host.upload_buffer_as(size, crate::uma::Purpose::ListScratch)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -4203,7 +4231,7 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let (differs, data) = self.shared_buffer_as(RESULTS, crate::uma::Purpose::CardCompare).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -4280,7 +4308,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer_as(crate::shadow::card_hash_bytes(size), crate::uma::Purpose::CardCompare)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -4713,7 +4741,7 @@ impl Host {
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            f.buffer = self.shared_buffer_as(size, crate::uma::Purpose::Fetch).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -5031,7 +5059,7 @@ impl Host {
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = self.shared_buffer_as(size, crate::uma::Purpose::Fetch).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -6947,7 +6975,7 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer_as(size, crate::uma::Purpose::ListUpload)? } else { host.upload_buffer_as(size, crate::uma::Purpose::ListUpload)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -6977,7 +7005,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = host.upload_buffer_as(len, crate::uma::Purpose::ListScratch)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -8645,6 +8673,14 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::upload_buffer`] for `purpose`: counted as such
+    /// (`crate::uma::ledger`), and not waited for if it is private memory
+    /// (`crate::host::residency_for`).
+    pub(crate) fn upload_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<(ID3D12Resource, *mut u8)> {
+        let (flags, wait) = residency_for(purpose);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -8671,7 +8707,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -8679,7 +8715,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if wait {
+                        resident_as(&self.device, b, purpose)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -8690,7 +8728,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, purpose, crate::uma::Place::Pc, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9574,6 +9616,12 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::shared_buffer`] for `purpose` (see [`Self::upload_buffer_as`]).
+    pub(crate) fn shared_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<(ID3D12Resource, *mut u8)> {
+        let (flags, wait) = residency_for(purpose);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9603,7 +9651,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -9611,8 +9659,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait {
+                        resident_as(&self.device, b, purpose)?;
+                        mapped_as(&self.device, purpose)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9623,7 +9673,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, purpose, crate::uma::Place::Pc, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -9706,7 +9760,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, crate::uma::Purpose::Other, crate::uma::Place::Card, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -9717,6 +9775,12 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::uav_buffer`] for `purpose` (see [`Self::upload_buffer_as`]).
+    pub(crate) fn uav_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<ID3D12Resource> {
+        let (flags, wait) = residency_for(purpose);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9742,7 +9806,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -9753,9 +9817,19 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if wait {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_as(&self.device, b, purpose)))
+                .and_then(|()| mapped_as(&self.device, purpose))
+        } else {
+            made
+        };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::uma::ledger::track(b, purpose, crate::uma::Place::Card, size.max(1));
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None

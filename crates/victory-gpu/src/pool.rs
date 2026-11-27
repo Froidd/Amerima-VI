@@ -441,7 +441,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = host.upload_buffer_as(BLOCK, crate::uma::Purpose::TextureStaging)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
@@ -604,11 +604,16 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
+        let purpose = crate::uma::Purpose::Texture;
         if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            && let Err(e) = crate::host::resident_as(device, h, purpose).and_then(|()| crate::host::mapped_as(device, purpose))
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
+        }
+        if let Some(h) = &heap {
+            let place = if ram { crate::uma::Place::Pc } else { crate::uma::Place::Card };
+            crate::uma::ledger::track(h, purpose, place, BLOCK);
         }
         heap
     })?;
