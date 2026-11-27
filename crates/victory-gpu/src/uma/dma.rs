@@ -61,16 +61,9 @@ pub(crate) fn on() -> bool {
 /// to be told apart from the heaps by a run with this alone. The opened
 /// heaps themselves held some 4.5 GB of the PC's memory the system counts
 /// shared with the card (14.4 GB of 15.5 in use), and textures went missing.
-///
-/// Opt-in again (`VICTORY_UMA_COMMIT=1`) since the owner's screenshot of
-/// 2026-11-27 ~20:40: the picture overexposed and banded, the brightest
-/// parts black, as if the title's exposure were far too high. That points
-/// at a buffer shaders write and read back being wrong, and this was the
-/// only change on by default since run H, whose picture the owner called
-/// good. Not proven to be the cause.
 pub(crate) fn sections_committed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on() || (super::on() && crate::switch::on("VICTORY_UMA_COMMIT")))
+    *ON.get_or_init(|| on() || (super::on() && std::env::var_os("VICTORY_UMA_COMMIT").is_none_or(|v| v != "0")))
 }
 
 /// A copy the card makes: `len` bytes from `src` at `src_offset` (a buffer
