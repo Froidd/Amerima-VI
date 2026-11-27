@@ -37,6 +37,10 @@ if not defined VICTORY_UMA set "VICTORY_UMA=1"
 if not defined VICTORY_INPLACE set "VICTORY_INPLACE=1"
 rem Float colour outputs held to the range 16-bit targets hold: the brightest parts (sky, sun) went black on NVIDIA.
 if not defined VICTORY_COLOR_CLAMP set "VICTORY_COLOR_CLAMP=1"
+rem The card copies the title's changed pages itself (docs\artificial-uma.md stage 3): rays on, run O against N,
+rem the frame 167 -> 126 ms (p90 397 -> 187), the CPU's copies 37 -> 22 ms. VICTORY_UMA_DMA=0 turns it off.
+if not defined VICTORY_UMA_DMA set "VICTORY_UMA_DMA=1"
+if not defined VICTORY_UMA_DMA_WRITTEN set "VICTORY_UMA_DMA_WRITTEN=1"
 if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
 rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
