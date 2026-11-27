@@ -661,29 +661,17 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 
 /// The copies the card is to make from the title's pages to card copies
 /// before the next submission (`crate::uma::dma`), by copy; taken.
-pub(crate) fn card_dma(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<crate::uma::dma::CardCopy>)> {
+pub(crate) fn card_dma() -> Vec<(Arc<Shadow>, Vec<crate::uma::dma::CardCopy>)> {
     if !crate::uma::dma::on() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     for shadow in carded.iter().filter_map(std::sync::Weak::upgrade) {
         let copies = std::mem::take(&mut *shadow.dma.lock().unwrap_or_else(|e| e.into_inner()));
-        if copies.is_empty() {
-            continue;
+        if !copies.is_empty() {
+            out.push((shadow, copies));
         }
-        // Sent, as what goes up from the CPU side is (`card_dirty`): a fetch
-        // older than this send does not land over these ranges.
-        if relay()
-            && let Some(card) = &shadow.card
-        {
-            let ranges = joined(copies.iter().map(|c| (c.to, c.to + c.len)).collect());
-            let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            sent.forget(fetched);
-            sent.note_joined(sent_as, ranges);
-        }
-        out.push((shadow, copies));
     }
     out
 }
@@ -703,14 +691,10 @@ impl Shadow {
         if !crate::uma::dma::on() || self.card.is_none() || from >= to {
             return false;
         }
-        // Copies shaders write only with `VICTORY_UMA_DMA_WRITTEN=1`, and not
-        // where shaders in the air may be writing (`crate::uma::dma::written_on`).
-        let written_ok = !self.written() || (crate::uma::dma::written_on() && !self.writes_pending_in(from, to));
-        if self.window || !written_ok || self.changes_only.load(Ordering::Relaxed) || crate::host::upcheck::on() {
+        if self.window || self.written() || self.changes_only.load(Ordering::Relaxed) || crate::host::upcheck::on() {
             crate::uma::dma::STATS[3].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let via_cpu_side = crate::uma::dma::written_on();
         let start = self.start as usize;
         let mut copies = Vec::new();
         let mut at = from;
@@ -725,7 +709,7 @@ impl Shadow {
                 crate::uma::dma::STATS[2].fetch_add((to - at).div_ceil(PAGE) as u64, Ordering::Relaxed);
                 return false;
             };
-            copies.push(crate::uma::dma::CardCopy { to: at - start, src, src_offset, len: n, via_cpu_side });
+            copies.push(crate::uma::dma::CardCopy { to: at - start, src, src_offset, len: n });
             at += n;
         }
         crate::uma::dma::STATS[0].fetch_add((to - from) as u64, Ordering::Relaxed);

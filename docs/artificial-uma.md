@@ -792,50 +792,6 @@ never committed, which make a read fail and be taken apart.
 **To tell them apart:** two runs, the default (committed, no heaps) and
 `VICTORY_UMA_DMA=1`.
 
-### Stage 3c: copies shaders write, through the CPU side (`VICTORY_UMA_DMA_WRITTEN=1`)
-
-**Off by default.** Needs `VICTORY_UMA=1` and `VICTORY_UMA_DMA=1`.
-
-**Why:** in run J, about 60,000 runs every 10 s were not eligible for stage 3a
-because shaders write their copies, and the CPU took them all.
-
-**The invariant it keeps:** the copy-back tells a shader's bytes from the
-title's by comparing the card's bytes after the shaders with the CPU side.
-The CPU side must therefore hold exactly what the card held before them.
-
-**How:** each copy the card makes goes title → CPU side, then CPU side → card
-side, in one list (`host::record_dma`). This is recorded first in the list
-that brings copies up to date, and leaves every buffer in the common state,
-so everything recorded behind it is as before:
-
-1. The copies from the title's pages.
-2. A barrier: CPU sides from copy destination to copy source.
-3. The copies CPU side → card side.
-4. Barriers back to the common state.
-
-**What it holds to:**
-
-- Ranges shaders in the air may write (`writes_pending_in`) stay with the CPU.
-- The ranges are noted as sent with the submission's number (`SentRuns`), so
-  an older fetch does not land over them.
-- The pieces' hashes are made again for these ranges too (`host::hashed_ranges`).
-- The relay already holds a refresh of title memory a flight's shaders may
-  write until that flight has landed, so the title's pages hold the shaders'
-  bytes when the card copies them.
-
-**Known risk, rare by construction:** a range taken by the CPU and by the card
-in the same submission, by a fallback or a placed title copy. With
-`VICTORY_SEND_OWN` the card side can then get the CPU's bytes while the CPU
-side gets the card's.
-
-**What to watch for:**
-
-- boats that sink;
-- physics or animation that is wrong;
-- objects in wrong places.
-
-Those are what the copy-back of shader writes carries.
-
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the

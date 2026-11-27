@@ -47,28 +47,6 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| super::on() && crate::switch::on("VICTORY_UMA_DMA"))
 }
 
-/// `VICTORY_UMA_DMA_WRITTEN=1` (with [`on`]): card copies shaders write are
-/// refreshed by the card too, and every copy the card makes goes through the
-/// copy's CPU side ([`CardCopy::via_cpu_side`]).
-///
-/// The copy-back of shader writes (`Shadow::card_merge`, `card_merge_relay`)
-/// tells a shader's bytes from the title's by comparing what the card holds
-/// after the shaders with the copy's CPU side, which must hold exactly what
-/// the card held before them. So the card copies the title's pages into the
-/// CPU side and from there to the card side, in that order, in one list: the
-/// two are the same bytes by construction, and the CPU reads nothing. Ranges
-/// that shaders of submissions in the air may write (`writes_pending_in`)
-/// stay with the CPU (there the title's bytes are put in under the shaders'
-/// writes). The ranges are noted as sent, as the CPU's are, so that a fetch
-/// older than them does not land over them (`SentRuns`).
-///
-/// Off by default: run J showed some 60,000 runs every ten seconds that only
-/// this would take, and what it changes is how shader writes come back.
-pub(crate) fn written_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on() && crate::switch::on("VICTORY_UMA_DMA_WRITTEN"))
-}
-
 /// Whether the title's page pool is made of committed sections: with
 /// [`on`], and on its own with [`super::on`] unless `VICTORY_UMA_COMMIT=0`.
 ///
@@ -98,9 +76,6 @@ pub(crate) struct CardCopy {
     pub(crate) src: ID3D12Resource,
     pub(crate) src_offset: u64,
     pub(crate) len: usize,
-    /// Into the copy's CPU side first, and from there to the card side
-    /// ([`written_on`]).
-    pub(crate) via_cpu_side: bool,
 }
 
 /// The source buffers are placed over a section in parts of this many bytes
