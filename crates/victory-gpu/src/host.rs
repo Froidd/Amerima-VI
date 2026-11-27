@@ -4311,7 +4311,7 @@ impl Host {
         // What the card copies from the title's pages itself
         // (`crate::uma::dma`): in the same list, after the copies from the
         // CPU sides (the card's copy of a page is then the newer one).
-        let dma = crate::shadow::card_dma();
+        let dma = crate::shadow::card_dma(sent_as);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() && dma.is_empty() {
             return None;
@@ -4360,6 +4360,11 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    // The card's own copies from the title's pages
+                    // (`crate::uma::dma`), first and on their own: every
+                    // buffer they touch is left in the common state, so what
+                    // follows finds them as it did before.
+                    record_dma(list, &dma);
                     if let Some(own) = &own {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
@@ -4389,21 +4394,13 @@ impl Host {
                             }
                         }
                     }
-                    // The card's own copies from the title's pages
-                    // (`crate::uma::dma`): only of copies no shader writes,
-                    // which have no "before" twin and no pass below.
-                    for (shadow, copies) in &dma {
-                        for c in copies {
-                            list.CopyBufferRegion(&shadow.buffer, c.to as u64, &c.src, c.src_offset, c.len as u64);
-                        }
-                    }
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
+                    for (shadow, ranges) in &hashed_ranges(&dirty, &dma) {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
@@ -9959,6 +9956,111 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// Records the card's own copies from the title's pages (`crate::uma::dma`)
+/// into a list that brings card copies up to date, ahead of everything else
+/// in it: the title's bytes go to the card side, or (`via_cpu_side`, copies
+/// shaders write) to the CPU side and from there to the card side, so that
+/// both hold the same bytes for the copy-back's compare. Every buffer
+/// touched is left in the common state, as at the list's start, so that the
+/// copies and passes recorded behind find them as before.
+///
+/// # Safety
+/// An open list of ours; live buffers, and the ranges lie in them.
+unsafe fn record_dma(
+    list: &ID3D12GraphicsCommandList,
+    dma: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<crate::uma::dma::CardCopy>)],
+) {
+    if dma.is_empty() {
+        return;
+    }
+    // (Each buffer once in a barrier call.)
+    let mut sides: Vec<ID3D12Resource> = Vec::new();
+    let mut cards: Vec<ID3D12Resource> = Vec::new();
+    let note = |all: &mut Vec<ID3D12Resource>, b: &ID3D12Resource| {
+        if !all.iter().any(|a| a.as_raw() == b.as_raw()) {
+            all.push(b.clone());
+        }
+    };
+    // SAFETY: the caller's.
+    unsafe {
+        for (shadow, copies) in dma {
+            let side = shadow.card_sides().map(|(staging, _, _)| staging.clone());
+            for c in copies {
+                match (&side, c.via_cpu_side) {
+                    (Some(side), true) => {
+                        list.CopyBufferRegion(side, c.to as u64, &c.src, c.src_offset, c.len as u64);
+                        note(&mut sides, side);
+                    }
+                    _ => {
+                        list.CopyBufferRegion(&shadow.buffer, c.to as u64, &c.src, c.src_offset, c.len as u64);
+                        note(&mut cards, &shadow.buffer);
+                    }
+                }
+            }
+        }
+        if !sides.is_empty() {
+            let ready: Vec<_> = sides
+                .iter()
+                .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                .collect();
+            list.ResourceBarrier(&ready);
+            for (shadow, copies) in dma {
+                let Some((side, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                for c in copies.iter().filter(|c| c.via_cpu_side) {
+                    list.CopyBufferRegion(&shadow.buffer, c.to as u64, side, c.to as u64, c.len as u64);
+                    note(&mut cards, &shadow.buffer);
+                }
+            }
+        }
+        let mut back: Vec<_> = sides
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        back.extend(cards.iter().map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)));
+        if !back.is_empty() {
+            list.ResourceBarrier(&back);
+        }
+    }
+    let bytes: usize = dma.iter().flat_map(|(_, c)| c.iter().map(|c| c.len)).sum();
+    crate::shadow::CARD_STATS[0].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// The ranges of each card copy its pieces' hashes are made again for in a
+/// list that brings copies up to date: those sent from the CPU sides
+/// (`dirty`), and those the card copied through a CPU side (`dma`, copies
+/// shaders write: their pieces changed, and only those of copies with a
+/// "before" are hashed).
+fn hashed_ranges(
+    dirty: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    dma: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<crate::uma::dma::CardCopy>)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
+    let mut out = dirty.to_vec();
+    for (shadow, copies) in dma {
+        let ranges: Vec<(usize, usize)> = copies.iter().filter(|c| c.via_cpu_side).map(|c| (c.to, c.to + c.len)).collect();
+        if ranges.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+            Some((_, all)) => {
+                all.extend(ranges);
+                all.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+                for &(from, to) in all.iter() {
+                    match joined.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => joined.push((from, to)),
+                    }
+                }
+                *all = joined;
+            }
+            None => out.push((shadow.clone(), ranges)),
+        }
+    }
+    out
 }
 
 pub(crate) fn transition(
