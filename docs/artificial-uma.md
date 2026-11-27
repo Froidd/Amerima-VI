@@ -836,28 +836,6 @@ side gets the card's.
 
 Those are what the copy-back of shader writes carries.
 
-### Fix: run L's crash, sections opened part by part
-
-**Run L** (2026-11-27 20:12, `VICTORY_UMA_DMA=1`) *(measured)*:
-
-- **The run ended 55 s in, while the world loaded:** `no host list for a
-  prelude ... 0x8007000E` (out of memory).
-- The PC memory the system counts shared with the card stood at 14,325 MB
-  of its 15,501 MB budget, 5.2 GB of it not ours: the three section heaps
-  (3,977 + 297 + 185 MB) count whole against that budget, used or not.
-- The texture staging of the load (2.9 GB) took the rest.
-
-**Changed:**
-
-- `uma::dma` no longer opens sections whole. It opens 16 MB parts of our
-  own view of a section (`inplace::whole_view`, `OpenExistingHeapFromAddress1`),
-  only those the card copies from.
-- A part is opened only while the shared budget keeps 1.5 GiB, the PC
-  keeps 2 GiB free, and the open parts stay under `VICTORY_UMA_DMA_MB`
-  (512). A part opened from an address is locked into the PC's memory.
-- A part refused is asked again a second later. The report says how many
-  parts are open.
-
 ## 9. Testing stage 1
 
 Both runs use the same save and the same place, 5 minutes each, with the
