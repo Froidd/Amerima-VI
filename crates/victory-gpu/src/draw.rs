@@ -4249,6 +4249,10 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // (The timeline's parts of an indirect execution: 174 of them a frame
+        // took 280 us each, 49 ms in all, in the owner's world, and which part
+        // was not known.)
+        let setup = crate::timeline::span("indirect: arguments and clamp");
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4340,16 +4344,20 @@ impl State {
                 (bounded, 0)
             }
         };
+        setup.end();
+        let preparing = crate::timeline::span("indirect: the draw's state");
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        preparing.end();
         if !ran {
             why("prepare failed");
             return false;
         }
+        let executing = crate::timeline::span("indirect: ExecuteIndirect");
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -4374,6 +4382,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
+        executing.end();
         if kind == DISPATCH {
             self.buffers_written();
         } else {
