@@ -732,6 +732,10 @@ impl Shadow {
         crate::uma::dma::STATS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
         self.dma_used.store(true, Ordering::Relaxed);
         self.dma.lock().unwrap_or_else(|e| e.into_inner()).extend(copies);
+        // The card writes these bytes (into the CPU side too with
+        // `via_cpu_side`) without the CPU's copy: a kept snapshot is not
+        // current there any more (`VICTORY_KEEP_SNAPSHOTS`, [`keeps`]).
+        self.changed(from - start, to - start);
         true
     }
 }
@@ -1016,7 +1020,13 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    // With kept snapshots too (`VICTORY_KEEP_SNAPSHOTS=1`): every write
+    // into a copy marks its pieces changed ([`Shadow::changed`]: refreshes,
+    // landings, takes, the card's own copies of title memory) or writes the
+    // same bytes into the snapshot. After zocram4cc/victory-linux-perf
+    // f9e5aa9 (olivertgwalton/victory-rx6600 c602f77): an 8 GB RX 6600-class
+    // card, preparing 60 -> 44 ms, 15.0 -> 17.1 fps.
+    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2"))
 }
 
 /// The submission being prepared (its number among those started): what
@@ -3194,6 +3204,10 @@ impl Shadow {
             if kept.0.is_empty() {
                 kept.0 = vec![false; self.pieces(0, total.max(1)).end];
             }
+            // With `wide_back`, taken with the submission's other snapshots
+            // on several threads (`take_snapshots`), before its lists go to
+            // the card; marked current now, as they will be by then.
+            let mut later = Vec::new();
             for (from, to) in parts {
                 if from >= to {
                     continue;
@@ -3205,12 +3219,19 @@ impl Shadow {
                     let (lo, hi) = self.piece(piece);
                     let whole = from <= lo && hi <= to;
                     let (lo, hi) = (lo.max(from), hi.min(to));
-                    // SAFETY: as below; `hi <= total`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                    if wide_back() {
+                        later.push((self.data as usize + lo, snapshot.as_mut_ptr() as usize + lo, hi - lo));
+                    } else {
+                        // SAFETY: as below; `hi <= total`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        }
                     }
                     kept.0[piece] = whole;
                 }
+            }
+            if !later.is_empty() {
+                SNAPS.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
             }
             return;
         }
