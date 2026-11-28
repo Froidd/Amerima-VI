@@ -41,6 +41,9 @@ rem The card copies the title's changed pages itself (docs\artificial-uma.md sta
 rem the frame 167 -> 126 ms (p90 397 -> 187), the CPU's copies 37 -> 22 ms. VICTORY_UMA_DMA=0 turns it off.
 if not defined VICTORY_UMA_DMA set "VICTORY_UMA_DMA=1"
 if not defined VICTORY_UMA_DMA_WRITTEN set "VICTORY_UMA_DMA_WRITTEN=1"
+rem The descriptor records the title writes are mirrored by their own thread every 2 ms (4 by default): the
+rem submitting thread waited 14-17 ms a frame for them in runs M and P, 3.4 ms in run N. VICTORY_HEAP_SYNC_EARLY=4: as before.
+if not defined VICTORY_HEAP_SYNC_EARLY set "VICTORY_HEAP_SYNC_EARLY=2"
 if not defined VICTORY_TEXTURE_RAM set "VICTORY_TEXTURE_RAM=1"
 rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8+8 cores
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
