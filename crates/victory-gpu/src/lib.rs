@@ -45,6 +45,9 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod land;
+/// `VICTORY_LAND_NOT`: host copies only shaders use keep what they wrote on the card.
+#[cfg(windows)]
+mod landnot;
 pub mod list;
 pub mod object;
 pub mod pipeline;

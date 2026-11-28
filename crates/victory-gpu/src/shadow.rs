@@ -683,6 +683,10 @@ pub(crate) fn card_dma(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<crate::uma::dma::C
             sent.forget(fetched);
             sent.note_joined(sent_as, ranges);
         }
+        // `VICTORY_LAND_NOT`: pieces the title sent up land for a while, as
+        // those the CPU sends (`crate::landnot::title_sent`).
+        let sent: Vec<(usize, usize)> = copies.iter().map(|c| (c.to, c.to + c.len)).collect();
+        crate::landnot::title_sent(shadow.span(), &sent);
         out.push((shadow, copies));
     }
     out
