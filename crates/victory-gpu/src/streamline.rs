@@ -806,12 +806,14 @@ pub(crate) struct Presenting {
 /// Frame generation state kept between presents.
 struct FgCalls {
     on: bool,
+    /// Presents in a row with no upscaling submitted since the one before.
+    missed: u32,
     simulating: Option<u32>,
     first_tagged: bool,
     status: u32,
 }
 
-static FG_CALLS: Mutex<FgCalls> = Mutex::new(FgCalls { on: false, simulating: None, first_tagged: false, status: 0 });
+static FG_CALLS: Mutex<FgCalls> = Mutex::new(FgCalls { on: false, missed: 0, simulating: None, first_tagged: false, status: 0 });
 
 // Since the last frame line: presents with frame generation on, frames it
 // said it showed, presents with it off.
@@ -851,7 +853,13 @@ pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
         return None;
     }
     let (sl, functions, asked) = (SL.get()?, FG_FUNCTIONS.get()?, ASKED.get()?);
-    let frame = frame as u32;
+    // Our own count of presents: the title presents twice in some of its
+    // frames (run LWQHUH, 2026-11-28), and two presents of one frame number
+    // shared a frame token ("duplicated constants").
+    let _ = frame;
+    // (Apart from the DLSS evaluations' own frame numbers, which count from 0.)
+    static PRESENTS: AtomicU64 = AtomicU64::new(1 << 30);
+    let frame = PRESENTS.fetch_add(1, Relaxed) as u32;
     let token = frame_token(sl, frame)?;
     // SAFETY: markers for a token of ours.
     let mark = |m: u32| unsafe { (functions.marker)(m, token) };
@@ -863,10 +871,25 @@ pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = lock(&SUBMITTED)
-        .as_ref()
-        .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-        .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera));
+    // The latest upscaling submitted, if it is new since the last present;
+    // else, while frame generation is on and for no more than [`MISSES`]
+    // presents in a row, the last one again: switching frame generation off
+    // and on at every such present (1,001 times in run LWQHUH) made it start
+    // over each time.
+    const MISSES: u32 = 30;
+    let fresh = {
+        let latest = lock(&SUBMITTED);
+        let new = latest.as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed));
+        if new {
+            calls.missed = 0;
+        } else {
+            calls.missed = calls.missed.saturating_add(1);
+        }
+        latest
+            .as_ref()
+            .filter(|_| new || (calls.on && calls.missed <= MISSES))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let tagged = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -972,15 +995,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         unsafe { (functions.marker)(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
     }
-    // (For the window's caption: frames on screen for this present.)
-    let mut shown = 1;
     if calls.on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: a structure to fill, no options.
         let code = unsafe { (functions.get_state)(&viewport, &mut state, std::ptr::null()) };
         if code == 0 {
-            shown = state.num_frames_actually_presented.max(1);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             if state.status != calls.status {
                 calls.status = state.status;
@@ -991,29 +1011,6 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
     }
-    CAPTION_SHOWN.fetch_add(u64::from(shown), Relaxed);
-}
-
-/// Frames on screen since the last [`caption_shown`], frame generation's
-/// included (`crate::host`'s window caption).
-static CAPTION_SHOWN: AtomicU64 = AtomicU64::new(0);
-
-/// For the window's caption: frames on screen since the last call, frame
-/// generation's included; `None` without frame generation (then they are the
-/// frames presented).
-pub(crate) fn caption_shown() -> Option<u64> {
-    FG_READY.load(Acquire).then(|| CAPTION_SHOWN.swap(0, Relaxed))
-}
-
-/// For the window's caption: the DLSS mode and render size the last
-/// upscaling took, as `DLSS Ultra Performance 640x360`.
-pub(crate) fn caption_mode() -> Option<String> {
-    if !ready() {
-        return None;
-    }
-    let guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    let (mode, render, _) = guard.as_ref()?.last?;
-    Some(format!("DLSS {} {}x{}", plan::sl_mode_name(mode), render[0], render[1]))
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is

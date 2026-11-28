@@ -3975,20 +3975,7 @@ impl State {
         } else {
             host.slot_tabled(index);
         }
-        if u.kind == ResourceType::Uav {
-            return Shown::Always;
-        }
-        let placed = crate::descriptor::host::placed_texture(&view);
-        match placed.as_ref().unwrap_or(&view) {
-            View::Shader(r, _) | View::Unordered(r, _, _) => {
-                if crate::resource::alias_of(*r as This).is_some() {
-                    Shown::Always
-                } else {
-                    Shown::Resource(*r)
-                }
-            }
-            _ => Shown::Memory,
-        }
+        shown(u.kind, &view)
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4095,12 +4082,59 @@ impl State {
                     made.push((slot, first * 32));
                     continue;
                 }
+                // Finer (`VICTORY_FRESH_ONCE`): this reader had it brought up
+                // to date, and none of what its entries show changed since.
+                let finer = once && fresh_once();
+                let copies = crate::resource::COPIES_REPLACED.load(Ordering::Relaxed);
+                let words = if finer {
+                    let mut h = RecordHash::default();
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        // SAFETY: a descriptor slot in title memory, in the table
+                        // the key above read.
+                        let w = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+                        h.add([w[0], w[1], w[2]]);
+                        h.add([w[3], w[4], w[5]]);
+                        h.add([w[6], w[7], u32::from(u.slot)]);
+                    }
+                    h.0
+                } else {
+                    0
+                };
+                if finer
+                    && let Some(kept) = known.kept.iter().find(|k| {
+                        k.reader == reader
+                            && k.words == words
+                            && k.other == list.other_generation()
+                            && k.copies == copies
+                            && list.resources_unchanged(&k.resources)
+                    })
+                {
+                    if kept.depth {
+                        TESTED_DEPTH.set((reader.3, true));
+                    }
+                    FRESH_ONCE[0].fetch_add(1, Ordering::Relaxed);
+                    made.push((slot, first * 32));
+                    continue;
+                }
+                if finer {
+                    FRESH_ONCE[1].fetch_add(1, Ordering::Relaxed);
+                }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let mut showed: Vec<usize> = Vec::new();
+                let mut keep = finer;
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
+                        if keep {
+                            match shown(u.kind, &view) {
+                                Shown::Resource(r) => showed.push(r),
+                                Shown::Always => keep = false,
+                                Shown::Nothing | Shown::Memory => {}
+                            }
+                        }
                     }
                 }
                 for k in selected {
@@ -4128,6 +4162,27 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                if keep && let Some(known) = self.fresh_tables.get_mut(&key) {
+                    showed.sort_unstable();
+                    showed.dedup();
+                    // The numbers as this draw leaves them: what it changed
+                    // itself it need not do again.
+                    let mut gens = Vec::with_capacity(showed.len());
+                    list.resource_generations(&showed, &mut gens);
+                    let kept = FreshKept {
+                        reader,
+                        words,
+                        depth,
+                        other: list.other_generation(),
+                        copies,
+                        resources: showed.into_iter().zip(gens).collect(),
+                    };
+                    match known.kept.iter().position(|k| k.reader == reader) {
+                        Some(i) => known.kept[i] = kept,
+                        None if known.kept.len() < 16 => known.kept.push(kept),
+                        None => {}
+                    }
+                }
                 made.push((slot, first * 32));
                 continue;
             }
@@ -4140,7 +4195,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), kept: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4939,6 +4994,54 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// Finer ([`fresh_once`]): readers whose entries were brought up to date,
+    /// valid while the title resources those showed keep their numbers
+    /// ([`HostList::changed_resource`]), the list's number for other changes
+    /// stays and no host copy was let go or made anew.
+    kept: Vec<FreshKept>,
+}
+
+/// One reader of a fresh table brought up to date ([`FreshTable::kept`]).
+struct FreshKept {
+    reader: (usize, usize, bool, usize),
+    /// All eight words of each entry it read (the table's key has three of each).
+    words: u64,
+    depth: bool,
+    other: u64,
+    copies: u64,
+    resources: Vec<(usize, u64)>,
+}
+
+/// Whether a fresh table a list reads again is left as it is while what its
+/// entries show stays as it was, whatever other textures of the list change
+/// (`VICTORY_FRESH_ONCE=0`: only while nothing in the list changed, as before).
+/// Run 2AYWl6 (2026-11-28): descriptor tables were 26-61 us of a bind with
+/// ordinary tables skipped 85 % of the time: the fresh ones, kept by the list's
+/// epoch, which nearly every draw moves.
+fn fresh_once() -> bool {
+    crate::toggled!("VICTORY_FRESH_ONCE")
+}
+
+/// Since the last frame line: fresh tables found as a draw left them and
+/// skipped, and those brought up to date.
+static FRESH_ONCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// What a view an entry of kind `kind` reads shows, for the caches of tables.
+fn shown(kind: ResourceType, view: &View) -> Shown {
+    if kind == ResourceType::Uav {
+        return Shown::Always;
+    }
+    let placed = crate::descriptor::host::placed_texture(view);
+    match placed.as_ref().unwrap_or(view) {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            if crate::resource::alias_of(*r as This).is_some() {
+                Shown::Always
+            } else {
+                Shown::Resource(*r)
+            }
+        }
+        _ => Shown::Memory,
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5026,6 +5129,13 @@ pub(crate) fn table_once_line(frames: f64) {
         tracing::info!(
             "descriptor tables per frame (VICTORY_TABLE_ONCE): {skipped:.0} stages found as a draw of the list left them and skipped, {done:.0} brought up to date ({:.0} % skipped)",
             100.0 * skipped / (skipped + done)
+        );
+    }
+    let [kept, redone] = FRESH_ONCE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if kept + redone > 0.0 {
+        tracing::info!(
+            "fresh descriptor tables per frame (VICTORY_FRESH_ONCE): {kept:.0} found as a draw of the list left them and skipped, {redone:.0} brought up to date ({:.0} % skipped)",
+            100.0 * kept / (kept + redone)
         );
     }
 }
