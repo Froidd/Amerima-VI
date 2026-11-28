@@ -89,6 +89,9 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod uma;
+/// The title's FidelityFX upscaler, served by us (`VICTORY_FFX=1`, DLSS stage D1).
+#[cfg(windows)]
+pub mod upscale;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]

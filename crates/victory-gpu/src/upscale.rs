@@ -1,0 +1,717 @@
+//! The title's upscaler through the FidelityFX API, served by us
+//! (`VICTORY_FFX=1`; DLSS stage D1).
+//!
+//! On a Series S the title picks AMD's FSR 4 when the console reports it
+//! (type 7 of its upscaler choice, which `victory_game`'s patches turn into
+//! its own, type 6). It loads `amd_fidelityfx_loader_xbox.dll` and calls
+//! the FidelityFX API (`ffxCreateContext`, `ffxConfigure`, `ffxQuery`,
+//! `ffxDispatch`, `ffxDestroyContext`, AMD's `ffx_api.h` and
+//! `ffx_upscale.h`, MIT). FSR 4's own shaders do not run under this
+//! runtime; with `VICTORY_FFX=1` that DLL is ours (`victory_hle`'s `ffx`
+//! module) and the patches are left out, so the title hands every frame's
+//! colour, depth, motion vectors, jitter and sizes to [`dispatch`]: what
+//! DLSS needs, as OptiScaler takes them on the PC.
+//!
+//! Stage D1 (this): the queries are answered as FSR answers them (quality
+//! ratios, render sizes, the Halton jitter sequence), and a dispatch
+//! records a bilinear scale of the colour into the output on the title's
+//! list, so that the picture reaches the screen this way at all. The first
+//! dispatches are logged whole (sizes, formats, states, jitter, motion
+//! vector scale, flags, camera), which stage D2 (DLSS through NVIDIA's NGX)
+//! is written against.
+//!
+//! Layouts are the PC headers' (x64, MSVC); the title's DLL is built from
+//! the same API. Untested on the console's build until a run logs it.
+
+// The API's structures are laid out whole; not every field is read.
+#![allow(dead_code)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::s;
+
+use crate::host::{HostList, host};
+use crate::object::This;
+
+/// Whether the title's FidelityFX DLLs are ours (`VICTORY_FFX=1`).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FFX").is_some_and(|v| v == "1"))
+}
+
+// ffx_api.h
+const RETURN_OK: u32 = 0;
+const RETURN_ERROR: u32 = 1;
+const RETURN_UNKNOWN_DESCTYPE: u32 = 2;
+const RETURN_ERROR_PARAMETER: u32 = 6;
+const QUERY_GET_VERSIONS: u64 = 4;
+const QUERY_GET_PROVIDER_VERSION: u64 = 6;
+// ffx_upscale.h
+const CREATE_UPSCALE: u64 = 0x1_0000;
+const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const QUERY_RATIO: u64 = 0x1_0002;
+const QUERY_RENDER_SIZE: u64 = 0x1_0003;
+const QUERY_PHASE_COUNT: u64 = 0x1_0004;
+const QUERY_JITTER: u64 = 0x1_0005;
+const DISPATCH_REACTIVE_MASK: u64 = 0x1_0006;
+const QUERY_MEMORY: u64 = 0x1_0008;
+const QUERY_MEMORY_V2: u64 = 0x1_0009;
+
+#[repr(C)]
+struct Header {
+    kind: u64,
+    next: *const Header,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Size {
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Float2 {
+    x: f32,
+    y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ResourceDesc {
+    kind: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    flags: u32,
+    usage: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Resource {
+    resource: This,
+    desc: ResourceDesc,
+    state: u32,
+}
+
+#[repr(C)]
+struct CreateUpscale {
+    header: Header,
+    flags: u32,
+    max_render: Size,
+    max_upscale: Size,
+    message: *const c_void,
+}
+
+#[repr(C)]
+struct DispatchUpscale {
+    header: Header,
+    list: This,
+    color: Resource,
+    depth: Resource,
+    motion: Resource,
+    exposure: Resource,
+    reactive: Resource,
+    transparency: Resource,
+    output: Resource,
+    jitter: Float2,
+    motion_scale: Float2,
+    render: Size,
+    upscale: Size,
+    sharpening: u8,
+    sharpness: f32,
+    frame_ms: f32,
+    pre_exposure: f32,
+    reset: u8,
+    near: f32,
+    far: f32,
+    fov_y: f32,
+    metres: f32,
+    flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Resource>() == 48);
+const _: () = assert!(std::mem::size_of::<DispatchUpscale>() == 432);
+
+#[repr(C)]
+struct QueryRatio {
+    header: Header,
+    quality: u32,
+    ratio: *mut f32,
+}
+
+#[repr(C)]
+struct QueryRenderSize {
+    header: Header,
+    display_width: u32,
+    display_height: u32,
+    quality: u32,
+    width: *mut u32,
+    height: *mut u32,
+}
+
+#[repr(C)]
+struct QueryPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    count: *mut i32,
+}
+
+#[repr(C)]
+struct QueryJitter {
+    header: Header,
+    index: i32,
+    phases: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+#[repr(C)]
+struct QueryMemory {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+#[repr(C)]
+struct QueryMemoryV2 {
+    header: Header,
+    device: *const c_void,
+    max_render: Size,
+    max_upscale: Size,
+    flags: u32,
+    usage: *mut [u64; 2],
+}
+
+#[repr(C)]
+struct QueryVersions {
+    header: Header,
+    create_kind: u64,
+    device: *const c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const u8,
+}
+
+#[repr(C)]
+struct QueryProviderVersion {
+    header: Header,
+    id: u64,
+    name: *const u8,
+}
+
+const VERSION_NAME: &[u8] = b"VIctory upscaler (D1 bilinear)\0";
+const VERSION_ID: u64 = 0x5649_0001;
+
+/// A context the title made.
+struct Context {
+    flags: u32,
+    max_render: Size,
+    max_upscale: Size,
+    dispatches: AtomicU64,
+}
+
+/// Logs one line per kind of thing, the first few times.
+fn once(what: &str, kind: u64) {
+    static SAID: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|(w, k)| w == what && *k == kind) || said.len() > 64 {
+        return;
+    }
+    said.push((what.to_owned(), kind));
+    tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX {what}");
+}
+
+/// The chain behind `first`, for the log.
+fn chain(first: *const Header) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = first;
+    while !at.is_null() && out.len() < 8 {
+        // SAFETY: the title's chain of headers.
+        let h = unsafe { &*at };
+        out.push(format!("{:#x}", h.kind));
+        at = h.next;
+    }
+    out
+}
+
+/// FSR's per-dimension ratio for a quality mode.
+fn ratio(quality: u32) -> Option<f32> {
+    Some(match quality {
+        0 => 1.0,
+        1 => 1.5,
+        2 => 1.7,
+        3 => 2.0,
+        4 => 3.0,
+        _ => return None,
+    })
+}
+
+/// FSR's jitter phase count: 8 times the square of the scale.
+fn phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0 {
+        return 8;
+    }
+    let scale = display_width as f32 / render_width as f32;
+    (8.0 * scale * scale) as i32
+}
+
+fn halton(mut index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0f32, 0.0f32);
+    while index > 0 {
+        f /= base as f32;
+        result += f * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
+/// FSR's jitter offset at `index` of `phases`, in render pixels.
+fn jitter(index: i32, phases: i32) -> (f32, f32) {
+    let phases = phases.max(1);
+    let i = index.rem_euclid(phases) + 1;
+    (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+}
+
+/// `ffxCreateContext`.
+pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const c_void, _alloc: *const c_void) -> u32 {
+    let desc = desc.cast::<Header>();
+    if context.is_null() || desc.is_null() {
+        return RETURN_ERROR_PARAMETER;
+    }
+    // SAFETY: the title's descriptor.
+    let kind = unsafe { (*desc).kind };
+    let links = chain(desc);
+    if kind != CREATE_UPSCALE {
+        tracing::warn!(?links, "FidelityFX: a context of an effect other than the upscaler, refused");
+        return RETURN_UNKNOWN_DESCTYPE;
+    }
+    // SAFETY: the type says what it is.
+    let d = unsafe { &*desc.cast::<CreateUpscale>() };
+    tracing::info!(
+        flags = format_args!("{:#x}", d.flags),
+        max_render = ?d.max_render,
+        max_upscale = ?d.max_upscale,
+        ?links,
+        "FidelityFX: the title makes an upscaler context (ours)"
+    );
+    let made = Box::new(Context {
+        flags: d.flags,
+        max_render: d.max_render,
+        max_upscale: d.max_upscale,
+        dispatches: AtomicU64::new(0),
+    });
+    // SAFETY: the title's out pointer.
+    unsafe { *context = Box::into_raw(made).cast() };
+    RETURN_OK
+}
+
+/// `ffxDestroyContext`.
+pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
+    if context.is_null() {
+        return RETURN_ERROR_PARAMETER;
+    }
+    // SAFETY: the title's context, made by `create_context`.
+    unsafe {
+        let made = *context;
+        if !made.is_null() {
+            let made = Box::from_raw(made.cast::<Context>());
+            tracing::info!(dispatches = made.dispatches.load(Ordering::Relaxed), "FidelityFX: upscaler context destroyed");
+            *context = std::ptr::null_mut();
+        }
+    }
+    RETURN_OK
+}
+
+/// `ffxConfigure`: taken and logged; nothing of it changes the scale.
+pub extern "system" fn configure(_context: *mut *mut c_void, desc: *const c_void) -> u32 {
+    let desc = desc.cast::<Header>();
+    if !desc.is_null() {
+        // SAFETY: the title's descriptor.
+        once("configure", unsafe { (*desc).kind });
+    }
+    RETURN_OK
+}
+
+/// `ffxQuery`, as FSR answers.
+pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut c_void) -> u32 {
+    let desc = desc.cast::<Header>();
+    if desc.is_null() {
+        return RETURN_ERROR_PARAMETER;
+    }
+    // SAFETY: the title's descriptor; each type says its layout, and the
+    // out pointers are the title's.
+    unsafe {
+        let kind = (*desc).kind;
+        once("query", kind);
+        match kind {
+            QUERY_RATIO => {
+                let q = &*desc.cast::<QueryRatio>();
+                let Some(r) = ratio(q.quality) else { return RETURN_ERROR_PARAMETER };
+                if !q.ratio.is_null() {
+                    *q.ratio = r;
+                }
+            }
+            QUERY_RENDER_SIZE => {
+                let q = &*desc.cast::<QueryRenderSize>();
+                let Some(r) = ratio(q.quality) else { return RETURN_ERROR_PARAMETER };
+                let (w, h) = ((q.display_width as f32 / r) as u32, (q.display_height as f32 / r) as u32);
+                if !q.width.is_null() {
+                    *q.width = w;
+                }
+                if !q.height.is_null() {
+                    *q.height = h;
+                }
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::info!(
+                        quality = q.quality,
+                        display = format_args!("{}x{}", q.display_width, q.display_height),
+                        render = format_args!("{w}x{h}"),
+                        "FidelityFX: render size asked"
+                    );
+                }
+            }
+            QUERY_PHASE_COUNT => {
+                let q = &*desc.cast::<QueryPhaseCount>();
+                if !q.count.is_null() {
+                    *q.count = phase_count(q.render_width, q.display_width);
+                }
+            }
+            QUERY_JITTER => {
+                let q = &*desc.cast::<QueryJitter>();
+                let (x, y) = jitter(q.index, q.phases);
+                if !q.x.is_null() {
+                    *q.x = x;
+                }
+                if !q.y.is_null() {
+                    *q.y = y;
+                }
+            }
+            QUERY_MEMORY => {
+                let q = &*desc.cast::<QueryMemory>();
+                if !q.usage.is_null() {
+                    *q.usage = [0; 2];
+                }
+            }
+            QUERY_MEMORY_V2 => {
+                let q = &*desc.cast::<QueryMemoryV2>();
+                if !q.usage.is_null() {
+                    *q.usage = [0; 2];
+                }
+            }
+            QUERY_GET_VERSIONS => {
+                let q = &*desc.cast::<QueryVersions>();
+                if q.count.is_null() {
+                    return RETURN_ERROR_PARAMETER;
+                }
+                let room = *q.count;
+                *q.count = 1;
+                if room >= 1 {
+                    if !q.ids.is_null() {
+                        *q.ids = VERSION_ID;
+                    }
+                    if !q.names.is_null() {
+                        *q.names = VERSION_NAME.as_ptr();
+                    }
+                }
+            }
+            QUERY_GET_PROVIDER_VERSION => {
+                let q = &mut *desc.cast::<QueryProviderVersion>();
+                q.id = VERSION_ID;
+                q.name = VERSION_NAME.as_ptr();
+            }
+            _ => {
+                tracing::warn!(kind = format_args!("{kind:#x}"), "FidelityFX: a query this layer does not know");
+                return RETURN_UNKNOWN_DESCTYPE;
+            }
+        }
+    }
+    RETURN_OK
+}
+
+/// `ffxDispatch`: the upscale, recorded on the title's list.
+pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const c_void) -> u32 {
+    let desc = desc.cast::<Header>();
+    if desc.is_null() {
+        return RETURN_ERROR_PARAMETER;
+    }
+    // SAFETY: the title's descriptor.
+    let kind = unsafe { (*desc).kind };
+    once("dispatch", kind);
+    match kind {
+        DISPATCH_UPSCALE => {}
+        // The reactive mask only feeds FSR's own passes.
+        DISPATCH_REACTIVE_MASK => return RETURN_OK,
+        _ => return RETURN_UNKNOWN_DESCTYPE,
+    }
+    // SAFETY: the type says what it is.
+    let d = unsafe { &*desc.cast::<DispatchUpscale>() };
+    // SAFETY: the context `create_context` made, if the title passes one.
+    let made = unsafe { context.as_ref().and_then(|c| c.cast::<Context>().as_ref()) };
+    let n = made.map_or(0, |m| m.dispatches.fetch_add(1, Ordering::Relaxed));
+    if n < 6 {
+        log_dispatch(d, made);
+    }
+    if record(d) { RETURN_OK } else { RETURN_ERROR }
+}
+
+fn describe(r: &Resource) -> String {
+    let host = crate::resource::host_resource(r.resource).map(|t| {
+        // SAFETY: a live texture.
+        let h = unsafe { t.GetDesc() };
+        format!(" host {}x{} format {} flags {:#x}", h.Width, h.Height, h.Format.0, h.Flags.0)
+    });
+    format!(
+        "{:?} {}x{} ffx format {} state {:#x}{}",
+        r.resource,
+        r.desc.width,
+        r.desc.height,
+        r.desc.format,
+        r.state,
+        host.unwrap_or_else(|| " (no host texture)".into())
+    )
+}
+
+fn log_dispatch(d: &DispatchUpscale, made: Option<&Context>) {
+    tracing::info!(
+        context = ?made.map(|m| (format!("{:#x}", m.flags), m.max_render, m.max_upscale)),
+        render = ?d.render,
+        upscale = ?d.upscale,
+        jitter = ?d.jitter,
+        motion_scale = ?d.motion_scale,
+        flags = format_args!("{:#x}", d.flags),
+        reset = d.reset,
+        pre_exposure = d.pre_exposure,
+        frame_ms = d.frame_ms,
+        camera = format_args!("near {} far {} fov {} metres {}", d.near, d.far, d.fov_y, d.metres),
+        sharpening = format_args!("{} {}", d.sharpening, d.sharpness),
+        links = ?chain(&d.header),
+        "FidelityFX dispatch"
+    );
+    for (name, r) in [
+        ("color", &d.color),
+        ("depth", &d.depth),
+        ("motion", &d.motion),
+        ("exposure", &d.exposure),
+        ("reactive", &d.reactive),
+        ("transparency", &d.transparency),
+        ("output", &d.output),
+    ] {
+        if !r.resource.is_null() {
+            tracing::info!("FidelityFX dispatch {name}: {}", describe(r));
+        }
+    }
+}
+
+const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Set : register(b0) {
+    uint2 render; uint2 out_size; float2 texels; float2 jitter;
+};
+Texture2D<float4> color : register(t0);
+RWTexture2D<float4> output : register(u0);
+SamplerState linear_clamp : register(s0);
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scale(uint3 at : SV_DispatchThreadID) {
+    if (any(at.xy >= out_size)) return;
+    // The output texel's centre in render pixels, then in the colour
+    // texture's coordinates (the render size may be a part of it).
+    float2 p = (float2(at.xy) + 0.5) * float2(render) / float2(out_size);
+    float2 uv = min(p, float2(render) - 0.5) / texels;
+    output[at.xy] = color.SampleLevel(linear_clamp, uv, 0);
+}
+"#;
+
+struct Pass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    views: ID3D12DescriptorHeap,
+    step: u64,
+    next: AtomicU64,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+/// Pairs of views in the ring (one pair a dispatch; frames in flight are
+/// far fewer).
+const RING: u32 = 256;
+
+fn pass() -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let device = &host()?.device;
+        let made = (|| -> windows::core::Result<Pass> {
+            let code = crate::host::compile(SOURCE, s!("scale"), s!("cs_5_1"))?;
+            // SAFETY: the root signature is inside the shader; plain creations.
+            unsafe {
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let pipeline = device.CreateComputePipelineState(&desc)?;
+                let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * RING,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+                let step = u64::from(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+                Ok(Pass { root, pipeline, views, step, next: AtomicU64::new(0) })
+            }
+        })();
+        made.inspect_err(|e| tracing::warn!(error = %e, "FidelityFX: no scale pass")).ok()
+    })
+    .as_ref()
+}
+
+/// A format a view can take of a texture of `format`: typeless and depth
+/// formats as the float or unorm they hold; sRGB as unorm (for a UAV).
+fn view_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        other => other,
+    }
+}
+
+const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+const UNORDERED_ACCESS: u32 = 0x8;
+
+/// The title's texture brought up to date on `list` and moved to `state`.
+fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'static ID3D12Resource> {
+    let texture = crate::resource::host_resource(resource)?;
+    if !write && crate::texture::title_written(texture) {
+        crate::texture::upload(list, resource, texture);
+    }
+    list.twin_use(resource, false, write);
+    if write {
+        crate::texture::card_writes(list, resource, texture, None);
+        crate::texture::host_written(resource);
+    }
+    crate::list::ensure_state(list, resource, state);
+    // SAFETY: as `crate::resource::host_resource`: the title holds it, and
+    // the list's states from here on.
+    Some(unsafe { &*std::ptr::from_ref(texture) })
+}
+
+/// The D1 scale: colour into output, bilinear.
+fn record(d: &DispatchUpscale) -> bool {
+    let Some(pass) = pass() else { return false };
+    let title_list = d.list;
+    let mut done = false;
+    crate::list::with_state(title_list, |list, state| {
+        let (Some(color), Some(output)) = (
+            ready(list, d.color.resource, NON_PIXEL_SHADER_RESOURCE, false),
+            ready(list, d.output.resource, UNORDERED_ACCESS, true),
+        ) else {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!("FidelityFX dispatch: no host texture for the colour or the output, left out");
+            }
+            return;
+        };
+        // SAFETY: live textures.
+        let (cd, od) = unsafe { (color.GetDesc(), output.GetDesc()) };
+        if od.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(format = od.Format.0, "FidelityFX dispatch: the output's host texture takes no unordered access, left out");
+            }
+            return;
+        }
+        let render = [d.render.width.max(1), d.render.height.max(1)];
+        let out = [
+            if d.upscale.width > 0 { d.upscale.width } else { od.Width as u32 },
+            if d.upscale.height > 0 { d.upscale.height } else { od.Height },
+        ];
+        let Some(device) = host().map(|h| &h.device) else { return };
+        let slot = pass.next.fetch_add(1, Ordering::Relaxed) % u64::from(RING);
+        // SAFETY: our heap; slots of a ring far longer than the frames in
+        // flight; live textures.
+        let table = unsafe {
+            let mut at = pass.views.GetCPUDescriptorHandleForHeapStart();
+            at.ptr += (2 * slot * pass.step) as usize;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: view_format(cd.Format),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            device.CreateShaderResourceView(color, Some(&raw const srv), at);
+            at.ptr += pass.step as usize;
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: view_format(od.Format),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+            };
+            device.CreateUnorderedAccessView(output, None, Some(&raw const uav), at);
+            let mut gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += 2 * slot * pass.step;
+            gpu
+        };
+        let words: [u32; 8] = [
+            render[0],
+            render[1],
+            out[0],
+            out[1],
+            (cd.Width as f32).to_bits(),
+            (cd.Height as f32).to_bits(),
+            d.jitter.x.to_bits(),
+            d.jitter.y.to_bits(),
+        ];
+        list.keep(&pass.views);
+        let l = &list.list;
+        // SAFETY: an open list; the textures are in the states set above.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            l.SetComputeRootSignature(&pass.root);
+            l.SetPipelineState(&pass.pipeline);
+            l.SetComputeRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, table);
+            l.Dispatch(out[0].div_ceil(8), out[1].div_ceil(8), 1);
+        }
+        // The title's next draw or dispatch sets its own heaps, root
+        // signature and pipeline again.
+        state.forget_host_bindings();
+        done = true;
+    });
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_as_fsr() {
+        assert_eq!(ratio(3), Some(2.0));
+        assert_eq!(phase_count(960, 1920), 32);
+        assert_eq!(phase_count(1920, 1920), 8);
+        let (x, y) = jitter(0, 8);
+        assert!((x - 0.0).abs() < 1e-6 && (y - (1.0 / 3.0 - 0.5)).abs() < 1e-6);
+    }
+}

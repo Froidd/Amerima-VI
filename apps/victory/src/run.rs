@@ -486,8 +486,12 @@ fn apply_title_patches(
     let patches = title_patches(
         build,
         // `VICTORY_TITLE_PATCHES=0`: none of the known build's patches (for
-        // whoever brings the title's FSR 4 path up).
-        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0"),
+        // whoever brings the title's FSR 4 path up). Left out too with
+        // `VICTORY_FFX=1`: the title then takes its FidelityFX path, which
+        // `victory_gpu::upscale` serves (the known patches are the upscaler
+        // choice only).
+        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0")
+            && std::env::var("VICTORY_FFX").as_deref() != Ok("1"),
         // `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`: more, for
         // experiments; each checked like the known ones.
         &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
