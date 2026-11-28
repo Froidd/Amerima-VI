@@ -43,6 +43,14 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FFX").is_some_and(|v| v == "1"))
 }
 
+/// The black-screen diagnostics of 2026-11-28 (`VICTORY_FFX_DEBUG=1`): who
+/// reads the output, read backs of its centre texel. Off by default: the
+/// read watch looks up the memory of every texture a shader reads.
+pub(crate) fn debug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_FFX_DEBUG").is_some_and(|v| v == "1"))
+}
+
 // ffx_api.h
 const RETURN_OK: u32 = 0;
 const RETURN_ERROR: u32 = 1;
@@ -463,7 +471,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const c_void) 
     if n < 6 {
         log_dispatch(d, made);
     }
-    watch_output(d.output.resource, n);
+    if debug() {
+        watch_output(d.output.resource, n);
+    }
     probe_read(n);
     if record(d, made.map_or(0, |m| m.flags), n) { RETURN_OK } else { RETURN_ERROR }
 }
@@ -609,7 +619,7 @@ fn probe_buffer() -> Option<&'static ID3D12Resource> {
 /// Copies the centre texel of the output and of the colour into slot `n`.
 fn probe_record(list: &HostList, d: &DispatchUpscale, color: &ID3D12Resource, output: &ID3D12Resource, n: u64) {
     const COPY_SOURCE: u32 = 0x800;
-    if n >= PROBES {
+    if n >= PROBES || !debug() {
         return;
     }
     let Some(buffer) = probe_buffer() else { return };
@@ -676,7 +686,7 @@ fn half(h: u16) -> f32 {
 
 /// Logs the slot written [`PROBE_LAG`] dispatches before `n`.
 fn probe_read(n: u64) {
-    if n < PROBE_LAG || n >= PROBES + PROBE_LAG {
+    if n < PROBE_LAG || n >= PROBES + PROBE_LAG || !debug() {
         return;
     }
     let Some(buffer) = probe_buffer() else { return };

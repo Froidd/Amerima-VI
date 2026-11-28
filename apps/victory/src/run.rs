@@ -496,6 +496,8 @@ fn apply_title_patches(
         // experiments; each checked like the known ones.
         &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
     )?;
+    let mut patches = patches;
+    patches.extend(upscaler_mode_patches(prepared)?);
     if patches.is_empty() {
         return Ok(());
     }
@@ -671,4 +673,83 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// `VICTORY_DLSS_MODE` (dlaa, quality, balanced, performance,
+/// ultraperformance) with `VICTORY_FFX=1`: the title's FidelityFX path
+/// renders its scene at that mode's scale of the output (1, 2/3, 0.58,
+/// 1/2, 1/3; the Series S stock is quality, 1280x720 for 1920x1080), and
+/// notes the mode. Every place is checked against the stock bytes' BLAKE3
+/// first (no bytes of the title are kept here). From
+/// trustno1-coder/VIctory-NVIDIA's `native_1440p::prepare_upscaler`
+/// (after DexNom's `prepare_fsr_4k`, GPL-3.0-or-later), without its
+/// renderer selection (a Series S picks the FidelityFX path itself).
+#[cfg(windows)]
+fn upscaler_mode_patches(prepared: &victory_loader::PreparedImage) -> Result<Vec<TitlePatch>> {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const UPSCALER_SIZING: u32 = 0x028e_f69a;
+    const STOCK_UPSCALER_SIZING: &str = "2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd";
+    const NATIVE_LOAD: u32 = 0x028e_f6a8;
+    const STOCK_NATIVE_LOAD: &str = "2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5";
+    const SCALED_LOAD: u32 = 0x028e_f6b2;
+    const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
+    const UPSCALER_SCALE: u32 = 0x0615_d95c;
+    const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+    let Ok(name) = std::env::var("VICTORY_DLSS_MODE") else {
+        return Ok(Vec::new());
+    };
+    if std::env::var("VICTORY_FFX").as_deref() != Ok("1") {
+        return Ok(Vec::new());
+    }
+    let (ffx_mode, scale) = match name.trim().to_ascii_lowercase().as_str() {
+        "dlaa" | "native" => (0u8, 1.0f32),
+        "quality" => (1, 2.0 / 3.0),
+        "balanced" => (2, 0.58),
+        "performance" => (3, 0.5),
+        "ultraperformance" | "ultra-performance" | "ultra_performance" => (4, 1.0 / 3.0),
+        other => anyhow::bail!("VICTORY_DLSS_MODE={other}: not one of dlaa, quality, balanced, performance, ultraperformance"),
+    };
+    anyhow::ensure!(
+        prepared.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "VICTORY_DLSS_MODE: the render size is only known for the retail build"
+    );
+    let bytes = |rva: u32, len: usize| -> Result<Vec<u8>> {
+        let at = prepared.info.rva_to_file_offset(rva).context("an upscaler field is not file-backed")? as usize;
+        Ok(prepared.bytes.get(at..at + len).context("an upscaler field past the file")?.to_vec())
+    };
+    let same = |rva: u32, len: usize, hash: &str| -> Result<Vec<u8>> {
+        let b = bytes(rva, len)?;
+        anyhow::ensure!(blake3::hash(&b).to_hex().as_str() == hash, "the upscaler code at +{rva:#x} is not the stock one");
+        Ok(b)
+    };
+    let sizing = same(UPSCALER_SIZING, 14, STOCK_UPSCALER_SIZING)?;
+    same(NATIVE_LOAD, 10, STOCK_NATIVE_LOAD)?;
+    same(SCALED_LOAD, 8, STOCK_SCALED_LOAD)?;
+    anyhow::ensure!(bytes(UPSCALER_SCALE, 4)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected upscaler scale");
+    let temporal = bytes(TEMPORAL_SCALE, 4)?;
+    let t = f32::from_le_bytes(temporal[..4].try_into().unwrap_or([0; 4]));
+    anyhow::ensure!(t == 2.0 / 3.0 || t == 1.0, "unexpected temporal scene scale {t}");
+    let mut out: Vec<TitlePatch> = Vec::new();
+    // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
+    out.push((
+        format!("upscaler render size ({name})"),
+        UPSCALER_SIZING,
+        sizing,
+        vec![0xb8, ffx_mode, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a],
+    ));
+    if ffx_mode != 1 {
+        // The jump leaves the native branch unreached: its load's operand
+        // becomes a literal of ours, which the scaled branch loads.
+        let literal = NATIVE_LOAD + 4;
+        out.push(("upscaler scale literal".into(), literal, bytes(literal, 4)?, scale.to_le_bytes().to_vec()));
+        let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
+        out.push((
+            "upscaler scaled load".into(),
+            SCALED_LOAD + 4,
+            bytes(SCALED_LOAD + 4, 4)?,
+            displacement.to_le_bytes().to_vec(),
+        ));
+    }
+    out.push(("temporal scene scale".into(), TEMPORAL_SCALE, temporal, scale.to_le_bytes().to_vec()));
+    Ok(out)
 }
