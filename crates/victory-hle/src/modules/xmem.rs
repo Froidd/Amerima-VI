@@ -252,6 +252,23 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
 
+/// Blocks of [`XMemAllocDefault`] from this size on are reservations of
+/// their own, write-watched below 2^40 as the title's other memory
+/// ([`XMemVirtualAlloc`]), not the host heap's (`VICTORY_DEFAULT_WATCHED=0`:
+/// the host heap, as before). The GPU side copies the pages the title wrote
+/// of watched memory, and all of a buffer in other memory at every refresh.
+/// After adanaport/adanaport 7ab53a3: a 21 MB buffer of the title's ML
+/// pass twice a frame, whole copies 2.7 -> 0.0 ms a frame, 20 MB a frame
+/// less sent to the card (Series S).
+const OWN_FROM: usize = MIB;
+/// The header's size word of such a block.
+const OWN: usize = usize::MAX;
+
+fn default_watched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFAULT_WATCHED").is_none_or(|v| v != "0"))
+}
+
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
     let align = 1usize << (attributes >> ALIGNMENT_SHIFT & 0x1f).max(4);
@@ -330,6 +347,21 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // (A reservation starts on 64 KiB: the alignments up to that hold.)
+    if default_watched() && size >= OWN_FROM && layout.align() <= PAGE {
+        let block = XMemVirtualAlloc(std::ptr::null_mut(), layout.size(), MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE)
+            .cast::<u8>();
+        if block.is_null() {
+            return block.cast();
+        }
+        // SAFETY: the reservation holds the alignment (at least the header)
+        // and then `size` bytes.
+        unsafe {
+            let user = block.add(layout.align());
+            user.sub(HEADER).cast::<[usize; 2]>().write([OWN, layout.align()]);
+            return user.cast();
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -365,6 +397,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if size == OWN {
+            // What the GPU side noted of it goes first, as in the title's
+            // own `VirtualFree`.
+            let block = user.sub(align);
+            victory_gpu::title_memory_freed(block as usize, 0);
+            VirtualFree(block.cast(), 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
