@@ -995,12 +995,15 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         unsafe { (functions.marker)(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
     }
+    // (For the window's caption: frames on screen for this present.)
+    let mut shown = 1;
     if calls.on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: a structure to fill, no options.
         let code = unsafe { (functions.get_state)(&viewport, &mut state, std::ptr::null()) };
         if code == 0 {
+            shown = state.num_frames_actually_presented.max(1);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             if state.status != calls.status {
                 calls.status = state.status;
@@ -1011,6 +1014,29 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             }
         }
     }
+    CAPTION_SHOWN.fetch_add(u64::from(shown), Relaxed);
+}
+
+/// Frames on screen since the last [`caption_shown`], frame generation's
+/// included (`crate::host`'s window caption).
+static CAPTION_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// For the window's caption: frames on screen since the last call, frame
+/// generation's included; `None` without frame generation (then they are the
+/// frames presented).
+pub(crate) fn caption_shown() -> Option<u64> {
+    FG_READY.load(Acquire).then(|| CAPTION_SHOWN.swap(0, Relaxed))
+}
+
+/// For the window's caption: the DLSS mode and render size the last
+/// upscaling took, as `DLSS Ultra Performance 640x360`.
+pub(crate) fn caption_mode() -> Option<String> {
+    if !ready() {
+        return None;
+    }
+    let guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mode, render, _) = guard.as_ref()?.last?;
+    Some(format!("DLSS {} {}x{}", plan::sl_mode_name(mode), render[0], render[1]))
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is
