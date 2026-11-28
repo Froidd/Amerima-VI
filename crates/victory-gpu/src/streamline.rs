@@ -594,8 +594,6 @@ struct FgFunctions {
     set_options: abi::SlDlssgSetOptions,
     get_state: abi::SlDlssgGetState,
     marker: abi::SlPclSetMarker,
-    /// With `VICTORY_FPS_CAP`: Reflex's wait, at the start of each frame.
-    sleep: Option<abi::SlReflexSleep>,
 }
 
 static FG_FUNCTIONS: OnceLock<FgFunctions> = OnceLock::new();
@@ -641,36 +639,21 @@ fn framegen_made(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 set_options: std::mem::transmute::<*mut c_void, abi::SlDlssgSetOptions>(set_options),
                 get_state: std::mem::transmute::<*mut c_void, abi::SlDlssgGetState>(get_state),
                 marker: std::mem::transmute::<*mut c_void, abi::SlPclSetMarker>(marker),
-                sleep: None,
             },
             std::mem::transmute::<*mut c_void, abi::SlReflexSetOptions>(reflex),
         )
     };
-    // `VICTORY_FPS_CAP=<rendered frames a second>`: Reflex paces the title's frames at that
-    // rate (frame generation shows twice as many), even frame times instead of the
-    // fastest; unset or 0: no cap.
-    let cap = std::env::var("VICTORY_FPS_CAP").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|&f| f >= 1.0);
-    let frame_limit_us = cap.map_or(0, |fps| (1e6 / fps) as u32);
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode: abi::REFLEX_LOW_LATENCY,
-        frame_limit_us,
+        frame_limit_us: 0,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
-    tracing::warn!(code, result = abi::result_name(code), frame_limit_us, "Streamline: Reflex low latency on (frame generation needs it; VICTORY_FPS_CAP caps the rendered frames)");
-    let mut functions = functions;
-    if frame_limit_us > 0 {
-        functions.sleep = function(abi::FEATURE_REFLEX, c"slReflexSleep")
-            // SAFETY: the function of that name has the header's signature.
-            .map(|f| unsafe { std::mem::transmute::<*mut c_void, abi::SlReflexSleep>(f) });
-        if functions.sleep.is_none() {
-            tracing::warn!("VICTORY_FPS_CAP: no slReflexSleep; frames are not capped");
-        }
-    }
+    tracing::warn!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (frame generation needs it)");
     let queue = proxied_queue(sl, device)?;
     let _ = FG_FUNCTIONS.set(functions);
     FG_READY.store(true, Release);
@@ -823,14 +806,12 @@ pub(crate) struct Presenting {
 /// Frame generation state kept between presents.
 struct FgCalls {
     on: bool,
-    /// Presents in a row with no upscaling submitted since the one before.
-    missed: u32,
     simulating: Option<u32>,
     first_tagged: bool,
     status: u32,
 }
 
-static FG_CALLS: Mutex<FgCalls> = Mutex::new(FgCalls { on: false, missed: 0, simulating: None, first_tagged: false, status: 0 });
+static FG_CALLS: Mutex<FgCalls> = Mutex::new(FgCalls { on: false, simulating: None, first_tagged: false, status: 0 });
 
 // Since the last frame line: presents with frame generation on, frames it
 // said it showed, presents with it off.
@@ -870,13 +851,7 @@ pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
         return None;
     }
     let (sl, functions, asked) = (SL.get()?, FG_FUNCTIONS.get()?, ASKED.get()?);
-    // Our own count of presents: the title presents twice in some of its
-    // frames (run LWQHUH, 2026-11-28), and two presents of one frame number
-    // shared a frame token ("duplicated constants").
-    let _ = frame;
-    // (Apart from the DLSS evaluations' own frame numbers, which count from 0.)
-    static PRESENTS: AtomicU64 = AtomicU64::new(1 << 30);
-    let frame = PRESENTS.fetch_add(1, Relaxed) as u32;
+    let frame = frame as u32;
     let token = frame_token(sl, frame)?;
     // SAFETY: markers for a token of ours.
     let mark = |m: u32| unsafe { (functions.marker)(m, token) };
@@ -888,25 +863,10 @@ pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    // The latest upscaling submitted, if it is new since the last present;
-    // else, while frame generation is on and for no more than [`MISSES`]
-    // presents in a row, the last one again: switching frame generation off
-    // and on at every such present (1,001 times in run LWQHUH) made it start
-    // over each time.
-    const MISSES: u32 = 30;
-    let fresh = {
-        let latest = lock(&SUBMITTED);
-        let new = latest.as_ref().is_some_and(|n| n.id > PRESENTED_ID.load(Relaxed));
-        if new {
-            calls.missed = 0;
-        } else {
-            calls.missed = calls.missed.saturating_add(1);
-        }
-        latest
-            .as_ref()
-            .filter(|_| new || (calls.on && calls.missed <= MISSES))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
+    let fresh = lock(&SUBMITTED)
+        .as_ref()
+        .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+        .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera));
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let tagged = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -1008,13 +968,6 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     unsafe { (functions.marker)(abi::PRESENT_END, token) };
     let mut calls = lock(&FG_CALLS);
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // `VICTORY_FPS_CAP`: Reflex holds the next frame back to its pace,
-        // before the frame begins (and the line, and the title at its next
-        // present, wait for it).
-        if let Some(sleep) = functions.sleep {
-            // SAFETY: the next frame's token.
-            unsafe { sleep(next) };
-        }
         // SAFETY: as above, for the next frame.
         unsafe { (functions.marker)(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
