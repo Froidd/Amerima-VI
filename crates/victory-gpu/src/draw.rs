@@ -2341,7 +2341,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        // On its own thread with `VICTORY_HEAP_WORKER=1` (`crate::heap_worker`).
+        if !crate::heap_worker::kick(heap) {
+            let _ = Self::heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2588,7 +2591,8 @@ impl State {
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
-                    served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    let _pass = crate::heap_worker::urgent();
+                    served = Self::heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
@@ -2628,7 +2632,8 @@ impl State {
             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
             PASS_BUDGET.set(Some((left, 2 << 30, true)));
             crate::texture::BAKING.set(exact);
-            let _ = self.heap_textures(list, heap, host, None);
+            let _pass = crate::heap_worker::urgent();
+            let _ = Self::heap_textures(list, heap, host, None);
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -2641,7 +2646,8 @@ impl State {
         };
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
-        let _ = self.heap_textures(list, heap, host, None);
+        let _pass = crate::heap_worker::urgent();
+        let _ = Self::heap_textures(list, heap, host, None);
         PASS_BUDGET.set(None);
     }
 
@@ -2734,8 +2740,7 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
-    fn heap_textures(
-        &self,
+    pub(crate) fn heap_textures(
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
@@ -2893,8 +2898,15 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        // On its own thread (`crate::heap_worker`): what it works on is held,
+        // and it stops when a translating thread needs the pass at once.
+        let worker = crate::heap_worker::on_this_thread();
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                served = false;
+                break;
+            }
+            if worker && crate::heap_worker::make_way() {
                 served = false;
                 break;
             }
@@ -3088,6 +3100,18 @@ impl State {
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
+            };
+            // The title may let it go meanwhile: held while the worker uses it.
+            let _held = if worker {
+                match crate::resource::hold(resource) {
+                    Some(held) => Some(held),
+                    None => {
+                        host.texture_slot_done(index, write, None);
+                        continue;
+                    }
+                }
+            } else {
+                None
             };
             let texture = crate::resource::host_resource(resource);
             if crate::residency::upload_refused() {
