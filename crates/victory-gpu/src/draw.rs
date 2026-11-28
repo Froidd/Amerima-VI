@@ -3101,8 +3101,12 @@ impl State {
                     continue;
                 }
             };
-            // The title may let it go meanwhile: held while the worker uses it.
-            let _held = if worker {
+            // A texture object of the title's may be let go meanwhile: held while
+            // the worker uses it. Not a texture made for a placed view (`placed`):
+            // ours, kept by its address, and counted by no title reference, so
+            // `hold` refuses it (that marked most slots done unuploaded: the
+            // first run with the worker, 2026-11-28, textures missing).
+            let _held = if worker && placed.is_none() {
                 match crate::resource::hold(resource) {
                     Some(held) => Some(held),
                     None => {
