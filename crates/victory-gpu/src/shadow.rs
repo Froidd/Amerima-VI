@@ -4890,9 +4890,68 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::Rw
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    // What threads remember of it ([`FOUND`]) is of before: with
+    // `VICTORY_FIND_BUCKETS` the places that change it say where ([`touch`]).
+    if !find_buckets() {
+        BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
     map
+}
+
+/// The grains [`touch`] stamps: 64 KiB of title addresses.
+const GRAIN_SHIFT: u32 = 16;
+/// The most grains an answer spans from its buffer's start to the ask and
+/// is still remembered by them (else by the whole count).
+const SPAN_MOST: u64 = 256;
+const GRAIN_SLOTS: usize = 1 << 14;
+/// Per grain (hashed), the change number of the last change that touched it.
+static GRAIN_CHANGED: [AtomicU64; GRAIN_SLOTS] = [const { AtomicU64::new(0) }; GRAIN_SLOTS];
+
+/// A change of [`BUFFERS`] over title addresses `[start, end)`, made with
+/// its write lock held: a new change number, stamped on every grain it
+/// covers (`VICTORY_FIND_BUCKETS`; without it [`buffers`] counts every take
+/// of the lock, as before).
+fn touch(start: u64, end: u64) {
+    if !find_buckets() {
+        return;
+    }
+    let number = BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+    let first = start >> GRAIN_SHIFT;
+    let last = end.saturating_sub(1).max(start) >> GRAIN_SHIFT;
+    if last - first >= GRAIN_SLOTS as u64 {
+        // Every slot: as a change of all.
+        for slot in &GRAIN_CHANGED {
+            slot.fetch_max(number, Ordering::SeqCst);
+        }
+        return;
+    }
+    for grain in first..=last {
+        GRAIN_CHANGED[grain as usize % GRAIN_SLOTS].fetch_max(number, Ordering::SeqCst);
+    }
+}
+
+/// Whether a remembered answer stands only while no grain from its
+/// buffer's start to the ask was touched since (`VICTORY_FIND_BUCKETS`, on;
+/// `0`: while nothing at all changed, as before). After
+/// olivertgwalton/victory-rx6600 40e3525: buffers come and go all the time
+/// while the world streams, and every change dropped every thread's
+/// answers, so list threads walked the map again for nearly every ask. An
+/// answer depends on the buffers covering the ask and the 64 keys nearest
+/// below it: a change moves it only by covering the ask, starting between
+/// the answer's buffer and the ask, or altering the answer's own entry, all
+/// of which touch a grain of its span.
+fn find_buckets() -> bool {
+    crate::toggled!("VICTORY_FIND_BUCKETS")
+}
+
+fn unchanged_since(first: u64, last: u64, changed: u64) -> bool {
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) == changed {
+        return true;
+    }
+    find_buckets()
+        && last >= first
+        && last - first < SPAN_MOST
+        && (first..=last).all(|grain| GRAIN_CHANGED[grain as usize % GRAIN_SLOTS].load(Ordering::SeqCst) <= changed)
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -4903,7 +4962,7 @@ const FOUND_MOST: usize = 1024;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+type Found = (u64, u64, u64, u64, std::sync::Weak<Shadow>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -4925,26 +4984,29 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
+    let last = address >> GRAIN_SHIFT;
+    let (shadow, first, changed) = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let (a, n, first, changed, shadow) = f.get(found_at(address, len))?;
+        if (*a, *n) != (address, len) || !unchanged_since(*first, last, *changed) {
+            return None;
+        }
+        Some((shadow.upgrade()?, *first, *changed))
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    unchanged_since(first, last, changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+fn remember(address: u64, len: u64, first: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, 0, 0, std::sync::Weak::new()));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f[found_at(address, len)] = (address, len, first, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -4954,18 +5016,20 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let mut map = buffers();
+    let end = start + len;
+    let old_end = map.get(&(start, resource)).map_or(start, |entry| entry.end);
+    touch(start, end.max(old_end));
+    map.insert((start, resource), Entry { end, shadow: None });
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if let Some(end) = map.get(&(start, resource)).map(|entry| entry.end) {
+        touch(start, end);
+        map.remove(&(start, resource));
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4999,8 +5063,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                touch(key.0, entry.end);
                 gone.extend(entry.shadow.take());
             }
         }
@@ -5070,10 +5135,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, key.0 >> GRAIN_SHIFT, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
                 return Some(shadow.clone());
             }
@@ -5108,6 +5173,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && (size >= card_limits().0 || card_all());
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            touch(key.0, entry.end);
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer_as(size, crate::uma::Purpose::TitleBuffer)?;
@@ -5156,6 +5222,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow);
+        touch(key.0, entry.end);
     }
     entry.shadow.clone()
 }
