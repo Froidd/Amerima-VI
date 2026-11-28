@@ -2149,6 +2149,30 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // With `VICTORY_UMA=1` the card takes no new texture past the memory
+    // manager's texture cap (`card_room`), which comes before the 88 % of
+    // the budget at which the rule above lets idle ones go: textures stayed
+    // for ten minutes while new ones waited (run of 2026-11-28: "the card
+    // has no room for more; they wait", the owner's friend's "it will not
+    // load new textures"). Past the cap, the longest idle go (3 s idle)
+    // until two blocks are free in the card's blocks.
+    let (idle_ms, most) = match crate::uma::budget::texture_card_cap(memory) {
+        Some(cap) if crate::uma::on() => match crate::pool::card_textures_over(cap) {
+            0 => (idle_ms, most),
+            over => {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) % 30 == 0 {
+                    tracing::warn!(
+                        cap_mib = cap >> 20,
+                        over_mib = over >> 20,
+                        "textures at the memory manager's cap: the longest idle let go for new ones"
+                    );
+                }
+                (idle_ms.min(3_000), if most == u64::MAX { over } else { most.max(over) })
+            }
+        },
+        _ => (idle_ms, most),
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);

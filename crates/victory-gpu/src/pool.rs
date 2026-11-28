@@ -409,6 +409,16 @@ pub(crate) fn ram_held() -> [u64; 2] {
 /// under it, or half a block is free in those there are (a piece that does
 /// not fit there makes a new block: past the cap by one block at most, in
 /// the target's margin).
+/// How many bytes of textures must go from the card's blocks so that new
+/// ones fit under `cap` again ([`card_textures_fit`] false): a block's worth
+/// freed in them. 0 while they fit.
+pub(crate) fn card_textures_over(cap: u64) -> u64 {
+    if card_textures_fit(cap) {
+        return 0;
+    }
+    (2 * BLOCK).saturating_sub(texture_room())
+}
+
 pub(crate) fn card_textures_fit(cap: u64) -> bool {
     let blocks = lock(&TEXTURES).blocks() as u64 * BLOCK;
     blocks + BLOCK <= cap || texture_room() >= BLOCK / 2
