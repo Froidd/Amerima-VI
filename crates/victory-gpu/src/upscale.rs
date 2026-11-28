@@ -462,7 +462,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const c_void) 
         log_dispatch(d, made);
     }
     watch_output(d.output.resource, n);
-    if record(d, made.map_or(0, |m| m.flags)) { RETURN_OK } else { RETURN_ERROR }
+    probe_read(n);
+    if record(d, made.map_or(0, |m| m.flags), n) { RETURN_OK } else { RETURN_ERROR }
 }
 
 fn describe(r: &Resource) -> String {
@@ -585,6 +586,107 @@ fn watch_output(output: This, n: u64) {
         let other = READS[1].swap(0, Ordering::Relaxed);
         tracing::warn!(dispatch = n, direct, other, "FidelityFX: reads of the output since the last report (same resource, another texture in its memory)");
     }
+}
+
+/// Read backs of one texel at the centre of the output and of the colour,
+/// for the first [`PROBES`] dispatches: whether what is written lands (the
+/// picture stayed black with magenta written, runs fill/copy/watch of
+/// 2026-11-28, while the title reads the output five times a frame).
+const PROBES: u64 = 40;
+/// Slots in the read-back ring, each 1024 bytes (output at 0, colour at
+/// 512: placed footprints are 512-byte aligned).
+const PROBE_SLOTS: u64 = 8;
+/// How many dispatches later a slot is read (the frames in flight).
+const PROBE_LAG: u64 = 4;
+
+fn probe_buffer() -> Option<&'static ID3D12Resource> {
+    static BUFFER: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    BUFFER.get_or_init(|| host()?.read_back_buffer(PROBE_SLOTS * 1024)).as_ref()
+}
+
+/// Copies the centre texel of the output and of the colour into slot `n`.
+fn probe_record(list: &HostList, d: &DispatchUpscale, color: &ID3D12Resource, output: &ID3D12Resource, n: u64) {
+    const COPY_SOURCE: u32 = 0x800;
+    if n >= PROBES {
+        return;
+    }
+    let Some(buffer) = probe_buffer() else { return };
+    list.keep(buffer);
+    let slot = (n % PROBE_SLOTS) * 1024;
+    let l = &list.list;
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe {
+        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    }
+    for (offset, resource, texture) in [(0u64, d.output.resource, output), (512, d.color.resource, color)] {
+        crate::list::ensure_state(list, resource, COPY_SOURCE);
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        let (x, y) = ((desc.Width / 2) as u32, desc.Height / 2);
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: slot + offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: view_format(desc.Format), Width: 1, Height: 1, Depth: 1, RowPitch: 256 },
+        };
+        // SAFETY: borrowed pointers the locations never release; an open
+        // list, the texture in the copy source state, our buffer in copy
+        // destination.
+        unsafe {
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let area = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+            l.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&raw const area));
+        }
+    }
+}
+
+fn half(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 => if frac == 0.0 { f32::INFINITY } else { f32::NAN },
+        e => (1.0 + frac / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// Logs the slot written [`PROBE_LAG`] dispatches before `n`.
+fn probe_read(n: u64) {
+    if n < PROBE_LAG || n >= PROBES + PROBE_LAG {
+        return;
+    }
+    let Some(buffer) = probe_buffer() else { return };
+    let at = ((n - PROBE_LAG) % PROBE_SLOTS) * 1024;
+    let mut texels = [[0u16; 4]; 2];
+    // SAFETY: a read-back buffer of ours; the range read lies inside it;
+    // what the card wrote there a few frames ago (a slot still being
+    // written shows the frame before).
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: at as usize, End: at as usize + 1024 };
+        if buffer.Map(0, Some(&range), Some(&mut data)).is_err() {
+            return;
+        }
+        let base = data.cast::<u8>().add(at as usize);
+        texels[0] = base.cast::<[u16; 4]>().read_unaligned();
+        texels[1] = base.add(512).cast::<[u16; 4]>().read_unaligned();
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    let show = |t: [u16; 4]| t.map(half);
+    tracing::warn!(
+        dispatch = n - PROBE_LAG,
+        output = ?show(texels[0]),
+        colour = ?show(texels[1]),
+        "FidelityFX probe: the centre texel of the output and of the colour after the upscale (as R16G16B16A16_FLOAT)"
+    );
 }
 
 const SOURCE: &str = r#"
@@ -723,7 +825,7 @@ fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'s
 }
 
 /// The D1 scale: colour into output, bilinear.
-fn record(d: &DispatchUpscale, flags: u32) -> bool {
+fn record(d: &DispatchUpscale, flags: u32, n: u64) -> bool {
     let Some(pass) = pass() else { return false };
     let title_list = d.list;
     // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
@@ -833,6 +935,7 @@ fn record(d: &DispatchUpscale, flags: u32) -> bool {
                     Ok(()) => {
                         // Streamline set its own heaps, root signature and pipeline.
                         state.forget_host_bindings();
+                        probe_record(list, d, color, output, n);
                         done = true;
                         return;
                     }
@@ -891,6 +994,7 @@ fn record(d: &DispatchUpscale, flags: u32) -> bool {
             l.SetComputeRootDescriptorTable(1, table);
             l.Dispatch(out[0].div_ceil(8), out[1].div_ceil(8), 1);
         }
+        probe_record(list, d, color, output, n);
         // The title's next draw or dispatch sets its own heaps, root
         // signature and pipeline again.
         state.forget_host_bindings();
