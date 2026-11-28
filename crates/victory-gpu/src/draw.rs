@@ -1712,7 +1712,11 @@ impl State {
     /// pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
         use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
-        if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
+        // (Fox T also left every bind out while the indirect-light stand-in
+        // runs: here its programs are left out one by one below, and its
+        // pass after them sets the list's pipeline aside, `State::dispatch`,
+        // so no key matches across it. Run SxiB4s: 0 hits of 13,800 a frame.)
+        if crate::pipeline::is_builder(self.pipeline as This) {
             return None;
         }
         if self.host_pipeline != p.pso.as_raw() as usize
