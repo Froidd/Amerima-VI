@@ -5258,15 +5258,7 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        let (lists, order, parts) = ahead(lists, order, &[]);
-        self.execute_parts(lists, order, &parts);
-    }
-
-    /// [`Host::execute_parts`] of the line of submissions, with the upload
-    /// lists of `crate::heap_worker` ahead ([`ahead`]).
-    pub(crate) fn execute_joined(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        let (lists, order, parts) = ahead(lists, order, parts);
-        self.execute_parts(lists, order, &parts);
+        self.execute_parts(lists, order, &[]);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
@@ -8965,7 +8957,6 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         crate::draw::bind_same_line(frames);
-        crate::heap_worker::line(frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -11073,24 +11064,3 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
-
-/// A submission's lists with the upload lists of `crate::heap_worker` ready
-/// now put first (the first part of a joined submission runs them): texture
-/// states are settled by submission order, and the slots those lists show
-/// textures in are made when they have run (`VICTORY_SHOW_AFTER`).
-#[cfg(windows)]
-fn ahead(
-    mut lists: Vec<crate::list::Detached>,
-    mut order: Vec<usize>,
-    parts: &[usize],
-) -> (Vec<crate::list::Detached>, Vec<usize>, Vec<usize>) {
-    let ready = crate::heap_worker::take_ready();
-    if ready.is_empty() {
-        return (lists, order, parts.to_vec());
-    }
-    let k = ready.len();
-    let first = lists.len();
-    order.splice(0..0, first..first + k);
-    lists.extend(ready.into_iter().map(crate::list::Detached::ours));
-    (lists, order, parts.iter().map(|p| p + k).collect())
-}

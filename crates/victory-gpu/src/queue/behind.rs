@@ -557,7 +557,7 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_joined(lists, order, &parts),
+                    Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)

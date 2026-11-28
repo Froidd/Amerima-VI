@@ -85,9 +85,6 @@ if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=94
 rem Host copies only shaders use stay on the card (not fetched back after each flight): adanaport's list for this title on
 rem Series S, 22.7 -> 26.1 fps and 63 -> 17.7 MB a frame fetched there (RTX 4070 SUPER). Run iygzCf: 22 ms, 13 MB a frame.
 if not defined VICTORY_LAND_NOT set "VICTORY_LAND_NOT=1412200,2d00000,5265c0,1cc000,3200000,c00000,2a3000"
-rem Textures picked by index uploaded by a thread of their own, into lists that run ahead of the title's next submission
-rem (fxceless d4a528b, +40 % there). Run EJFJB3: the pass took 17.5 ms a frame (p90 30.5) of a translating thread.
-if not defined VICTORY_HEAP_WORKER set "VICTORY_HEAP_WORKER=1"
 rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
