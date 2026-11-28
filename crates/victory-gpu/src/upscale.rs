@@ -227,7 +227,7 @@ fn once(what: &str, kind: u64) {
         return;
     }
     said.push((what.to_owned(), kind));
-    tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX {what}");
+    tracing::warn!(kind = format_args!("{kind:#x}"), "FidelityFX {what}");
 }
 
 /// The chain behind `first`, for the log.
@@ -296,7 +296,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const c_
     }
     // SAFETY: the type says what it is.
     let d = unsafe { &*desc.cast::<CreateUpscale>() };
-    tracing::info!(
+    tracing::warn!(
         flags = format_args!("{:#x}", d.flags),
         max_render = ?d.max_render,
         max_upscale = ?d.max_upscale,
@@ -324,7 +324,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         let made = *context;
         if !made.is_null() {
             let made = Box::from_raw(made.cast::<Context>());
-            tracing::info!(dispatches = made.dispatches.load(Ordering::Relaxed), "FidelityFX: upscaler context destroyed");
+            tracing::warn!(dispatches = made.dispatches.load(Ordering::Relaxed), "FidelityFX: upscaler context destroyed");
             *context = std::ptr::null_mut();
         }
     }
@@ -372,7 +372,7 @@ pub extern "system" fn query(_context: *mut *mut c_void, desc: *mut c_void) -> u
                 }
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                    tracing::info!(
+                    tracing::warn!(
                         quality = q.quality,
                         display = format_args!("{}x{}", q.display_width, q.display_height),
                         render = format_args!("{w}x{h}"),
@@ -482,7 +482,7 @@ fn describe(r: &Resource) -> String {
 }
 
 fn log_dispatch(d: &DispatchUpscale, made: Option<&Context>) {
-    tracing::info!(
+    tracing::warn!(
         context = ?made.map(|m| (format!("{:#x}", m.flags), m.max_render, m.max_upscale)),
         render = ?d.render,
         upscale = ?d.upscale,
@@ -507,7 +507,7 @@ fn log_dispatch(d: &DispatchUpscale, made: Option<&Context>) {
         ("output", &d.output),
     ] {
         if !r.resource.is_null() {
-            tracing::info!("FidelityFX dispatch {name}: {}", describe(r));
+            tracing::warn!("FidelityFX dispatch {name}: {}", describe(r));
         }
     }
 }
@@ -596,6 +596,26 @@ fn view_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+/// Whether a view of `format` would be refused: typeless formats this pass
+/// does not know a typed one for.
+fn typeless(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_UNKNOWN
+            | DXGI_FORMAT_R32G32B32_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+    )
+}
+
 const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 const UNORDERED_ACCESS: u32 = 0x8;
 
@@ -620,8 +640,61 @@ fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'s
 fn record(d: &DispatchUpscale) -> bool {
     let Some(pass) = pass() else { return false };
     let title_list = d.list;
+    // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
+    // alone, to tell its faults from ours).
+    static SCALE: OnceLock<bool> = OnceLock::new();
+    if !*SCALE.get_or_init(|| std::env::var_os("VICTORY_FFX_SCALE").is_none_or(|v| v != "0")) {
+        return true;
+    }
+    let warn = |why: &str| {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(render = ?d.render, upscale = ?d.upscale, "FidelityFX dispatch left out: {why}");
+        }
+    };
+    // Checked before anything is recorded: an invalid command would fail
+    // the whole host list at its close (the first D1 run, 2026-11-28).
+    let (Some(color), Some(output)) =
+        (crate::resource::host_resource(d.color.resource), crate::resource::host_resource(d.output.resource))
+    else {
+        warn("no host texture for the colour or the output");
+        return false;
+    };
+    // SAFETY: live textures.
+    let (cd, od) = unsafe { (color.GetDesc(), output.GetDesc()) };
+    if od.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        warn("the output's host texture takes no unordered access");
+        return false;
+    }
+    if cd.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
+        warn("the colour's host texture takes no shader view");
+        return false;
+    }
+    if cd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || od.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        warn("the colour or the output is not a 2D texture");
+        return false;
+    }
+    if typeless(view_format(cd.Format)) || typeless(view_format(od.Format)) {
+        warn("a format this pass has no view for");
+        return false;
+    }
+    // Sizes inside the textures, whatever the title passed.
+    let render = [
+        d.render.width.clamp(1, cd.Width.min(16384) as u32),
+        d.render.height.clamp(1, cd.Height.min(16384)),
+    ];
+    let out = [
+        if d.upscale.width > 0 { d.upscale.width.min(od.Width.min(16384) as u32) } else { od.Width.min(16384) as u32 },
+        if d.upscale.height > 0 { d.upscale.height.min(od.Height.min(16384)) } else { od.Height.min(16384) },
+    ];
     let mut done = false;
     crate::list::with_state(title_list, |list, state| {
+        // SAFETY: a plain query of an open list.
+        let kind = unsafe { list.list.GetType() };
+        if kind != D3D12_COMMAND_LIST_TYPE_DIRECT && kind != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+            warn("the title's list is neither a direct nor a compute list");
+            return;
+        }
         let (Some(color), Some(output)) = (
             ready(list, d.color.resource, NON_PIXEL_SHADER_RESOURCE, false),
             ready(list, d.output.resource, UNORDERED_ACCESS, true),
@@ -632,20 +705,6 @@ fn record(d: &DispatchUpscale) -> bool {
             }
             return;
         };
-        // SAFETY: live textures.
-        let (cd, od) = unsafe { (color.GetDesc(), output.GetDesc()) };
-        if od.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::warn!(format = od.Format.0, "FidelityFX dispatch: the output's host texture takes no unordered access, left out");
-            }
-            return;
-        }
-        let render = [d.render.width.max(1), d.render.height.max(1)];
-        let out = [
-            if d.upscale.width > 0 { d.upscale.width } else { od.Width as u32 },
-            if d.upscale.height > 0 { d.upscale.height } else { od.Height },
-        ];
         let Some(device) = host().map(|h| &h.device) else { return };
         let slot = pass.next.fetch_add(1, Ordering::Relaxed) % u64::from(RING);
         // SAFETY: our heap; slots of a ring far longer than the frames in
