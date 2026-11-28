@@ -87,6 +87,12 @@ rem Series S, 22.7 -> 26.1 fps and 63 -> 17.7 MB a frame fetched there (RTX 4070
 if not defined VICTORY_LAND_NOT set "VICTORY_LAND_NOT=1412200,2d00000,5265c0,1cc000,3200000,c00000,2a3000"
 rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
+rem DLSS at its fastest when Streamline is there: Ultra Performance (a third of the output size each way, 640x360 for
+rem 1080p) with preset L, NVIDIA's model for that mode. VICTORY_DLSS=0 before the launcher: the title's own upscaling.
+if defined VICTORY_STREAMLINE_DIR if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
+if "%VICTORY_DLSS%"=="1" if not defined VICTORY_FFX set "VICTORY_FFX=1"
+if "%VICTORY_DLSS%"=="1" if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=ultraperformance"
+if "%VICTORY_DLSS%"=="1" if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=l"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
 if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
 if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"
