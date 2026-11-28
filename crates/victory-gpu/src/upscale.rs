@@ -987,6 +987,9 @@ fn record_on(d: &DispatchUpscale, flags: u32, n: u64, title_list: This) -> bool 
                     Ok(()) => {
                         // Streamline set its own heaps, root signature and pipeline.
                         state.forget_host_bindings();
+                        // Frame generation tags this frame's depth and motion vectors
+                        // at the present after this list (`VICTORY_FRAMEGEN=1`).
+                        crate::streamline::note(list, d.depth.resource, d.motion.resource, &camera);
                         probe_record(list, d, color, output, n);
                         done = true;
                         return;

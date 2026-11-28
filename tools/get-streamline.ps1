@@ -41,4 +41,6 @@ if ($missing) {
     Write-Host "MISSING in ${bin}: $($missing -join ', ')" -ForegroundColor Red
     exit 1
 }
+$fg = @('sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll') | Where-Object { -not (Test-Path (Join-Path $bin $_)) }
+if ($fg) { Write-Host "Frame generation (VICTORY_FRAMEGEN=1) needs, missing: $($fg -join ', ')" -ForegroundColor Yellow } else { Write-Host "DLSS Frame Generation files present" -ForegroundColor Green }
 Write-Host "Streamline ready: $bin" -ForegroundColor Green

@@ -56,6 +56,8 @@ struct Asked {
     jitter: [f32; 2],
     mvec: [f32; 2],
     log_dir: Option<PathBuf>,
+    /// `VICTORY_FRAMEGEN=1`: DLSS Frame Generation on our present ([`present_begins`]).
+    framegen: bool,
 }
 
 fn asked() -> Option<Asked> {
@@ -76,6 +78,7 @@ fn asked() -> Option<Asked> {
         jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
         mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
         log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+        framegen: var("VICTORY_FRAMEGEN").is_some_and(|v| v.trim() == "1"),
     })
 }
 
@@ -105,6 +108,9 @@ struct Sl {
     get_feature_function: abi::SlGetFeatureFunction,
     get_new_frame_token: abi::SlGetNewFrameToken,
     set_d3d_device: abi::SlSetD3DDevice,
+    upgrade_interface: abi::SlUpgradeInterface,
+    get_native_interface: abi::SlGetNativeInterface,
+    set_tag_for_frame: abi::SlSetTagForFrame,
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
@@ -167,7 +173,26 @@ fn load_and_init(asked: &Asked) -> Result<(), String> {
     let dir_wide: Vec<u16> = wide(&asked.dir);
     let paths = [dir_wide.as_ptr()];
     let log_wide = asked.log_dir.as_deref().map(wide);
-    let features = [abi::FEATURE_DLSS];
+    // Frame generation presents from the line's thread, in order with the
+    // submissions, and needs its plugins in the folder.
+    let line = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    let mut framegen = asked.framegen;
+    if framegen && !(line("VICTORY_THIN") || line("VICTORY_ASYNC_SUBMIT")) {
+        tracing::warn!("VICTORY_FRAMEGEN=1 needs the line of submissions (VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1): frame generation stays off");
+        framegen = false;
+    }
+    if framegen {
+        for needed in ["sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"] {
+            if !asked.dir.join(needed).is_file() {
+                tracing::warn!("VICTORY_FRAMEGEN=1: no {needed} in the Streamline folder: frame generation stays off");
+                framegen = false;
+            }
+        }
+    }
+    let mut features = vec![abi::FEATURE_DLSS];
+    if framegen {
+        features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
@@ -182,6 +207,7 @@ fn load_and_init(asked: &Asked) -> Result<(), String> {
         flags: abi::DISABLE_CL_STATE_TRACKING
             | abi::DISABLE_DEBUG_TEXT
             | abi::USE_MANUAL_HOOKING
+            | (if framegen { abi::USE_DXGI_FACTORY_PROXY } else { 0 })
             | abi::USE_FRAME_BASED_RESOURCE_TAGGING,
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
@@ -214,6 +240,30 @@ fn load_and_init(asked: &Asked) -> Result<(), String> {
     if !report(supported, sl) {
         return Err("DLSS Super Resolution is not supported on this GPU or driver".into());
     }
+    if framegen {
+        let feature_supported = |feature: u32| -> Result<(), String> {
+            let Some((_, luid)) = adapter.as_ref() else { return Err("no adapter".into()) };
+            let info = abi::AdapterInfo {
+                base: abi::BaseStructure::new(abi::ADAPTER_INFO, 1),
+                device_luid: std::ptr::from_ref(luid).cast(),
+                device_luid_size: size_of_val(luid) as u32,
+                vk_physical_device: std::ptr::null_mut(),
+            };
+            // SAFETY: an adapter description that lives through the call.
+            let code = unsafe { (sl.is_feature_supported)(feature, &info) };
+            if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
+        };
+        for (feature, name) in [(abi::FEATURE_DLSS_G, "DLSS Frame Generation"), (abi::FEATURE_REFLEX, "Reflex")] {
+            if let Err(why) = feature_supported(feature) {
+                tracing::warn!("Streamline: {name} is not supported here: {why}; frame generation stays off");
+                framegen = false;
+            }
+        }
+        if framegen {
+            tracing::warn!("Streamline: DLSS Frame Generation and Reflex are supported on this GPU");
+        }
+    }
+    FG_PLANNED.store(framegen, Release);
     tracing::warn!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
@@ -354,19 +404,25 @@ fn load(path: &Path) -> Result<Sl, String> {
         get_feature_function: get!(c"slGetFeatureFunction", abi::SlGetFeatureFunction),
         get_new_frame_token: get!(c"slGetNewFrameToken", abi::SlGetNewFrameToken),
         set_d3d_device: get!(c"slSetD3DDevice", abi::SlSetD3DDevice),
+        upgrade_interface: get!(c"slUpgradeInterface", abi::SlUpgradeInterface),
+        get_native_interface: get!(c"slGetNativeInterface", abi::SlGetNativeInterface),
+        set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         _library: library,
     })
 }
 
 /// The host device is made (`crate::host`): Streamline is given it and the
-/// DLSS functions are fetched.
-pub(crate) fn device_made(device: &ID3D12Device) {
-    let (Some(sl), Some(_)) = (SL.get(), ASKED.get()) else { return };
+/// DLSS functions are fetched. With frame generation planned, also its
+/// functions, Reflex on, and the direct queue made through Streamline's
+/// device proxy: the native queue behind it is returned, for the host to
+/// use as its own ([`proxied_queue`]).
+pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let (Some(sl), Some(_)) = (SL.get(), ASKED.get()) else { return None };
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); DLSS stays off", abi::result_name(code));
-        return;
+        return None;
     }
     let function = |name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
@@ -380,7 +436,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     };
     let (Some(optimal), Some(set_options)) = (function(c"slDLSSGetOptimalSettings"), function(c"slDLSSSetOptions")) else {
         tracing::warn!("Streamline: DLSS stays off (its functions are missing)");
-        return;
+        return None;
     };
     // SAFETY: the functions of those names have the header's signatures.
     let functions = unsafe {
@@ -400,6 +456,10 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     }
     let _ = FUNCTIONS.set(functions);
     READY.store(true, Release);
+    if FG_PLANNED.load(Acquire) {
+        return framegen_made(sl, device);
+    }
+    None
 }
 
 /// Whether DLSS takes the title's upscalings.
@@ -507,4 +567,455 @@ pub(crate) fn evaluate(
         );
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DLSS Frame Generation (`VICTORY_FRAMEGEN=1`), after Draesia/victory-drae's
+// port of trustno1-coder/VIctory-NVIDIA (`streamline.rs`, GPL-3.0): the
+// device's direct queue and the swap chain are made through Streamline's
+// proxies; every present tags the depth and motion vectors of the last DLSS
+// upscaling submitted before it, with that frame's camera constants, and
+// sends the latency markers frame generation needs (Reflex on). No
+// interface-free colour is tagged: the interface is generated with the rest
+// of the picture (it may smear while it moves).
+// ---------------------------------------------------------------------------
+
+const VIEWPORT_FG: u32 = 0;
+
+/// Frame generation was asked for, the line of submissions is on, and its
+/// plugins and this GPU support it ([`load_and_init`]).
+static FG_PLANNED: AtomicBool = AtomicBool::new(false);
+/// Its functions are fetched and the queue was made through the proxy.
+static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Our swap chain is Streamline's proxy ([`swap_chain_made`]).
+static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+
+struct FgFunctions {
+    set_options: abi::SlDlssgSetOptions,
+    get_state: abi::SlDlssgGetState,
+    marker: abi::SlPclSetMarker,
+}
+
+static FG_FUNCTIONS: OnceLock<FgFunctions> = OnceLock::new();
+
+/// Streamline's proxies kept for frame generation: the device that made the
+/// direct queue, and the queue the swap chain is made on.
+struct Proxies {
+    _device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Proxies {}
+// SAFETY: as above.
+unsafe impl Sync for Proxies {}
+
+static PROXIES: OnceLock<Proxies> = OnceLock::new();
+
+fn framegen_made(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
+        let mut f = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated name and an out pointer.
+        let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
+        if code != 0 || f.is_null() {
+            tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            return None;
+        }
+        Some(f)
+    };
+    let (Some(set_options), Some(get_state), Some(reflex), Some(marker)) = (
+        function(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions"),
+        function(abi::FEATURE_DLSS_G, c"slDLSSGGetState"),
+        function(abi::FEATURE_REFLEX, c"slReflexSetOptions"),
+        function(abi::FEATURE_PCL, c"slPCLSetMarker"),
+    ) else {
+        tracing::warn!("DLSS Frame Generation stays off: its functions are missing");
+        return None;
+    };
+    // SAFETY: the functions of those names have the header's signatures.
+    let (functions, reflex) = unsafe {
+        (
+            FgFunctions {
+                set_options: std::mem::transmute::<*mut c_void, abi::SlDlssgSetOptions>(set_options),
+                get_state: std::mem::transmute::<*mut c_void, abi::SlDlssgGetState>(get_state),
+                marker: std::mem::transmute::<*mut c_void, abi::SlPclSetMarker>(marker),
+            },
+            std::mem::transmute::<*mut c_void, abi::SlReflexSetOptions>(reflex),
+        )
+    };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode: abi::REFLEX_LOW_LATENCY,
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options.
+    let code = unsafe { reflex(&options) };
+    tracing::warn!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (frame generation needs it)");
+    let queue = proxied_queue(sl, device)?;
+    let _ = FG_FUNCTIONS.set(functions);
+    FG_READY.store(true, Release);
+    Some(queue)
+}
+
+/// The direct queue, made through Streamline's proxy of `device` (frame
+/// generation hooks queue creation); the native queue is returned for our
+/// use and the proxy kept for the swap chain.
+fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    // `slUpgradeInterface` replaces the pointer it is given with a proxy
+    // holding its own reference to the device: give it one of ours.
+    let ours = device.clone();
+    let mut raw = ours.into_raw();
+    // SAFETY: an owned reference; on success `raw` is a new proxy.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == device.as_raw() {
+        if !raw.is_null() {
+            // SAFETY: the reference given above, not taken over.
+            drop(unsafe { ID3D12Device::from_raw(raw) });
+        }
+        tracing::warn!("Streamline: the device was not upgraded: {} ({code}); frame generation stays off", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the proxy's reference, now ours.
+    let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
+    let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+    // SAFETY: plain queue creation through the proxy.
+    let proxy_queue: ID3D12CommandQueue = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(error = %e, "Streamline: no queue from the device proxy; frame generation stays off");
+            return None;
+        }
+    };
+    let mut native = std::ptr::null_mut();
+    // SAFETY: a proxy queue; the native one comes back with a reference.
+    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code}); frame generation stays off", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the reference slGetNativeInterface added.
+    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    tracing::warn!("Streamline: the direct queue was made through the device proxy (frame generation)");
+    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    Some(native)
+}
+
+/// For frame generation: Streamline's proxy of `factory` and the queue
+/// proxy to make the swap chain with; `None` to make it as before.
+pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+    if !FG_READY.load(Acquire) {
+        return None;
+    }
+    let sl = SL.get()?;
+    let queue = PROXIES.get()?.queue.clone();
+    let mut raw = factory.clone().into_raw();
+    // SAFETY: as for the device: an owned reference, replaced by a proxy.
+    let code = unsafe { (sl.upgrade_interface)(&mut raw) };
+    if code != 0 || raw.is_null() || raw == factory.as_raw() {
+        if !raw.is_null() {
+            // SAFETY: the reference given above, not taken over.
+            drop(unsafe { IDXGIFactory2::from_raw(raw) });
+        }
+        tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code}); frame generation stays off", abi::result_name(code));
+        FG_READY.store(false, Release);
+        return None;
+    }
+    // SAFETY: the proxy's reference, now ours.
+    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
+}
+
+/// The swap chain was made through the proxy (or not, after all: then
+/// frame generation stays off).
+pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
+    SWAP_CHAIN_PROXIED.store(proxied, Release);
+    if proxied {
+        tracing::warn!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+    } else {
+        FG_READY.store(false, Release);
+        tracing::warn!(
+            error = error.map(|e| e.to_string()).unwrap_or_default(),
+            "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
+        );
+    }
+}
+
+/// The inputs of a DLSS upscaling, for the present after it.
+struct Noted {
+    id: u64,
+    depth: std::sync::Arc<crate::resource::HostTexture>,
+    motion: std::sync::Arc<crate::resource::HostTexture>,
+    camera: plan::Camera,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Noted {}
+
+static PENDING: Mutex<Vec<Noted>> = Mutex::new(Vec::new());
+/// The latest upscaling submitted.
+static SUBMITTED: Mutex<Option<Noted>> = Mutex::new(None);
+/// The one the last present tagged.
+static PRESENTED_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A DLSS upscaling was recorded into `list` from title textures `depth`
+/// and `motion` (`crate::upscale`): noted for the present after the list is
+/// submitted ([`submitted`]).
+pub(crate) fn note(list: &crate::host::HostList, depth: crate::object::This, motion: crate::object::This, camera: &plan::Camera) {
+    if !FG_READY.load(Acquire) {
+        return;
+    }
+    let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
+        return;
+    };
+    let id = NEXT_ID.fetch_add(1, Relaxed);
+    let mut pending = lock(&PENDING);
+    pending.retain(|n| id.saturating_sub(n.id) < 16);
+    pending.push(Noted { id, depth, motion, camera: *camera });
+    drop(pending);
+    list.mark_upscale(id);
+}
+
+/// A host list that recorded upscaling `id` is submitted (in submission
+/// order, before the present that follows it).
+pub(crate) fn submitted(id: u64) {
+    let noted = {
+        let mut pending = lock(&PENDING);
+        pending.iter().position(|n| n.id == id).map(|i| pending.swap_remove(i))
+    };
+    if let Some(noted) = noted {
+        let mut latest = lock(&SUBMITTED);
+        if latest.as_ref().is_none_or(|l| l.id < noted.id) {
+            *latest = Some(noted);
+        }
+    }
+}
+
+/// What [`present_begins`] began, for [`present_ends`].
+pub(crate) struct Presenting {
+    token: *mut abi::FrameToken,
+    frame: u32,
+}
+
+/// Frame generation state kept between presents.
+struct FgCalls {
+    on: bool,
+    simulating: Option<u32>,
+    first_tagged: bool,
+    status: u32,
+}
+
+static FG_CALLS: Mutex<FgCalls> = Mutex::new(FgCalls { on: false, simulating: None, first_tagged: false, status: 0 });
+
+// Since the last frame line: presents with frame generation on, frames it
+// said it showed, presents with it off.
+static FG_ON: AtomicU64 = AtomicU64::new(0);
+static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
+static FG_OFF: AtomicU64 = AtomicU64::new(0);
+
+fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: an out pointer and an index.
+    let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
+    (code == 0 && !token.is_null()).then_some(token)
+}
+
+/// Frames shown for each one rendered: `VICTORY_FRAMEGEN_X` (2 unless set;
+/// an RTX 40 generates one frame between two, so 2 is its most).
+fn framegen_times() -> u32 {
+    static TIMES: OnceLock<u32> = OnceLock::new();
+    *TIMES.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_X").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| n.clamp(2, 6)))
+}
+
+/// Before our swap chain's Present of title frame `frame` (back buffer
+/// `size`): with frame generation, the frame's latency markers, constants
+/// and tags, and frame generation on when an upscaling was submitted since
+/// the last present.
+pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
+    // The tagged textures' states are those the submissions before this
+    // present left: only the line of submissions orders the two.
+    if !crate::queue::line_on() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
+        }
+        return None;
+    }
+    let (sl, functions, asked) = (SL.get()?, FG_FUNCTIONS.get()?, ASKED.get()?);
+    let frame = frame as u32;
+    let token = frame_token(sl, frame)?;
+    // SAFETY: markers for a token of ours.
+    let mark = |m: u32| unsafe { (functions.marker)(m, token) };
+    let mut calls = lock(&FG_CALLS);
+    if calls.simulating != Some(frame) {
+        mark(abi::SIMULATION_START);
+    }
+    calls.simulating = None;
+    mark(abi::SIMULATION_END);
+    mark(abi::RENDER_SUBMIT_START);
+    mark(abi::RENDER_SUBMIT_END);
+    let fresh = lock(&SUBMITTED)
+        .as_ref()
+        .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+        .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera));
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    let tagged = if let Some((id, depth, motion, camera)) = fresh {
+        PRESENTED_ID.store(id, Relaxed);
+        let camera = camera.planes_in_order();
+        let constants = camera.constants(asked.jitter, asked.mvec);
+        // SAFETY: constants for this frame and viewport.
+        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        let mut resources = [
+            (abi::Resource::texture(depth.texture.as_raw(), depth.state.load(Relaxed)), abi::BUFFER_DEPTH, camera.render),
+            (abi::Resource::texture(motion.texture.as_raw(), motion.state.load(Relaxed)), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+        ];
+        let tags: Vec<abi::ResourceTag> = resources
+            .iter_mut()
+            .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*size)))
+            .collect();
+        // SAFETY: tags of live textures in the states they are in at the
+        // present (the line of submissions sends the present after them).
+        let tag_code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if !calls.first_tagged || code != 0 || tag_code != 0 {
+            calls.first_tagged = true;
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 4 {
+                tracing::warn!(
+                    constants = abi::result_name(code),
+                    tags = abi::result_name(tag_code),
+                    render = ?camera.render,
+                    output = ?camera.output,
+                    back_buffer = ?size,
+                    depth_state = format_args!("{:#x}", resources[0].0.state),
+                    motion_state = format_args!("{:#x}", resources[1].0.state),
+                    "DLSS Frame Generation: depth and motion vectors tagged for the present"
+                );
+            }
+        }
+        code == 0 && tag_code == 0
+    } else {
+        if calls.on {
+            // No upscaling this frame (a menu, a load): what was tagged may
+            // no longer hold what it did.
+            let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
+            // SAFETY: null tags.
+            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        }
+        false
+    };
+    if tagged != calls.on {
+        let mut options = abi::DlssgOptions::new(if tagged { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+        let mut generated = framegen_times() - 1;
+        if tagged && generated > 1 {
+            let mut state = abi::DlssgState::default();
+            // SAFETY: a structure to fill, no options.
+            let code = unsafe { (functions.get_state)(&viewport, &mut state, std::ptr::null()) };
+            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+            if generated > most {
+                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
+                generated = most;
+            }
+        }
+        options.num_frames_to_generate = generated;
+        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.num_back_buffers = 2;
+        options.color_width = size[0];
+        options.color_height = size[1];
+        options.on_error_callback = Some(present_error);
+        // SAFETY: filled options for viewport 0, on the presenting thread.
+        let code = unsafe { (functions.set_options)(&viewport, &options) };
+        tracing::warn!(frame, on = tagged, times = generated + 1, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        // 39, "out of VRAM": set all the same, with the card past its budget.
+        if code == 0 || code == 39 {
+            calls.on = tagged;
+        }
+    }
+    if calls.on {
+        FG_ON.fetch_add(1, Relaxed);
+    } else {
+        FG_OFF.fetch_add(1, Relaxed);
+    }
+    drop(calls);
+    mark(abi::PRESENT_START);
+    Some(Presenting { token, frame })
+}
+
+unsafe extern "C" fn present_error(error: *const i32) {
+    // SAFETY: the error for the call.
+    let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 4 {
+        tracing::warn!(hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
+    }
+}
+
+/// After our swap chain's Present: the frame's last marker, the next
+/// frame's first, and what frame generation reports.
+pub(crate) fn present_ends(presenting: Option<Presenting>) {
+    let Some(Presenting { token, frame }) = presenting else { return };
+    let (Some(sl), Some(functions)) = (SL.get(), FG_FUNCTIONS.get()) else { return };
+    // SAFETY: a marker for this frame's token.
+    unsafe { (functions.marker)(abi::PRESENT_END, token) };
+    let mut calls = lock(&FG_CALLS);
+    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        // SAFETY: as above, for the next frame.
+        unsafe { (functions.marker)(abi::SIMULATION_START, next) };
+        calls.simulating = Some(frame.wrapping_add(1));
+    }
+    if calls.on {
+        let mut state = abi::DlssgState::default();
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: a structure to fill, no options.
+        let code = unsafe { (functions.get_state)(&viewport, &mut state, std::ptr::null()) };
+        if code == 0 {
+            FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            if state.status != calls.status {
+                calls.status = state.status;
+                tracing::warn!(
+                    status = format_args!("{:#x}", state.status),
+                    "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+                );
+            }
+        }
+    }
+}
+
+/// Our swap chain's buffers are about to be made again: frame generation is
+/// off until the next present with an upscaling (Streamline asks so).
+pub(crate) fn resizing() {
+    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return;
+    }
+    let Some(functions) = FG_FUNCTIONS.get() else { return };
+    let mut calls = lock(&FG_CALLS);
+    if calls.on {
+        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // SAFETY: filled options.
+        unsafe { (functions.set_options)(&viewport, &options) };
+        calls.on = false;
+    }
+}
+
+/// For the frame lines: presents with frame generation on and off, and the
+/// frames it showed, per frame.
+pub(crate) fn line(frames: f64) {
+    if !FG_READY.load(Acquire) {
+        return;
+    }
+    let [on, shown, off] = [&FG_ON, &FG_SHOWN, &FG_OFF].map(|c| c.swap(0, Relaxed) as f64 / frames.max(1.0));
+    tracing::info!(
+        "DLSS Frame Generation per frame: {on:.2} presents with it on, {off:.2} off; {shown:.2} frames shown ({:.2} for each rendered)",
+        if on > 0.0 { shown / on } else { 0.0 }
+    );
 }

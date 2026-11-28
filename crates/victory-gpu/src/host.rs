@@ -1021,7 +1021,9 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         tracing::info!("host D3D12 device ready");
         crate::uma::caps::detect(&device, adapter.as_ref());
-        crate::streamline::device_made(&device);
+        // With frame generation the direct queue is made through Streamline's
+        // device proxy: the native queue behind it is ours (ours made above goes).
+        let queue = crate::streamline::device_made(&device).unwrap_or(queue);
         Ok(Host {
             device,
             queue,
@@ -1261,6 +1263,9 @@ pub(crate) struct HostList {
     /// Another number each time something changes that is not one title
     /// resource's: a copy, a deferred write, a colour twin settled, a reset.
     other_gen: std::sync::atomic::AtomicU64,
+    /// The DLSS upscaling this list recorded (`crate::streamline::note`, 0: none), told to
+    /// frame generation when the list is submitted.
+    upscale: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4211,6 +4216,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 resource_gens: Mutex::default(),
                 other_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
+                upscale: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5604,6 +5610,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Upscalings these lists recorded, in submission order: the next
+        // present tags the latest (frame generation).
+        for run in runs {
+            let id = run.take_upscale();
+            if id != 0 {
+                crate::streamline::submitted(id);
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -6492,6 +6506,16 @@ impl HostList {
     pub(crate) fn changed_resource(&self, resource: crate::object::This) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
         self.resource_gens.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize, next_epoch());
+    }
+
+    /// This list recorded DLSS upscaling `id` (`crate::streamline::note`).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
+    /// The upscaling this list recorded, once (0: none).
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale.swap(0, Ordering::Relaxed)
     }
 
     /// What [`HostList::changed_something`] last made the list's number for
@@ -9037,6 +9061,7 @@ impl Meter {
         crate::draw::bind_same_line(frames);
         crate::draw::table_once_line(frames);
         crate::draw::bind_line(frames);
+        crate::streamline::line(frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9370,6 +9395,8 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Frame generation off while the buffers are made again.
+            crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -9589,6 +9616,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Frame generation's markers, tags and switch (`crate::streamline`).
+            let presenting = crate::streamline::present_begins(crate::frame::current(), [p.width, p.height]);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if shown.is_err() && p.presents_tearing {
                 tracing::warn!(code = %shown, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
@@ -9598,6 +9627,7 @@ impl Host {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, "a present was refused (logged once)");
             }
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9640,9 +9670,24 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // With frame generation (`crate::streamline`): through Streamline's
+            // factory proxy, on its queue proxy; as before if that fails.
+            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                match proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>()) {
+                    Ok(swap_chain) => {
+                        crate::streamline::swap_chain_made(true, None);
+                        Some(swap_chain)
+                    }
+                    Err(e) => {
+                        crate::streamline::swap_chain_made(false, Some(&e));
+                        None
+                    }
+                }
+            });
+            let swap_chain = match proxied.flatten() {
+                Some(swap_chain) => swap_chain,
+                None => factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
