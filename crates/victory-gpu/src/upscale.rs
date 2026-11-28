@@ -461,6 +461,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const c_void) 
     if n < 6 {
         log_dispatch(d, made);
     }
+    watch_output(d.output.resource, n);
     if record(d) { RETURN_OK } else { RETURN_ERROR }
 }
 
@@ -509,6 +510,80 @@ fn log_dispatch(d: &DispatchUpscale, made: Option<&Context>) {
         if !r.resource.is_null() {
             tracing::warn!("FidelityFX dispatch {name}: {}", describe(r));
         }
+    }
+}
+
+/// The output of the last dispatch: the title's resource and its title
+/// memory (address, bytes), for [`note_read`].
+static OUTPUT: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_AT: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Reads of the output since the last report: through the same resource,
+/// through another texture in its memory.
+static READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title memory of a texture: address and bytes, if it is placed.
+fn memory_of(resource: This) -> Option<(u64, u64)> {
+    let (at, desc) = crate::resource::texture_memory(resource)?;
+    // SAFETY: 56 bytes in the description's layout, as `crate::texture::host_written` reads them.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+    (!at.is_null() && bytes > 0).then_some((at as u64, bytes))
+}
+
+/// A shader view reads `resource` (`crate::draw`'s `readable`, with
+/// `VICTORY_FFX=1`): counted if it is the output of the last upscale, or
+/// another texture in the output's memory (said once each, with its kind).
+pub(crate) fn note_read(resource: This) {
+    let output = OUTPUT.load(Ordering::Relaxed);
+    if output == 0 || resource.is_null() {
+        return;
+    }
+    if resource as u64 == output {
+        READS[0].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (at, bytes) = (OUTPUT_AT.load(Ordering::Relaxed), OUTPUT_BYTES.load(Ordering::Relaxed));
+    if at == 0 {
+        return;
+    }
+    let Some((there, len)) = memory_of(resource) else { return };
+    if there + len <= at || there >= at + bytes {
+        return;
+    }
+    READS[1].fetch_add(1, Ordering::Relaxed);
+    static SAID: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 16 && !said.contains(&(resource as usize)) {
+        said.push(resource as usize);
+        let host = crate::resource::host_resource(resource).map(|t| {
+            // SAFETY: a live texture.
+            let h = unsafe { t.GetDesc() };
+            format!("{}x{} format {} flags {:#x}", h.Width, h.Height, h.Format.0, h.Flags.0)
+        });
+        tracing::warn!(
+            ?resource,
+            offset = there as i64 - at as i64,
+            bytes = len,
+            ?host,
+            alias_of_output = crate::resource::alias_of(resource).is_some_and(|o| o as u64 == output),
+            "FidelityFX: another texture in the output's memory is read (its host copy is not the output's)"
+        );
+    }
+}
+
+/// Notes the output of a dispatch and says what read the last one.
+fn watch_output(output: This, n: u64) {
+    if OUTPUT.swap(output as u64, Ordering::Relaxed) != output as u64 {
+        let (at, bytes) = memory_of(output).unwrap_or((0, 0));
+        OUTPUT_AT.store(at, Ordering::Relaxed);
+        OUTPUT_BYTES.store(bytes, Ordering::Relaxed);
+        tracing::warn!(?output, address = format_args!("{at:#x}"), bytes, "FidelityFX: the output's title memory");
+    }
+    if n < 8 || n % 120 == 0 {
+        let direct = READS[0].swap(0, Ordering::Relaxed);
+        let other = READS[1].swap(0, Ordering::Relaxed);
+        tracing::warn!(dispatch = n, direct, other, "FidelityFX: reads of the output since the last report (same resource, another texture in its memory)");
     }
 }
 

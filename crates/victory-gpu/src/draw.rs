@@ -4632,6 +4632,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
+            // `VICTORY_FFX=1`: who reads the upscaler's output (`crate::upscale`).
+            if crate::upscale::on() {
+                crate::upscale::note_read(*resource as This);
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
