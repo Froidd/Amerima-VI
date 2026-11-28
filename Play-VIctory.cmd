@@ -76,6 +76,9 @@ if not defined VICTORY_PROBE_RAYS set "VICTORY_PROBE_RAYS=1"
 rem New buffers made resident without a wait; textures and their blocks still wait (Gonzamen/insenzaboor, Belobug #346:
 rem 212,000 waits, 60.8 s down to 0.7 s). Run RXlgIN: 1.1-3.9 s of waits every 10 s. VICTORY_WAIT_RESIDENT=1: all wait.
 if not defined VICTORY_WAIT_RESIDENT set "VICTORY_WAIT_RESIDENT=textures"
+rem New textures go to the card while it is under 94 % of its budget (90 by default): run taYHHC held 2.4 GB of textures on
+rem the card and 4.9 GB in the PC's memory at 87 %, under the memory manager's own 96 % target.
+if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=94"
 rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
