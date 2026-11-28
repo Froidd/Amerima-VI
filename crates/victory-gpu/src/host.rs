@@ -220,6 +220,20 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether new buffers are waited for as [`wait_resident`] says
+/// (`VICTORY_WAIT_RESIDENT=textures`: they are not, while texture blocks,
+/// textures and targets still are). After Gonzamen/VIctory-NVIDIA-8GB
+/// fc35093 and insenzaboor/victory-rtx3060 4bd6046 (Belobug issue #346,
+/// RTX 3080 10 GB with 32 GB: 212,000 waits, 60.8 s in a few minutes, 3-5
+/// fps; with `textures` about 1,000 waits, 0.7 s, faces clean). Here (run
+/// RXlgIN, RTX 4060): 1.1 to 3.9 s of waits every ten seconds, most for
+/// buffers. The device losses of 2026-11-25 lay in texture blocks, which
+/// still wait.
+fn wait_resident_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "textures"))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -231,6 +245,10 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
 /// is made resident by its creation and not waited for.
 pub(crate) fn residency_for(purpose: crate::uma::Purpose) -> (D3D12_HEAP_FLAGS, bool) {
     if purpose.private() && crate::uma::skip_private_waits() {
+        crate::uma::budget::skipped(purpose);
+        (D3D12_HEAP_FLAG_NONE, false)
+    } else if !wait_resident_buffers() {
+        // (Every caller makes a buffer.)
         crate::uma::budget::skipped(purpose);
         (D3D12_HEAP_FLAG_NONE, false)
     } else {
@@ -9769,7 +9787,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -9777,8 +9795,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait_resident_buffers() {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
