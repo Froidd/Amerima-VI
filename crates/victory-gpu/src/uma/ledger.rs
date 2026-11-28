@@ -108,7 +108,7 @@ impl Purpose {
     /// device was lost when a slot showed memory not mapped yet). The system
     /// makes a list sent after the memory's creation wait for its mapping.
     pub(crate) fn private(self) -> bool {
-        matches!(self, Purpose::ListUpload | Purpose::ListScratch | Purpose::TextureStaging | Purpose::Fetch | Purpose::SendUp)
+        matches!(self, Purpose::ListUpload | Purpose::TextureStaging | Purpose::Fetch | Purpose::SendUp)
     }
 }
 
