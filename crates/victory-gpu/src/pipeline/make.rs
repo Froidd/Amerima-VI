@@ -48,6 +48,15 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The title frame in which a thread first waited for it (`u64::MAX`:
+    /// none yet). A pipeline is waited for in one frame only: one the
+    /// worker has not made within that frame's budget (a slow or stuck
+    /// driver compile) is dropped in later frames until it is made, instead
+    /// of taking the whole budget again in every frame that draws with it
+    /// (fxceless/victory-fork #1234, issue #1181: felt as a freeze while the
+    /// player moves). Passes over the screen still wait in every frame.
+    /// `VICTORY_PIPELINE_WAIT_EVERY_FRAME=1`: every pipeline, as before.
+    waited_frame: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -134,6 +143,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_frame: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -271,6 +281,25 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// of waiting in every frame in which pipelines were being made (runs
 /// 34-49: "2504 ms waiting for pipelines" in each such frame).
 /// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
+/// Whether a pipeline is waited for in every frame that draws with it (the
+/// old behaviour), not only in the first one that had budget for it.
+fn wait_every_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
+}
+
+/// Claims frame `frame` as the one in which `p` is waited for; whether
+/// `frame` is (or already was) that frame.
+fn claim_wait(p: &Pending, frame: u64) -> bool {
+    if wait_every_frame() || p.screen {
+        return true;
+    }
+    match p.waited_frame.compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(first) => first == frame,
+    }
+}
+
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
@@ -294,14 +323,16 @@ fn wait(p: &Pending, frame: u64) {
             *spent = (frame, Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1);
+        // Claimed only with time left, so a pipeline first bound when the
+        // frame's budget is spent keeps its one wait for a later frame.
+        if left.is_zero() || !claim_wait(p, frame) {
+            return;
+        }
         if shared {
             spent.1 += left;
         }
         left
     };
-    if left.is_zero() {
-        return;
-    }
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
