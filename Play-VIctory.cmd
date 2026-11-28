@@ -20,6 +20,8 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
 if /i not "%profile%"=="pareto-residency" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
+rem VICTORY_RUNNER=<path to victory.exe>: another build with the same profile (e.g. target\diag\victory.exe).
+if defined VICTORY_RUNNER set "runner=%VICTORY_RUNNER%"
 if not exist "%runner%" (
   echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
   exit /b 2
