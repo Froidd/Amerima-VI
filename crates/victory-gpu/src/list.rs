@@ -2462,3 +2462,23 @@ pub(crate) fn copy_corner(this: This, dst: This, src: This) {
     from.resource = src;
     copy_texture_region(this, &raw const to, 0, 0, 0, &raw const from, std::ptr::null());
 }
+
+/// Host work in place of a console call of the title's list `this`
+/// (`crate::upscale`): with `VICTORY_THIN=1` written into the list's stream
+/// and run where it is translated, in order, on the list it is translated
+/// onto; at once on `this` otherwise. Before, the upscaling was recorded
+/// into the title list's own host list, which thin lists never submit: the
+/// picture stayed black (read backs of 2026-11-28: all zeros). As
+/// trustno1-coder/VIctory-NVIDIA's `list::external`.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: thin::External) {
+    let work = if thin::on() {
+        match thin::external(this, work) {
+            Ok(()) => return,
+            Err(work) => work,
+        }
+    } else {
+        work
+    };
+    work(this);
+}

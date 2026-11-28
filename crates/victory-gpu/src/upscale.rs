@@ -62,6 +62,7 @@ const QUERY_MEMORY: u64 = 0x1_0008;
 const QUERY_MEMORY_V2: u64 = 0x1_0009;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Header {
     kind: u64,
     next: *const Header,
@@ -112,6 +113,7 @@ struct CreateUpscale {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct DispatchUpscale {
     header: Header,
     list: This,
@@ -825,9 +827,27 @@ fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'s
 }
 
 /// The D1 scale: colour into output, bilinear.
+/// The upscaling, put in the title's list as host work
+/// (`crate::list::external`): with `VICTORY_THIN=1` run where the list is
+/// translated, on the list that is submitted.
 fn record(d: &DispatchUpscale, flags: u32, n: u64) -> bool {
+    struct Job(DispatchUpscale, u32, u64);
+    // SAFETY: pointers to title objects that live until the list has run.
+    unsafe impl Send for Job {}
+    let job = Job(*d, flags, n);
+    crate::list::external(
+        d.list,
+        Box::new(move |target| {
+            let job = job;
+            record_on(&job.0, job.1, job.2, target);
+        }),
+    );
+    true
+}
+
+/// [`record`] on the host list behind `title_list`.
+fn record_on(d: &DispatchUpscale, flags: u32, n: u64, title_list: This) -> bool {
     let Some(pass) = pass() else { return false };
-    let title_list = d.list;
     // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
     // alone, to tell its faults from ours).
     // `fill` and `bright`: test pictures (see the shader).
@@ -845,7 +865,7 @@ fn record(d: &DispatchUpscale, flags: u32, n: u64) -> bool {
     // top-left corner, unscaled: whether the output reaches the screen when
     // the emulator's own bookkeeping writes it.
     if mode == 3 {
-        crate::list::copy_corner(d.list, d.output.resource, d.color.resource);
+        crate::list::copy_corner(title_list, d.output.resource, d.color.resource);
         return true;
     }
     let warn = |why: &str| {

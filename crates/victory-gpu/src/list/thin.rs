@@ -469,6 +469,25 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const EXTERNAL: u64 = after(17);
+
+/// Host work put in a title list in place of a console call
+/// (`crate::upscale`: the FidelityFX upscaling, DLSS): run where the stream
+/// is translated, in order, on the list it is translated onto.
+pub(crate) type External = Box<dyn FnOnce(This) + Send>;
+
+/// Writes `work` into the stream of `this` if its calls are written down;
+/// gives it back otherwise (the caller runs it at once). A recording let go
+/// of before it is translated drops nothing: the work is leaked, a box.
+pub(crate) fn external(this: This, work: External) -> Result<(), External> {
+    let front = front(this);
+    if front.recording.is_none() || front.closed {
+        return Err(work);
+    }
+    let boxed: Box<External> = Box::new(work);
+    front.put(EXTERNAL, &[Box::into_raw(boxed) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -697,6 +716,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == EXTERNAL {
+            // SAFETY: made by `external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut External) };
+            if !skip {
+                work(list);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
