@@ -1661,7 +1661,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         // Textures picked by index, before anything asks for them.
+        let early = std::time::Instant::now();
         self.early_textures(list, p, compute);
+        BIND_SPLIT[1].fetch_add(early.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        BIND_SPLIT[6].fetch_add(1, Ordering::Relaxed);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1793,6 +1796,7 @@ impl State {
     /// The rest of [`State::bind`]: heaps, root signature, pipeline, and per
     /// stage the root arguments, tables and views.
     fn bind_rest(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let bind_began = std::time::Instant::now();
         let l = &list.list;
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
@@ -1873,13 +1877,17 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let bound = std::time::Instant::now();
+        let mut tables_ns = 0u64;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let tables_began = std::time::Instant::now();
             let made = self.tables(list, &t.tables, compute);
+            tables_ns += tables_began.elapsed().as_nanos() as u64;
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2077,6 +2085,12 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        let stages_ns = bound.elapsed().as_nanos() as u64;
+        BIND_SPLIT[0].fetch_add(1, Ordering::Relaxed);
+        BIND_SPLIT[2].fetch_add((bound - bind_began).as_nanos() as u64, Ordering::Relaxed);
+        BIND_SPLIT[3].fetch_add(tables_ns, Ordering::Relaxed);
+        BIND_SPLIT[4].fetch_add(stages_ns.saturating_sub(tables_ns), Ordering::Relaxed);
+        BIND_SPLIT[5].fetch_add(p.stages.len() as u64, Ordering::Relaxed);
         true
     }
 
@@ -4971,6 +4985,39 @@ enum Shown {
 /// Since the last frame line: stages whose ordinary tables were found as a
 /// draw left them and skipped, and those brought up to date.
 static TABLE_ONCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame line, of [`State::bind`] (every draw and dispatch binds): binds
+/// that ran to the end, then nanoseconds in the textures picked early (of every bind
+/// asked), in heaps, root signature and pipeline, in the descriptor tables made for the
+/// stages ([`State::tables`]), and in the rest of the stages' binding (root views and
+/// constants); then the stages bound, and the binds asked. After Draesia/victory-drae
+/// ddea39c: which part of binding the translating threads' time goes to.
+static BIND_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// For the frame lines: [`BIND_SPLIT`] per frame.
+pub(crate) fn bind_line(frames: f64) {
+    let s: Vec<u64> = BIND_SPLIT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    if s[0] == 0 {
+        return;
+    }
+    let n = s[0] as f64;
+    let us = |i: usize| s[i] as f64 / 1000.0 / n;
+    let ms = |i: usize| s[i] as f64 / 1e6 / frames;
+    tracing::info!(
+        "binds per frame: {:.0} asked, {:.0} done to the end ({:.1} stages each); each took {:.2} us picking textures early ({:.1} ms a frame), {:.2} heaps, root signature and pipeline ({:.1} ms), {:.2} descriptor tables ({:.1} ms), {:.2} the rest of the stages' binding ({:.1} ms)",
+        s[6] as f64 / frames,
+        n / frames,
+        s[5] as f64 / n,
+        us(1),
+        ms(1),
+        us(2),
+        ms(2),
+        us(3),
+        ms(3),
+        us(4),
+        ms(4)
+    );
+}
 
 /// For the frame lines: [`TABLE_ONCE`] per frame.
 pub(crate) fn table_once_line(frames: f64) {
