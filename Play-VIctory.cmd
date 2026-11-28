@@ -29,7 +29,7 @@ if not exist "%runner%" (
 if /i "%profile%"=="pareto-residency" goto switches
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-4060"
 if not defined VICTORY_DISPLAY_MODE set "VICTORY_DISPLAY_MODE=1920x1080"
-if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=3"
+if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=4"
 if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
 rem A CPU read waits for the card only where shaders wrote lately (+20 % in light scenes).
 if not defined VICTORY_LEARNED_WRITES set "VICTORY_LEARNED_WRITES=1"

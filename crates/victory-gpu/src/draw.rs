@@ -402,9 +402,99 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// (`VICTORY_BIND_SAME`) What a bind's work depends on, beyond the list's
+/// epoch: the same key twice in a row with the same epoch means the second
+/// bind would record nothing (the host list has the pipeline, root
+/// signature, heaps and root arguments; every texture and buffer it would
+/// bring up to date was brought up to date in this list, and nothing changed
+/// since: each change bumps the epoch, `HostList::changed_something`).
+/// Ported from Fox T's fork (FQY55kai/ZJOU-VICTORY 402db08, `draw.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BindKey {
+    epoch: u64,
+    pso: usize,
+    compute: bool,
+    heaps: [usize; 2],
+    depth: usize,
+    depth_state: u32,
+    /// The title's root arguments of this kind, and the bytes of every
+    /// descriptor the stages' tables name.
+    roots: u64,
+    descriptors: u64,
+}
+
+/// `VICTORY_BIND_SAME`: 0 off (default), 1 on, `verify` (the whole bind
+/// runs anyway; what it changed on a would-be hit is counted, which must be
+/// none).
+fn bind_same() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_BIND_SAME").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+/// (`VICTORY_BIND_SAME`) Binds looked at, hits; hits the whole bind changed
+/// something on (verify): epoch, dynamic tables, root arguments; binds of
+/// pipelines never keyed. Per thread, summed at the line.
+static BIND_SAME: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+thread_local! {
+    /// Counts of this thread, flushed into [`BIND_SAME`] every 1024 binds.
+    static SAME: std::cell::RefCell<([u64; 8], u32)> = const { std::cell::RefCell::new(([0; 8], 0)) };
+}
+
+fn same_count(i: usize) {
+    SAME.with_borrow_mut(|(c, n)| {
+        c[i] += 1;
+        if i == 0 {
+            *n += 1;
+            if *n >= 1024 {
+                *n = 0;
+                for (k, v) in c.iter_mut().enumerate() {
+                    BIND_SAME[k].fetch_add(std::mem::take(v), Ordering::Relaxed);
+                }
+            }
+        }
+    });
+}
+
+/// For the frame lines (`crate::host`).
+pub(crate) fn bind_same_line(frames: f64) {
+    if bind_same() == 0 {
+        return;
+    }
+    let v: [u64; 8] = std::array::from_fn(|i| BIND_SAME[i].swap(0, Ordering::Relaxed));
+    let f = frames.max(1.0);
+    tracing::warn!(
+        "same binds (VICTORY_BIND_SAME={}) per frame: {:.0} binds looked at, {:.0} hits ({:.1} %), {:.0} not keyed; \
+         verify, hits the whole bind changed something on: epoch {:.1}, dynamic tables {:.1}, root arguments {:.1} (all must be 0)",
+        if bind_same() == 2 { "verify" } else { "1" },
+        v[0] as f64 / f,
+        v[1] as f64 / f,
+        100.0 * v[1] as f64 / v[0].max(1) as f64,
+        v[6] as f64 / f,
+        v[2] as f64 / f,
+        v[4] as f64 / f,
+        v[5] as f64 / f,
+    );
+}
+
+/// FNV-1a over a word.
+fn mix(h: &mut u64, w: u64) {
+    for b in w.to_le_bytes() {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// (`VICTORY_BIND_SAME`, after Fox T in FQY55kai/ZJOU-VICTORY) What the last
+    /// whole bind was made from, and the tested-depth answer it left.
+    last_bind: Option<(BindKey, (usize, bool))>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -1565,12 +1655,136 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
+        // (`VICTORY_BIND_SAME`) The same bind as the last one, with nothing
+        // changed in the list since: nothing to record.
+        let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
+        if let Some(k) = key {
+            same_count(0);
+            if let Some((last, tested)) = self.last_bind
+                && last == k
+            {
+                same_count(1);
+                if bind_same() == 1 {
+                    TESTED_DEPTH.set(tested);
+                    STORES.set(true);
+                    list.twins_written();
+                    return true;
+                }
+                // Verify: the whole bind, and what it changed.
+                let dynamic = self.dynamic.len();
+                let done = self.bind_rest(list, p, compute);
+                if list.epoch() != k.epoch {
+                    same_count(2);
+                }
+                if self.dynamic.len() != dynamic {
+                    same_count(4);
+                }
+                self.remember_bind(list, p, compute, done);
+                return done;
+            }
+        } else if bind_same() != 0 {
+            same_count(0);
+            same_count(6);
+        }
+        let done = self.bind_rest(list, p, compute);
+        if bind_same() != 0 {
+            self.remember_bind(list, p, compute, done);
+        }
+        done
+    }
+
+    /// (`VICTORY_BIND_SAME`) After a whole bind: its key as the list is now
+    /// (the bind's own changes included), and its tested-depth answer.
+    fn remember_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, done: bool) {
+        self.last_bind = if done { self.bind_key(list, p, compute).map(|k| (k, TESTED_DEPTH.get())) } else { None };
+    }
+
+    /// (`VICTORY_BIND_SAME`) The key of a bind of `p`, if its work depends on
+    /// nothing beyond it: not for programs that read title memory by
+    /// address, pick views from the heap by a computed index, store through
+    /// views they pick, feed the stand-in for the indirect light, or are the
+    /// structure builder's; nor when the host list does not hold this
+    /// pipeline, root signature and heaps.
+    fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
+        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+        if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
+            return None;
+        }
+        if self.host_pipeline != p.pso.as_raw() as usize
+            || self.host_roots[usize::from(compute)] != p.root.as_raw() as usize
+            || !self.host_heaps_set
+            || self.host_heaps != self.heaps
+        {
+            return None;
+        }
+        let mut descriptors = 0xcbf2_9ce4_8422_2325u64;
+        for stage in &p.stages {
+            let t = stage.translated();
+            let h = &t.host;
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES)
+                || !h.root_indexed_views.is_empty()
+                || stage.shader.ambient.is_some()
+                || (t.stores && crate::picked::on())
+            {
+                return None;
+            }
+            for group in &t.tables.groups {
+                if !group.indexed.is_empty() {
+                    return None;
+                }
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                    mix(&mut descriptors, 0);
+                    continue;
+                };
+                mix(&mut descriptors, table);
+                for k in 0..=u64::from(group.max_dword / 8) {
+                    let at = table + k * 32;
+                    // SAFETY: a descriptor slot in title memory, as the bind reads it.
+                    let words = unsafe { (at as *const [u64; 4]).read_unaligned() };
+                    words.iter().for_each(|&w| mix(&mut descriptors, w));
+                }
+            }
+        }
+        let mut roots = 0xcbf2_9ce4_8422_2325u64;
+        for r in self.roots_ref(compute) {
+            match r {
+                Root::None => mix(&mut roots, 1),
+                Root::Table(a) => {
+                    mix(&mut roots, 2);
+                    mix(&mut roots, *a);
+                }
+                Root::Constants(v) => {
+                    mix(&mut roots, 3);
+                    mix(&mut roots, v.len() as u64);
+                    v.iter().for_each(|&w| mix(&mut roots, u64::from(w)));
+                }
+                Root::View(a) => {
+                    mix(&mut roots, 4);
+                    mix(&mut roots, *a);
+                }
+            }
+        }
+        Some(BindKey {
+            epoch: list.epoch(),
+            pso: p.pso.as_raw() as usize,
+            compute,
+            heaps: self.heaps,
+            depth: self.depth,
+            depth_state: self.depth_state,
+            roots,
+            descriptors,
+        })
+    }
+
+    /// The rest of [`State::bind`]: heaps, root signature, pipeline, and per
+    /// stage the root arguments, tables and views.
+    fn bind_rest(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let l = &list.list;
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
