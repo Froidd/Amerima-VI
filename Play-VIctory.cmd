@@ -46,9 +46,6 @@ rem The card copies the title's changed pages itself (docs\artificial-uma.md sta
 rem the frame 167 -> 126 ms (p90 397 -> 187), the CPU's copies 37 -> 22 ms. VICTORY_UMA_DMA=0 turns it off.
 if not defined VICTORY_UMA_DMA set "VICTORY_UMA_DMA=1"
 if not defined VICTORY_UMA_DMA_WRITTEN set "VICTORY_UMA_DMA_WRITTEN=1"
-rem Up to 1 GB of parts of title memory open for the card's own copies (512 by default): run Ni4eIx held 489 of 512 MB
-rem the whole time and left 85,000-113,000 pages a ten seconds to the CPU. A part is title memory already in RAM, pinned.
-if not defined VICTORY_UMA_DMA_MB set "VICTORY_UMA_DMA_MB=1024"
 rem The descriptor records the title writes are mirrored by their own thread every 2 ms (4 by default): the
 rem submitting thread waited 14-17 ms a frame for them in runs M and P, 3.4 ms in run N. VICTORY_HEAP_SYNC_EARLY=4: as before.
 if not defined VICTORY_HEAP_SYNC_EARLY set "VICTORY_HEAP_SYNC_EARLY=2"

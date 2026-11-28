@@ -4941,7 +4941,11 @@ fn touch(start: u64, end: u64) {
 /// the answer's buffer and the ask, or altering the answer's own entry, all
 /// of which touch a grain of its span.
 fn find_buckets() -> bool {
-    crate::toggled!("VICTORY_FIND_BUCKETS")
+    // Off by default: run XJVtud (2026-11-28), its first run, ended in a
+    // crash of the title's own code after 2.5 minutes; this rewrite has
+    // not the source's randomized tests. `VICTORY_FIND_BUCKETS=1`: on.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIND_BUCKETS").is_some_and(|v| v == "1"))
 }
 
 fn unchanged_since(first: u64, last: u64, changed: u64) -> bool {
