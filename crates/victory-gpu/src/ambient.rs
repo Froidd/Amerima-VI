@@ -338,6 +338,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(dot(found, LUMA).xxx, found, saturation);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Magenta and violet the probes' memory held are not light (green far
+    // under red and blue; or blue over 2.5x green and over red): dropped,
+    // as Belobug 81ebb7bd and victory-nvidia 826ba150 (Ahyildiz) do. The
+    // sky's light keeps green above 0.4x blue and sunsets keep blue low.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);

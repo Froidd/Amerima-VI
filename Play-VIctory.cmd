@@ -71,10 +71,11 @@ if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
-rem The stand-in's light keeps a third of its colour: at night neon signs tinted foliage magenta (2026-11-28).
-if not defined VICTORY_AMBIENT_SATURATION set "VICTORY_AMBIENT_SATURATION=0.35"
 rem Probe rays against empty structures: no probe keeps stale memory (violet foliage, purple patches). From ZJOU-VICTORY (Fox T).
 if not defined VICTORY_PROBE_RAYS set "VICTORY_PROBE_RAYS=1"
+rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
+if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
+if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"
 if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
