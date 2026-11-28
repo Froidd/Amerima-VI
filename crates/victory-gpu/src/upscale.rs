@@ -594,12 +594,12 @@ fn watch_output(output: This, n: u64) {
 /// for the first [`PROBES`] dispatches: whether what is written lands (the
 /// picture stayed black with magenta written, runs fill/copy/watch of
 /// 2026-11-28, while the title reads the output five times a frame).
-const PROBES: u64 = 40;
+const PROBES: u64 = 60;
 /// Slots in the read-back ring, each 1024 bytes (output at 0, colour at
 /// 512: placed footprints are 512-byte aligned).
-const PROBE_SLOTS: u64 = 8;
+const PROBE_SLOTS: u64 = 32;
 /// How many dispatches later a slot is read (the frames in flight).
-const PROBE_LAG: u64 = 4;
+const PROBE_LAG: u64 = 16;
 
 fn probe_buffer() -> Option<&'static ID3D12Resource> {
     static BUFFER: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
@@ -615,6 +615,20 @@ fn probe_record(list: &HostList, d: &DispatchUpscale, color: &ID3D12Resource, ou
     let Some(buffer) = probe_buffer() else { return };
     list.keep(buffer);
     let slot = (n % PROBE_SLOTS) * 1024;
+    // A sentinel (half-float NaN 0x7e00 in every word) the copies overwrite:
+    // read back unchanged, the list had not run yet.
+    // SAFETY: a read-back buffer of ours, written by the CPU in this slot
+    // only, before the list that copies into it is submitted.
+    unsafe {
+        let mut data = std::ptr::null_mut();
+        if buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).is_ok() {
+            let words = data.cast::<u8>().add(slot as usize).cast::<u16>();
+            for k in 0..512 {
+                words.add(k).write_unaligned(0x7e00);
+            }
+            buffer.Unmap(0, Some(&D3D12_RANGE { Begin: slot as usize, End: slot as usize + 1024 }));
+        }
+    }
     let l = &list.list;
     // SAFETY: an open list; the barrier names no resource.
     unsafe {
@@ -682,11 +696,11 @@ fn probe_read(n: u64) {
         texels[1] = base.add(512).cast::<[u16; 4]>().read_unaligned();
         buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
     }
-    let show = |t: [u16; 4]| t.map(half);
+    let show = |t: [u16; 4]| if t == [0x7e00; 4] { "not run yet (sentinel)".to_owned() } else { format!("{:?}", t.map(half)) };
     tracing::warn!(
         dispatch = n - PROBE_LAG,
-        output = ?show(texels[0]),
-        colour = ?show(texels[1]),
+        output = %show(texels[0]),
+        colour = %show(texels[1]),
         "FidelityFX probe: the centre texel of the output and of the colour after the upscale (as R16G16B16A16_FLOAT)"
     );
 }
@@ -847,6 +861,14 @@ fn record(d: &DispatchUpscale, flags: u32, n: u64) -> bool {
 
 /// [`record`] on the host list behind `title_list`.
 fn record_on(d: &DispatchUpscale, flags: u32, n: u64, title_list: This) -> bool {
+    if n < 3 {
+        tracing::warn!(
+            dispatch = n,
+            thin = crate::list::thin::on(),
+            on_the_title_list = title_list == d.list,
+            "FidelityFX: the upscaling is recorded (on the list that is submitted when thin recording is on)"
+        );
+    }
     let Some(pass) = pass() else { return false };
     // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
     // alone, to tell its faults from ours).

@@ -73,6 +73,8 @@ if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
 rem Probe rays against empty structures: no probe keeps stale memory (violet foliage, purple patches). From ZJOU-VICTORY (Fox T).
 if not defined VICTORY_PROBE_RAYS set "VICTORY_PROBE_RAYS=1"
+rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
+if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
 if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
 if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"
