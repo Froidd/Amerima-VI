@@ -1,6 +1,9 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast]
+rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast] [shaders]
+rem   shaders           (second argument) translate every shader of the game into the
+rem                     profile's cache with the profile's switches, instead of playing:
+rem                     a few minutes once, again after each change of the translator
 rem   pareto-residency  the RTX-tested residency settings (default)
 rem   rtx4060           8 GB cards (RTX 4060): 1080p, ray-traced light on, textures
 rem                     no larger than 1,024 texels and the ones past the card's memory in
@@ -101,6 +104,10 @@ if not defined data set "data=%LOCALAPPDATA%\VIctory\data"
 if exist "%data%\7952987A\temp\" (
   if not exist "%data%\crash-reports\" mkdir "%data%\crash-reports"
   move /y "%data%\7952987A\temp" "%data%\crash-reports\temp-%RANDOM%%RANDOM%" >nul
+)
+if /i "%~2"=="shaders" (
+  "%runner%" shaders "%VICTORY_GAME_DIR%"
+  exit /b %errorlevel%
 )
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%

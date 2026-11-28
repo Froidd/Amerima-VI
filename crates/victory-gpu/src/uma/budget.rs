@@ -115,13 +115,15 @@ fn reserve_floor() -> u64 {
 /// texture queue is filling the card by the higher one: 7,189 MB to
 /// 6,700-6,800 in runs C and D (6 to 7 %, with a dip to 6,385 in D) and to
 /// 6,703-6,924 in the probe run.
-/// `VICTORY_UMA_CAUTIOUS=<percent>` (95 unless given; 93 before 2026-11-28:
+/// `VICTORY_UMA_CAUTIOUS=<percent>` (93 unless given; 95 from 7fde99f
+/// until GPU hangs (0x887A0006) came with it in three runs of 2026-11-28 and
+/// none of the five long runs before it; the reasoning that was:
 /// with idle textures let go past the cap, `resource::let_go_idle`, the card
 /// need not be held as far under its first budget).
 fn cautious_budget(budget: u64) -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let percent = *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_UMA_CAUTIOUS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|p| (80..=100).contains(p)).unwrap_or(95)
+        std::env::var("VICTORY_UMA_CAUTIOUS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|p| (80..=100).contains(p)).unwrap_or(93)
     });
     let first = FIRST.load(Ordering::Relaxed);
     if first == 0 { budget } else { budget.min(first / 100 * percent) }
@@ -166,14 +168,15 @@ const LOADED: u64 = 256 << 20;
 /// only under the target (`admits`) and goes to the PC's memory past it.
 const GROWTH: u64 = 768 << 20;
 
-/// [`GROWTH`] as used: `VICTORY_UMA_GROWTH_MB` (512 unless given). Run
+/// [`GROWTH`] as used: `VICTORY_UMA_GROWTH_MB` (768 unless given; 512 from
+/// 7fde99f until the GPU hangs of 2026-11-28, see [`cautious_budget`]). Run
 /// CBFUSn (2026-11-28, driving through open country): textures 2,496 MB on
 /// the card and 5,184 MB in the PC's memory (read over PCIe x8) while the
 /// card stood 1 GB under its target; idle textures now go past the cap.
 fn growth() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_UMA_GROWTH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(GROWTH >> 18)
+        std::env::var("VICTORY_UMA_GROWTH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(GROWTH >> 20).min(GROWTH >> 18)
     }) << 20
 }
 
