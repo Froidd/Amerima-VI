@@ -549,6 +549,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Ordinary tables (not made afresh) a stage's draw brought up to date
+    /// in this list, by a hash of who reads them, the tables' handles and
+    /// what the descriptors there hold ([`State::ordinary_tables`]).
+    tabled_once: std::collections::HashMap<u64, TabledOnce, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -594,6 +598,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.tabled_once.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3823,25 +3828,152 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    /// The direct entries of `plan` in tables not made afresh (`fresh` names
+    /// those): each mirrored, made readable and noted as a table's
+    /// ([`State::table_entry`]). Once per list while what they show stays as
+    /// the draw left it.
+    ///
+    /// This ran for every entry of every stage of every draw: making
+    /// descriptor tables was about 80 % of binding in Draesia/victory-drae's
+    /// measurements (ddea39c), and translating a list call took 9.4 us a call
+    /// here (run k2oezV, 2026-11-28: 32,000 calls a frame). The list's epoch
+    /// moves when any texture of the list changes state, nearly every draw,
+    /// so the key is finer: who reads, each entry's handle, slot and kind,
+    /// and the descriptor's words there (a rewritten descriptor is another
+    /// key). To stay valid, each title resource the entries showed must keep
+    /// the number [`HostList::changed_resource`] gives it, and the list's
+    /// number for everything else (copies, deferred writes, twins settled, a
+    /// reset) must not move. Unordered access views and aliased textures are
+    /// done every time. `VICTORY_TABLE_ONCE=0`: every time, as before.
+    fn ordinary_tables(&mut self, list: &HostList, plan: &TablePlan, fresh: &[u64; 4], compute: bool) {
+        let selected_slot = |slot: u8| fresh[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let entries = || {
+            plan.direct
+                .iter()
+                .map(|&(g, e)| (&plan.groups[g], e))
+                .filter(|(group, _)| !selected_slot(group.slot))
+                .map(|(group, e)| &group.entries[e])
+        };
+        if !table_once() {
+            for u in entries() {
+                self.table_entry(list, u, compute);
+            }
             return;
+        }
+        let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+        let mut h = RecordHash::default();
+        h.add([reader.0 as u32, (reader.0 >> 32) as u32, reader.1 as u32]);
+        h.add([u32::from(reader.2), reader.3 as u32, (reader.3 >> 32) as u32]);
+        let at = std::ptr::from_ref(list) as usize;
+        h.add([u32::from(compute), at as u32, (at >> 32) as u32]);
+        let mut any = false;
+        for u in entries() {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let kind = match u.kind {
+                ResourceType::Srv => 1,
+                ResourceType::Uav => 2,
+                _ => 3,
+            };
+            h.add([handle as u32, (handle >> 32) as u32, u32::from(u.slot) | kind << 8]);
+            if self.heap_of(handle).is_some() {
+                // SAFETY: a descriptor slot in title memory, in a heap the
+                // title set (as [`State::tables`] reads a fresh table's): all
+                // eight of its words.
+                let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+                h.add([words[0], words[1], words[2]]);
+                h.add([words[3], words[4], words[5]]);
+                h.add([words[6], words[7], 0]);
+            }
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        let copies = crate::resource::COPIES_REPLACED.load(Ordering::Relaxed);
+        let key = h.0;
+        if let Some(known) = self.tabled_once.get(&key)
+            && known.other == list.other_generation()
+            && known.copies == copies
+            && list.resources_unchanged(&known.resources)
+        {
+            if known.depth {
+                TESTED_DEPTH.set((reader.3, true));
+            }
+            TABLE_ONCE[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        TABLE_ONCE[1].fetch_add(1, Ordering::Relaxed);
+        let before = TESTED_DEPTH.get();
+        TESTED_DEPTH.set((before.0, false));
+        let mut shown: Vec<usize> = Vec::new();
+        let mut cached = true;
+        for u in entries() {
+            match self.table_entry(list, u, compute) {
+                Shown::Resource(r) => shown.push(r),
+                Shown::Always => cached = false,
+                Shown::Nothing | Shown::Memory => {}
+            }
+        }
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((before.0, before.1 || depth));
+        if !cached {
+            self.tabled_once.remove(&key);
+            return;
+        }
+        shown.sort_unstable();
+        shown.dedup();
+        // The numbers as this draw leaves them: what it changed itself it
+        // need not do again.
+        let mut gens = Vec::with_capacity(shown.len());
+        list.resource_generations(&shown, &mut gens);
+        if self.tabled_once.len() >= 4096 {
+            self.tabled_once.clear();
+        }
+        self.tabled_once.insert(
+            key,
+            TabledOnce { other: list.other_generation(), copies, resources: shown.into_iter().zip(gens).collect(), depth },
+        );
+    }
+
+    /// Brings one table entry of a draw up to date; what it showed, for
+    /// [`State::ordinary_tables`].
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> Shown {
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return Shown::Nothing;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return Shown::Nothing;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return Shown::Nothing;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+        let Some(view) = host.mirror(index, handle, true) else {
+            return Shown::Nothing;
+        };
+        readable(list, u.kind, &view);
+        // Up to date by this draw: not the texture pass's to make.
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.slot_tabled(index);
+        }
+        if u.kind == ResourceType::Uav {
+            return Shown::Always;
+        }
+        let placed = crate::descriptor::host::placed_texture(&view);
+        match placed.as_ref().unwrap_or(&view) {
+            View::Shader(r, _) | View::Unordered(r, _, _) => {
+                if crate::resource::alias_of(*r as This).is_some() {
+                    Shown::Always
+                } else {
+                    Shown::Resource(*r)
+                }
             }
+            _ => Shown::Memory,
         }
     }
 
@@ -3878,12 +4010,7 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
-            }
-        }
+        self.ordinary_tables(list, plan, &fresh, compute);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -4805,6 +4932,55 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether ordinary tables are brought up to date once while what they
+/// show stays as it was ([`State::ordinary_tables`]; `VICTORY_TABLE_ONCE=0`:
+/// for every draw, as before). From Draesia/victory-drae ddea39c; its
+/// `VICTORY_FRESH_OTHER` (fresh tables kept across texture state changes)
+/// is not taken: fresh tables keep no per-resource numbers to stay right.
+fn table_once() -> bool {
+    crate::toggled!("VICTORY_TABLE_ONCE")
+}
+
+/// A stage's ordinary tables as a draw left them ([`State::ordinary_tables`]):
+/// the list's number for changes of no one resource then, each title
+/// resource the entries showed with its number then, and whether a view of
+/// the tested depth texture was among them.
+struct TabledOnce {
+    other: u64,
+    /// [`crate::resource::COPIES_REPLACED`] then: a host copy let go or made
+    /// anew moves no list's numbers, and a slot may show the new copy.
+    copies: u64,
+    resources: Vec<(usize, u64)>,
+    depth: bool,
+}
+
+/// What a table entry showed ([`State::table_entry`]).
+enum Shown {
+    /// No view: nothing was done.
+    Nothing,
+    /// A view of this title resource: valid while its number stays.
+    Resource(usize),
+    /// A view of memory (a buffer): valid while the list's other number stays.
+    Memory,
+    /// Never kept: unordered access, or an aliased texture.
+    Always,
+}
+
+/// Since the last frame line: stages whose ordinary tables were found as a
+/// draw left them and skipped, and those brought up to date.
+static TABLE_ONCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the frame lines: [`TABLE_ONCE`] per frame.
+pub(crate) fn table_once_line(frames: f64) {
+    let [skipped, done] = TABLE_ONCE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    if skipped + done > 0.0 {
+        tracing::info!(
+            "descriptor tables per frame (VICTORY_TABLE_ONCE): {skipped:.0} stages found as a draw of the list left them and skipped, {done:.0} brought up to date ({:.0} % skipped)",
+            100.0 * skipped / (skipped + done)
+        );
+    }
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

@@ -1390,9 +1390,16 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        COPIES_REPLACED.fetch_add(1, Relaxed);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
+
+/// Host copies of title textures let go or replaced since the start (`want_level`,
+/// `let_go_idle`): a draw's descriptor tables kept as an earlier draw left them
+/// (`crate::draw`, `VICTORY_TABLE_ONCE`) are done again after one.
+#[cfg(windows)]
+pub(crate) static COPIES_REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
@@ -2235,6 +2242,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                COPIES_REPLACED.fetch_add(1, Relaxed);
                 made.take()
             } else {
                 None
