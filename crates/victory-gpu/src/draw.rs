@@ -4177,8 +4177,8 @@ impl State {
                         copies,
                         resources: showed.into_iter().zip(gens).collect(),
                     };
-                    match known.kept.iter_mut().find(|k| k.reader == reader) {
-                        Some(k) => *k = kept,
+                    match known.kept.iter().position(|k| k.reader == reader) {
+                        Some(i) => known.kept[i] = kept,
                         None if known.kept.len() < 16 => known.kept.push(kept),
                         None => {}
                     }
