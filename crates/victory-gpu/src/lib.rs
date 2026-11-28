@@ -92,6 +92,9 @@ mod uma;
 /// The title's FidelityFX upscaler, served by us (`VICTORY_FFX=1`, DLSS stage D1).
 #[cfg(windows)]
 pub mod upscale;
+/// DLSS through NVIDIA Streamline (`VICTORY_DLSS=1`, stage D2; after trustno1-coder/VIctory-NVIDIA).
+#[cfg(windows)]
+mod streamline;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]

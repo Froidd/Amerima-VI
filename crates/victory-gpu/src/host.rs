@@ -924,6 +924,8 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        // `VICTORY_DLSS=1`: Streamline is loaded before the device is made.
+        crate::streamline::init();
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -1001,6 +1003,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         tracing::info!("host D3D12 device ready");
         crate::uma::caps::detect(&device, adapter.as_ref());
+        crate::streamline::device_made(&device);
         Ok(Host {
             device,
             queue,

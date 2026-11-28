@@ -462,7 +462,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const c_void) 
         log_dispatch(d, made);
     }
     watch_output(d.output.resource, n);
-    if record(d) { RETURN_OK } else { RETURN_ERROR }
+    if record(d, made.map_or(0, |m| m.flags)) { RETURN_OK } else { RETURN_ERROR }
 }
 
 fn describe(r: &Resource) -> String {
@@ -723,7 +723,7 @@ fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'s
 }
 
 /// The D1 scale: colour into output, bilinear.
-fn record(d: &DispatchUpscale) -> bool {
+fn record(d: &DispatchUpscale, flags: u32) -> bool {
     let Some(pass) = pass() else { return false };
     let title_list = d.list;
     // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
@@ -805,6 +805,43 @@ fn record(d: &DispatchUpscale) -> bool {
             }
             return;
         };
+        // `VICTORY_DLSS=1` (`crate::streamline`): DLSS in place of the scale.
+        if mode == 0 && crate::streamline::ready() {
+            if let (Some(depth), Some(motion)) = (
+                ready(list, d.depth.resource, NON_PIXEL_SHADER_RESOURCE, false),
+                ready(list, d.motion.resource, NON_PIXEL_SHADER_RESOURCE, false),
+            ) {
+                let legal = |t: &ID3D12Resource, s| crate::host::legal_state(t, s);
+                let textures = crate::streamline::Textures {
+                    colour: (color.clone(), legal(color, NON_PIXEL_SHADER_RESOURCE)),
+                    depth: (depth.clone(), legal(depth, NON_PIXEL_SHADER_RESOURCE)),
+                    motion: (motion.clone(), legal(motion, NON_PIXEL_SHADER_RESOURCE)),
+                    output: (output.clone(), legal(output, UNORDERED_ACCESS)),
+                };
+                let camera = crate::streamline::plan::Camera {
+                    jitter: [d.jitter.x, d.jitter.y],
+                    motion_scale: [d.motion_scale.x, d.motion_scale.y],
+                    render,
+                    output: out,
+                    near: d.near,
+                    far: d.far,
+                    fov_y: d.fov_y,
+                    reset: d.reset != 0,
+                    flags,
+                };
+                match crate::streamline::evaluate(&list.list, &textures, &camera, d.pre_exposure) {
+                    Ok(()) => {
+                        // Streamline set its own heaps, root signature and pipeline.
+                        state.forget_host_bindings();
+                        done = true;
+                        return;
+                    }
+                    Err(why) => warn(&format!("DLSS: {why}; the stand-in scale runs")),
+                }
+            } else {
+                warn("DLSS: no host texture for the depth or the motion vectors; the stand-in scale runs");
+            }
+        }
         let Some(device) = host().map(|h| &h.device) else { return };
         let slot = pass.next.fetch_add(1, Ordering::Relaxed) % u64::from(RING);
         // SAFETY: our heap; slots of a ring far longer than the frames in
