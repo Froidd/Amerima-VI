@@ -760,6 +760,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+pub(crate) mod sampler_order;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
