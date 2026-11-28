@@ -111,7 +111,6 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
-mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -418,25 +417,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-/// Brings a console program into the form this host translates, where one differs from the
-/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
-/// a slot a lane ([`water_tile_slots`], from XANDERSGONE/VIctory-NVIDIA b6a7bcb).
-/// [`translate`] does this itself; a caller that parses the container and calls [`emit`]
-/// calls this first. Returns whether the program changed.
-pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
-}
-
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
+    let native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -448,9 +435,6 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    // The water light's tile lists on a host of 32-lane waves: a slot a lane
-    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
-    host_form(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -461,38 +445,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
-/// Emits a program whose earlier stages already ran. A wave64 compute program that does not
-/// translate with the branches that close or leave its loops taken by each host wave together
-/// ([`loops_wave`]) is tried once more without them, as before that step (XANDERSGONE/
-/// VIctory-NVIDIA: the underwater picture's program stopped translating with them).
+/// Emits a program whose earlier stages already ran.
 pub fn emit(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
-    let first = emit_once(c, native, p, st, io, res);
-    if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
-        return first;
-    }
-    LOOPS_OFF.with(|off| off.set(true));
-    let again = emit_once(c, native, p, st, io, res);
-    LOOPS_OFF.with(|off| off.set(false));
-    match again {
-        Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-                eprintln!("WAVE-LOOPS left out: the program translates without them");
-            }
-            Ok(shader)
-        }
-        Err(_) => first,
-    }
-}
-
-/// One try of [`emit`].
-fn emit_once(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -848,89 +802,8 @@ fn widen(
     }
 }
 
-/// Which programs get the branches that close or leave their loops taken by each host wave
-/// together where cross-lane code depends on the wave ([`emit_program`]):
-/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
-/// - `2`: every compute program;
-/// - `0`: none, as before.
-///
-/// From XANDERSGONE/VIctory-NVIDIA (`VICTORY_LOOPS_WAVE`).
-fn loops_wave(native: &NativeProgram) -> bool {
-    if native.stage != HwStage::Cs || LOOPS_OFF.with(std::cell::Cell::get) {
-        return false;
-    }
-    match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
-        Some("0") => false,
-        Some("2") => true,
-        _ => native.wave64 && lower::host_max_wave() == 32,
-    }
-}
-
-thread_local! {
-    /// [`emit`]'s second try: [`loops_wave`] off.
-    static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// [`emit_program_plain`]; a program that comes out depending on the host's waves is
-/// translated once more with the per-lane branches that close or leave its loops taken by
-/// each host wave together ([`structure::structure_wide_host`]), and that translation is the
-/// one given if it needs no wider waves.
-///
-/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
-/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
-/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
-/// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in the water's `CS_TransmissionVolumetrics_GenerateTiles`: dark rectangles of water
-/// beside lit objects (XANDERSGONE/VIctory-NVIDIA).
-fn emit_program(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let first = emit_program_plain(c, native, p, st, io, res);
-    let Ok((_, Some(wave))) = &first else {
-        return first;
-    };
-    if !loops_wave(native) || !st.host_wide.is_empty() {
-        return first;
-    }
-    let loops = lower::loop_branches(p, st);
-    if loops.is_empty() {
-        return first;
-    }
-    let needs = lower::take_needs();
-    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-        emit_program_plain(c, native, p, &st, io, &res)
-    });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    match again {
-        Ok((shader, Some(w))) if w <= *wave => {
-            if why {
-                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
-            }
-            lower::take_needs();
-            Ok((shader, Some(w)))
-        }
-        other => {
-            if why {
-                let what = match &other {
-                    Ok((_, w)) => format!("wave {w:?}"),
-                    Err(e) => e.to_string(),
-                };
-                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
-            }
-            lower::set_needs(needs);
-            first
-        }
-    }
-}
-
 /// The translated program, and the wave size it requires of the host.
-fn emit_program_plain(
+fn emit_program(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
