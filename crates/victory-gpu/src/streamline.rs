@@ -594,6 +594,8 @@ struct FgFunctions {
     set_options: abi::SlDlssgSetOptions,
     get_state: abi::SlDlssgGetState,
     marker: abi::SlPclSetMarker,
+    /// With `VICTORY_FPS_CAP`: Reflex's wait, at the start of each frame.
+    sleep: Option<abi::SlReflexSleep>,
 }
 
 static FG_FUNCTIONS: OnceLock<FgFunctions> = OnceLock::new();
@@ -639,21 +641,36 @@ fn framegen_made(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 set_options: std::mem::transmute::<*mut c_void, abi::SlDlssgSetOptions>(set_options),
                 get_state: std::mem::transmute::<*mut c_void, abi::SlDlssgGetState>(get_state),
                 marker: std::mem::transmute::<*mut c_void, abi::SlPclSetMarker>(marker),
+                sleep: None,
             },
             std::mem::transmute::<*mut c_void, abi::SlReflexSetOptions>(reflex),
         )
     };
+    // `VICTORY_FPS_CAP=<rendered frames a second>`: Reflex paces the title's frames at that
+    // rate (frame generation shows twice as many), even frame times instead of the
+    // fastest; unset or 0: no cap.
+    let cap = std::env::var("VICTORY_FPS_CAP").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|&f| f >= 1.0);
+    let frame_limit_us = cap.map_or(0, |fps| (1e6 / fps) as u32);
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode: abi::REFLEX_LOW_LATENCY,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
-    tracing::warn!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (frame generation needs it)");
+    tracing::warn!(code, result = abi::result_name(code), frame_limit_us, "Streamline: Reflex low latency on (frame generation needs it; VICTORY_FPS_CAP caps the rendered frames)");
+    let mut functions = functions;
+    if frame_limit_us > 0 {
+        functions.sleep = function(abi::FEATURE_REFLEX, c"slReflexSleep")
+            // SAFETY: the function of that name has the header's signature.
+            .map(|f| unsafe { std::mem::transmute::<*mut c_void, abi::SlReflexSleep>(f) });
+        if functions.sleep.is_none() {
+            tracing::warn!("VICTORY_FPS_CAP: no slReflexSleep; frames are not capped");
+        }
+    }
     let queue = proxied_queue(sl, device)?;
     let _ = FG_FUNCTIONS.set(functions);
     FG_READY.store(true, Release);
@@ -991,6 +1008,13 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
     unsafe { (functions.marker)(abi::PRESENT_END, token) };
     let mut calls = lock(&FG_CALLS);
     if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+        // `VICTORY_FPS_CAP`: Reflex holds the next frame back to its pace,
+        // before the frame begins (and the line, and the title at its next
+        // present, wait for it).
+        if let Some(sleep) = functions.sleep {
+            // SAFETY: the next frame's token.
+            unsafe { sleep(next) };
+        }
         // SAFETY: as above, for the next frame.
         unsafe { (functions.marker)(abi::SIMULATION_START, next) };
         calls.simulating = Some(frame.wrapping_add(1));
