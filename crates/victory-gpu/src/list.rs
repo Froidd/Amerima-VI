@@ -2449,3 +2449,16 @@ mod tests {
         }
     }
 }
+
+/// The colour of `src` into the top-left corner of `dst` through
+/// [`copy_texture_region`], as the title's own copy would be recorded
+/// (`VICTORY_FFX_SCALE=copy`, `crate::upscale`'s test).
+#[cfg(windows)]
+pub(crate) fn copy_corner(this: This, dst: This, src: This) {
+    // SAFETY: plain data; kind 0 with a zero footprint is subresource 0.
+    let mut to: CopyLocation = unsafe { std::mem::zeroed() };
+    let mut from = to;
+    to.resource = dst;
+    from.resource = src;
+    copy_texture_region(this, &raw const to, 0, 0, 0, &raw const from, std::ptr::null());
+}

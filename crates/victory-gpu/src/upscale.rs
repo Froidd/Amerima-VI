@@ -630,7 +630,13 @@ fn ready(list: &HostList, resource: This, state: u32, write: bool) -> Option<&'s
     if !write && crate::texture::title_written(texture) {
         crate::texture::upload(list, resource, texture);
     }
-    list.twin_use(resource, false, write);
+    // As a title dispatch's views: a written texture is noted for its copy
+    // back (`crate::texback`) and, if a depth texture, its colour twin is
+    // what is written.
+    if write {
+        list.texture_written(resource);
+    }
+    list.twin_use(resource, write, write);
     if write {
         crate::texture::card_writes(list, resource, texture, None);
         crate::texture::host_written(resource);
@@ -653,10 +659,18 @@ fn record(d: &DispatchUpscale) -> bool {
         Ok("0") => None,
         Ok("fill") => Some(1),
         Ok("bright") => Some(2),
+        Ok("copy") => Some(3),
         _ => Some(0),
     }) else {
         return true;
     };
+    // `copy`: the title's own copy method, the colour into the output's
+    // top-left corner, unscaled: whether the output reaches the screen when
+    // the emulator's own bookkeeping writes it.
+    if mode == 3 {
+        crate::list::copy_corner(d.list, d.output.resource, d.color.resource);
+        return true;
+    }
     let warn = |why: &str| {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
