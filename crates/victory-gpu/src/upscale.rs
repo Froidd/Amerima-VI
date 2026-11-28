@@ -513,9 +513,9 @@ fn log_dispatch(d: &DispatchUpscale, made: Option<&Context>) {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=9, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Set : register(b0) {
-    uint2 render; uint2 out_size; float2 texels; float2 jitter;
+    uint2 render; uint2 out_size; float2 texels; float2 jitter; uint mode;
 };
 Texture2D<float4> color : register(t0);
 RWTexture2D<float4> output : register(u0);
@@ -529,7 +529,12 @@ void scale(uint3 at : SV_DispatchThreadID) {
     // texture's coordinates (the render size may be a part of it).
     float2 p = (float2(at.xy) + 0.5) * float2(render) / float2(out_size);
     float2 uv = min(p, float2(render) - 0.5) / texels;
-    output[at.xy] = color.SampleLevel(linear_clamp, uv, 0);
+    float4 c = color.SampleLevel(linear_clamp, uv, 0);
+    // `VICTORY_FFX_SCALE=fill`: magenta, to see whether the output is what
+    // reaches the screen; `=bright`: the colour times 16, to see a dark input.
+    if (mode == 1) c = float4(1, 0, 1, 1);
+    if (mode == 2) c = float4(c.rgb * 16.0, 1);
+    output[at.xy] = c;
 }
 "#;
 
@@ -642,10 +647,16 @@ fn record(d: &DispatchUpscale) -> bool {
     let title_list = d.list;
     // `VICTORY_FFX_SCALE=0`: nothing recorded (the title's FidelityFX path
     // alone, to tell its faults from ours).
-    static SCALE: OnceLock<bool> = OnceLock::new();
-    if !*SCALE.get_or_init(|| std::env::var_os("VICTORY_FFX_SCALE").is_none_or(|v| v != "0")) {
+    // `fill` and `bright`: test pictures (see the shader).
+    static SCALE: OnceLock<Option<u32>> = OnceLock::new();
+    let Some(mode) = *SCALE.get_or_init(|| match std::env::var("VICTORY_FFX_SCALE").as_deref() {
+        Ok("0") => None,
+        Ok("fill") => Some(1),
+        Ok("bright") => Some(2),
+        _ => Some(0),
+    }) else {
         return true;
-    }
+    };
     let warn = |why: &str| {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -732,7 +743,7 @@ fn record(d: &DispatchUpscale) -> bool {
             gpu.ptr += 2 * slot * pass.step;
             gpu
         };
-        let words: [u32; 8] = [
+        let words: [u32; 9] = [
             render[0],
             render[1],
             out[0],
@@ -741,6 +752,7 @@ fn record(d: &DispatchUpscale) -> bool {
             (cd.Height as f32).to_bits(),
             d.jitter.x.to_bits(),
             d.jitter.y.to_bits(),
+            mode,
         ];
         list.keep(&pass.views);
         let l = &list.list;
@@ -749,7 +761,7 @@ fn record(d: &DispatchUpscale) -> bool {
             l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
             l.SetComputeRootSignature(&pass.root);
             l.SetPipelineState(&pass.pipeline);
-            l.SetComputeRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 9, words.as_ptr().cast(), 0);
             l.SetComputeRootDescriptorTable(1, table);
             l.Dispatch(out[0].div_ceil(8), out[1].div_ceil(8), 1);
         }
