@@ -1028,17 +1028,6 @@ pub(crate) fn caption_shown() -> Option<u64> {
     FG_READY.load(Acquire).then(|| CAPTION_SHOWN.swap(0, Relaxed))
 }
 
-/// For the window's caption: the DLSS mode and render size the last
-/// upscaling took, as `DLSS Ultra Performance 640x360`.
-pub(crate) fn caption_mode() -> Option<String> {
-    if !ready() {
-        return None;
-    }
-    let guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    let (mode, render, _) = guard.as_ref()?.last?;
-    Some(format!("DLSS {} {}x{}", plan::sl_mode_name(mode), render[0], render[1]))
-}
-
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {

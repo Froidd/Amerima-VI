@@ -9279,12 +9279,10 @@ impl Meter {
             }
         }
         // The caption: frames rendered and frames on screen (frame
-        // generation's included), the frame time, the draws and the DLSS
-        // mode and render size.
+        // generation's included).
         let shown = crate::streamline::caption_shown().map_or(fps, |n| n as f64 / elapsed.as_secs_f64());
-        let mode = crate::streamline::caption_mode().map(|m| format!(" | {m}")).unwrap_or_default();
         let text = format!(
-            "AMERIMA-VI | Real {fps:.0} FPS | Shown {shown:.0} FPS | {ms:.1} ms/frame | {draws:.0} draws/frame{mode}"
+            "AMERIMA-VI | Real {fps:.0} FPS | Shown {shown:.0} FPS"
         );
         let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
