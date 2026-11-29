@@ -117,11 +117,83 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(imported) = imported(container) {
+        return Ok(imported);
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
+}
+
+/// A translation made by another translator, for a program this one cannot
+/// give the host (`VICTORY_SHADER_IMPORT=<folder>`: `<folder>\<hash>.vsh`,
+/// the 16-digit hash a run's log names the shader by, in the cache entry's
+/// encoding). The water's TransmissionVolumetrics_Tiled programs
+/// (5dc3b25986622949, 6f225b641c5b0708) are wave64 programs with no 32-lane
+/// form here, so their draws were dropped and the water had none of that
+/// light; fxceless/victory-fork's paired wave64 form (#1397, #1419) runs one
+/// console wave as one host wave. As in Ace's private build: that fork
+/// translates just those programs (`victory translate --warm`, with an
+/// export hook), and its translation is served here for those hashes only
+/// while its bindings (user data, samplers, static samplers, root views,
+/// indexed views) are exactly what this translator gives the same program.
+/// Anything else is refused, said in the log, and the shader translated as
+/// before. Its code (the heap index clamp, the wave form) is taken as it is:
+/// the other translator must run with this host's facts (32-lane waves,
+/// the view limit this run's log names).
+fn imported(container: &[u8]) -> Option<HostShader> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let dir = DIR
+        .get_or_init(|| {
+            std::env::var_os("VICTORY_SHADER_IMPORT")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .as_ref()?;
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let path = dir.join(format!("{hash}.vsh"));
+    let bytes = std::fs::read(&path).ok()?;
+    // The other fork's entries end with its `half_views` (a count, then
+    // pairs), which this tree does not have: taken only when there are none.
+    let theirs = decode(&bytes).or_else(|| {
+        let tail = bytes.len().checked_sub(4)?;
+        (bytes[tail..] == [0; 4]).then(|| decode(&bytes[..tail])).flatten()
+    });
+    let Some(theirs) = theirs else {
+        tracing::warn!(hash = %hash, path = %path.display(), "imported shader refused: not readable here (another layout, or half views this tree has not)");
+        return None;
+    };
+    let ours = match victory_shader::emit::translate_any_wave(container) {
+        Ok(ours) => ours,
+        Err(e) => {
+            tracing::warn!(hash = %hash, error = %e, "imported shader refused: this translator does not get far enough to check its bindings");
+            return None;
+        }
+    };
+    if bindings(&ours) != bindings(&theirs) {
+        tracing::warn!(
+            hash = %hash,
+            ours_user_data = ours.user_data.len(),
+            theirs_user_data = theirs.user_data.len(),
+            ours_samplers = ours.samplers.len(),
+            theirs_samplers = theirs.samplers.len(),
+            "imported shader refused: its bindings differ from this translator's"
+        );
+        return None;
+    }
+    tracing::warn!(hash = %hash, path = %path.display(), dxil_bytes = theirs.dxil.len(), "imported shader used (VICTORY_SHADER_IMPORT): its bindings are this translator's");
+    Some(theirs)
+}
+
+/// Everything of a translation but its code: what the host binds for it.
+fn bindings(s: &HostShader) -> Vec<u8> {
+    let e = encode(s);
+    // MAGIC, stage, code length, code, then the rest.
+    let mut out = e[4..8].to_vec();
+    out.extend_from_slice(&e[12 + s.dxil.len()..]);
+    out
 }
 
 /// The cache entry's converter: the build and the container in, the

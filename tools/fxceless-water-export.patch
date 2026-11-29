@@ -1,0 +1,36 @@
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -231,6 +231,7 @@
+             .get_or_convert(&converter, &input)
+             .map_err(|e| format!("{e:#}"))?;
+         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
++            export(container, &shader);
+             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+                 (&MISSES, "translated and cached")
+             } else {
+@@ -247,6 +248,25 @@
+     (converter.translate)(container)
+ }
+ 
++/// `VICTORY_SHADER_EXPORT=<folder>` (AMERIMA-VI's water import): every translation
++/// this cache gives is also written there as `<hash>.vsh` (the 16-digit hash a
++/// run's log names the shader by), in the cache entry's encoding.
++fn export(container: &[u8], shader: &HostShader) {
++    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
++    let Some(dir) = DIR
++        .get_or_init(|| std::env::var_os("VICTORY_SHADER_EXPORT").filter(|v| !v.is_empty()).map(PathBuf::from))
++        .as_ref()
++    else {
++        return;
++    };
++    let hash = blake3::hash(container).to_hex()[..16].to_owned();
++    let _ = std::fs::create_dir_all(dir);
++    match std::fs::write(dir.join(format!("{hash}.vsh")), encode(shader)) {
++        Ok(()) => println!("exported     {hash}.vsh ({} bytes of code, {} half views)", shader.dxil.len(), shader.half_views.len()),
++        Err(e) => eprintln!("export of {hash} failed: {e}"),
++    }
++}
++
+ const MAGIC: &[u8; 4] = b"VSH1";
+ const STAGES: [HwStage; 8] = [
+     HwStage::Ls,

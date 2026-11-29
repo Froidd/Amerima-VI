@@ -399,6 +399,29 @@ pub struct UserData {
     pub dword: u32,
 }
 
+thread_local! {
+    /// [`translate_any_wave`]: a program that needs wider waves than the host's is
+    /// given all the same.
+    static ANY_WAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`translate`], also of a program that needs wider waves than the host has:
+/// its bindings (user data, samplers, root views, indexed views) are what an
+/// imported translation of it is checked against (`victory_gpu`'s
+/// `VICTORY_SHADER_IMPORT`). Its code is not for the host to run.
+pub fn translate_any_wave(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // Off again however the translation ends (a panic included).
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ANY_WAVE.with(|w| w.set(false));
+        }
+    }
+    ANY_WAVE.with(|w| w.set(true));
+    let _reset = Reset;
+    translate(container)
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 ///
@@ -673,7 +696,7 @@ pub fn emit(
         other => other,
     };
     let supported = |(shader, wave): (HostShader, Option<u32>)| {
-        if wave == Some(64) && lower::host_max_wave() == 32 {
+        if wave == Some(64) && lower::host_max_wave() == 32 && !ANY_WAVE.with(std::cell::Cell::get) {
             Err(ShaderError::Unsupported {
                 offset: 0,
                 what: "no wave32 lowering for this wave64 program",
