@@ -87,11 +87,6 @@ rem Series S, 22.7 -> 26.1 fps and 63 -> 17.7 MB a frame fetched there (RTX 4070
 if not defined VICTORY_LAND_NOT set "VICTORY_LAND_NOT=1412200,2d00000,5265c0,1cc000,3200000,c00000,2a3000"
 rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
-rem The water's two light programs translated by fxceless's fork (tools\water-shaders.md), used where their bindings match ours.
-if not defined VICTORY_SHADER_IMPORT if exist "%~dp0water-shaders\*.vsh" set "VICTORY_SHADER_IMPORT=%~dp0water-shaders"
-rem The water's tile lists (GenerateTiles 1aa247ed3653b616, wave64): a loop closed by a plain jump takes the
-rem iteration limit at its own exits, so every lane passes the wave-wide count after it (demoz53 ec51e9045).
-if not defined VICTORY_LOOP_EXITS set "VICTORY_LOOP_EXITS=1"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
 if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
 if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"

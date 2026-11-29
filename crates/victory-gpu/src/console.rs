@@ -39,8 +39,6 @@ static SERIES_S: AtomicBool = AtomicBool::new(false);
 /// Set before the title starts.
 pub fn set(console: Console) {
     SERIES_S.store(console == Console::SeriesS, Ordering::Relaxed);
-    // Its pipe and bank layout, for the XOR tiling modes' addressing.
-    victory_formats::texture::set_series_s_tiling(console == Console::SeriesS);
 }
 
 pub fn current() -> Console {
