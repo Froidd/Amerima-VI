@@ -6453,13 +6453,19 @@ impl HostList {
             let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             // SAFETY: our list and its allocator; the list is not executing
             // (it was being recorded).
-            let emptied = !fatal
-                && dropped <= 64
-                && unsafe { self.list.Reset(&self.allocator, None).and_then(|()| self.list.Close()) }.is_ok();
-            if !emptied {
+            let emptied: Result<(), String> = if fatal {
+                Err("VICTORY_LIST_CLOSE_FATAL=1".into())
+            } else if dropped > 64 {
+                Err(format!("{dropped} lists dropped"))
+            } else {
+                unsafe { self.list.Reset(&self.allocator, None) }
+                    .map_err(|r| format!("its Reset failed ({r})"))
+                    .and_then(|()| unsafe { self.list.Close() }.map_err(|c| format!("the empty list did not close ({c})")))
+            };
+            if let Err(why) = emptied {
                 fail(format_args!(
                     "a host command list did not close ({e}): a command recorded into it was invalid \
-                     (not emptied: {dropped} dropped, VICTORY_LIST_CLOSE_FATAL={fatal})"
+                     (not emptied: {why})"
                 ));
             }
             tracing::error!(
