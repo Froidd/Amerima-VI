@@ -5796,3 +5796,199 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+// --- GPU-read-only title memory (`VICTORY_GPU_RO_SKIP`) --------------------
+// From trustno1-coder/VIctory-NVIDIA (docs/findings.md, "Clipping GPU-read-only
+// sub-ranges from shader UAV writes", 2026-11-28; RTX 3080, DLSS Performance:
+// median 20.8 -> 24.15 fps). The title splits one placeholder into
+// sub-ranges of different GPU page protection and places one buffer, with one
+// raw UAV, across them: its 174 MiB heap is a 27 MiB CPU-written constant
+// ring (PAGE_GRAPHICS_EXECUTE_READ) and 147 MiB the GPU writes. The UAV over
+// all of it declared the ring shader-writable, so every CPU fill of the ring
+// waited for flights or went to `card_steps` (4,000-7,500 fills a frame).
+// Shaders cannot store to such pages on the console: what a UAV declares is
+// clipped of them. Copy destinations (`Shadow::gpu_writes`) are not.
+
+/// Title memory with read-only GPU page protection, as sorted, merged,
+/// disjoint `[start, end)` intervals.
+static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The lowest start and highest end in [`GPU_READONLY`] (0, 0 when empty): a
+/// lock-free fast path for the shaders' write declarations.
+static GPU_READONLY_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
+    let (lo, hi) = match (all.first(), all.last()) {
+        (Some(&(first, _)), Some(&(_, last))) => (first, last),
+        _ => (0, 0),
+    };
+    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Relaxed);
+    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
+}
+
+/// Whether shader UAV write declarations leave out GPU-read-only memory
+/// (`VICTORY_GPU_RO_SKIP=0`: not). On by default.
+pub(crate) fn gpu_ro_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_RO_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// Bytes of shader UAV write declarations left out as GPU-read-only, since
+/// the last frame line.
+pub(crate) static GPU_RO_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Notes `[at, at + len)` as GPU-read-only title memory.
+pub fn title_memory_gpu_readonly(at: usize, len: usize) {
+    let start = at as u64;
+    let Some(end) = start.checked_add(len as u64).filter(|_| len != 0) else {
+        return;
+    };
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut merged = Vec::with_capacity(all.len() + 1);
+    let mut inserted = false;
+    let (mut cur_s, mut cur_e) = (start, end);
+    for &(a, b) in all.iter() {
+        if b < cur_s {
+            merged.push((a, b));
+        } else if a > cur_e {
+            if !inserted {
+                merged.push((cur_s, cur_e));
+                inserted = true;
+            }
+            merged.push((a, b));
+        } else {
+            cur_s = cur_s.min(a);
+            cur_e = cur_e.max(b);
+        }
+    }
+    if !inserted {
+        merged.push((cur_s, cur_e));
+    }
+    *all = merged;
+    update_gpu_ro_bounds(&all);
+    let regions = all.len();
+    drop(all);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len = format_args!("{len:#x}"),
+            regions,
+            "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={})",
+            u8::from(gpu_ro_skip())
+        );
+    }
+}
+
+/// Takes `[at, at + len)` out of the GPU-read-only memory (splitting an
+/// interval that holds it).
+pub fn title_memory_gpu_writable(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(all.len() + 1);
+    for &(a, b) in all.iter() {
+        if b <= start || a >= end {
+            next.push((a, b));
+        } else {
+            if a < start {
+                next.push((a, start));
+            }
+            if b > end {
+                next.push((end, b));
+            }
+        }
+    }
+    *all = next;
+    update_gpu_ro_bounds(&all);
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: the allocation that starts
+/// at `at`): the GPU-read-only memory in it is forgotten.
+pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
+    let start = at as u64;
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
+        return;
+    }
+    if len != 0 {
+        title_memory_gpu_writable(at, len);
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.len();
+    all.retain(|&(a, _)| a != start);
+    if all.len() != before {
+        update_gpu_ro_bounds(&all);
+    }
+}
+
+/// `[start, start + len)` without its GPU-read-only parts: `None` when no part
+/// is (the common case, no allocation), else what is left.
+fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let end = start.saturating_add(len);
+    if len == 0 || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return None;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = all.partition_point(|&(_, b)| b <= start);
+    if all.get(i).is_none_or(|&(a, _)| a >= end) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = start;
+    while let Some(&(a, b)) = all.get(i) {
+        if a >= end {
+            break;
+        }
+        if a > cursor {
+            out.push((cursor, a));
+        }
+        cursor = cursor.max(b.min(end));
+        if cursor >= end {
+            break;
+        }
+        i += 1;
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    Some(out)
+}
+
+impl Shadow {
+    /// Shaders of `list` may write `[address, address + len)` through an
+    /// unordered access view: [`Shadow::gpu_writes`] of it without the parts
+    /// whose title page protection forbids GPU writes ([`gpu_ro_skip`]).
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let len = len.min(self.left(address));
+        if gpu_ro_skip()
+            && let Some(ranges) = writable_subranges(address, len)
+        {
+            let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+            GPU_RO_LEFT.fetch_add(len - kept, Ordering::Relaxed);
+            for (a, b) in ranges {
+                self.gpu_writes(list, a, b - a);
+            }
+            return;
+        }
+        self.gpu_writes(list, address, len);
+    }
+}
+
+/// For the frame lines: MB a frame of shader write declarations left out as
+/// GPU-read-only.
+pub(crate) fn gpu_ro_line(frames: f64) {
+    let left = GPU_RO_LEFT.swap(0, Ordering::Relaxed);
+    if left > 0 {
+        tracing::info!(
+            "shader writes left out as GPU-read-only title memory (VICTORY_GPU_RO_SKIP): {:.1} MB a frame",
+            left as f64 / 1e6 / frames.max(1.0)
+        );
+    }
+}

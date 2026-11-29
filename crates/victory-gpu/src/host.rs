@@ -9105,6 +9105,7 @@ impl Meter {
         crate::draw::bind_same_line(frames);
         crate::draw::table_once_line(frames);
         crate::draw::bind_line(frames);
+        crate::shadow::gpu_ro_line(frames);
         crate::streamline::line(frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
