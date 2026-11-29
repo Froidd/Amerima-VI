@@ -1,6 +1,11 @@
 # Packs the newest safe build (the safe-build branch) of AMERIMA-VI into a zip to send to someone.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\pack-safe-build.ps1
+#   powershell -ExecutionPolicy Bypass -File tools\pack-safe-build.ps1 -Branch nvidia-lowmem
+#
+# -Branch: which branch of origin to pack (safe-build unless given). Another
+# branch than safe-build is built in ..\Amerima-VI-pack and zipped as
+# AMERIMA-VI-<branch>.zip, so the safe folder and zip are left as they are.
 #
 # Builds the `safe-build` branch in a folder of its own beside this checkout
 # (..\Amerima-VI-safe, a git worktree; this checkout is not touched), then
@@ -10,12 +15,15 @@
 # The folder layout is the one Play-VIctory.cmd expects. No game files and
 # no NVIDIA files go in: the receiver gets Streamline with "Get DLSS files".
 
+param([string]$Branch = 'safe-build')
+
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Tag = 'origin/safe-build'
-$Tree = Join-Path (Split-Path -Parent $Here) 'Amerima-VI-safe'
-$Stage = Join-Path $env:TEMP 'AMERIMA-VI-safe-build'
-$Zip = Join-Path $Here 'AMERIMA-VI-safe-build.zip'
+$Tag = "origin/$Branch"
+$Safe = $Branch -eq 'safe-build'
+$Tree = Join-Path (Split-Path -Parent $Here) $(if ($Safe) { 'Amerima-VI-safe' } else { 'Amerima-VI-pack' })
+$Stage = Join-Path $env:TEMP "AMERIMA-VI-$Branch"
+$Zip = Join-Path $Here "AMERIMA-VI-$Branch.zip"
 
 Push-Location $Here
 try {
@@ -67,7 +75,7 @@ if (Test-Path (Join-Path $Here 'sdl3\SDL3.dll')) {
     Copy-Item -Recurse (Join-Path $Here 'sdl3') (Join-Path $Stage 'sdl3')
 }
 @"
-AMERIMA-VI safe-build ($commit)
+AMERIMA-VI $Branch ($commit)
 
 Source code (GPL-3.0): https://github.com/froidd/Amerima-VI/tree/$commit
 

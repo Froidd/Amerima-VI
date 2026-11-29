@@ -78,5 +78,5 @@ Thumbs.db
 .DS_Store
 nvidia-sdk/
 logs/
-AMERIMA-VI-safe-build.zip
+AMERIMA-VI-*.zip
 sdl3/
