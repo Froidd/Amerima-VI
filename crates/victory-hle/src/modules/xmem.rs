@@ -1333,6 +1333,20 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     ok
 }
 
+/// Whether [`change`] leaves a page that already shows what it is asked to
+/// (`VICTORY_REMAP_SAME=0`: remapped all the same, as before).
+fn remap_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REMAP_SAME").is_none_or(|v| v != "0");
+        tracing::info!(on, "XMem: pages that already show what they are asked to are not remapped (VICTORY_REMAP_SAME)");
+        on
+    })
+}
+
+/// Pages [`change`] left as they were since the start (for the log).
+pub(crate) static REMAPS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
 
@@ -1473,6 +1487,39 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // A page asked to show what it shows already (the same page of the same
+    // section, as a view of its own or inside a larger one) is left as it
+    // is: no unmapping, no mapping, and nothing told to the layer, which
+    // let go of its copies of that memory and made them again (after
+    // trustno1-coder/VIctory-NVIDIA #1598, VICTORY_REMAP_SAME). Run fneMPE
+    // (2026-11-29, a timeline of three frames): 210 ms of one frame in the
+    // title's CopyPageMappings. `VICTORY_REMAP_SAME=0`: every page remapped,
+    // as before.
+    if remap_same() {
+        let before = ops.len();
+        ops.retain(|op| {
+            let Some(want) = &op.slice else { return true };
+            let there = physical
+                .views
+                .range(..=op.at)
+                .next_back()
+                .filter(|(base, view)| op.at < **base + view.0);
+            !there.is_some_and(|(base, (_, shows))| {
+                Arc::ptr_eq(&shows.section, &want.section) && shows.index + (op.at - *base) / PAGE == want.index
+            })
+        });
+        let skipped = before - ops.len();
+        if skipped > 0 {
+            let skipped = skipped as u64;
+            let total = REMAPS_SKIPPED.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed) + skipped;
+            if total / 10_000 != (total - skipped) / 10_000 {
+                tracing::info!(so_far = total, "XMem: pages already showing what they were asked to, not remapped (VICTORY_REMAP_SAME)");
+            }
+        }
+        if ops.is_empty() {
+            return true;
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
