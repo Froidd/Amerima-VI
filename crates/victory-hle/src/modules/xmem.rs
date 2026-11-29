@@ -1237,6 +1237,29 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    // `VICTORY_REMAP_SAME` (see [`change`]): the pages that already show the
+    // page asked for are left as they are; the others are remapped one by
+    // one. Run s3vQCt (2026-11-29): the title's page mappings came this way
+    // (one range at a time while the mapping threads are not busy), so
+    // `change`'s check never ran.
+    if from != 0 && remap_same() && to % PAGE == 0 && from % PAGE == 0 && len % PAGE == 0 {
+        let mut skipped = 0u64;
+        for k in (0..len).step_by(PAGE) {
+            let Some(slice) = physical.slice_at(from + k) else {
+                return false;
+            };
+            if shows_already(&physical, to + k, &slice) {
+                skipped += 1;
+                continue;
+            }
+            unmap(&mut physical, to + k, PAGE);
+            if !map(&mut physical, to + k, PAGE, slice) {
+                return false;
+            }
+        }
+        note_skipped(skipped);
+        return true;
+    }
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1251,6 +1274,31 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
     }
     true
+}
+
+/// Whether the page at `at` already shows `want` (the same page of the same
+/// section), as a view of its own or inside a larger one.
+fn shows_already(physical: &Physical, at: usize, want: &Slice) -> bool {
+    physical
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| at < **base + view.0)
+        .is_some_and(|(base, (_, shows))| {
+            Arc::ptr_eq(&shows.section, &want.section) && shows.index + (at - *base) / PAGE == want.index
+        })
+}
+
+/// Counts pages left as they were (`VICTORY_REMAP_SAME`), with a log line
+/// every 10,000.
+fn note_skipped(skipped: u64) {
+    if skipped == 0 {
+        return;
+    }
+    let total = REMAPS_SKIPPED.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed) + skipped;
+    if total / 10_000 != (total - skipped) / 10_000 {
+        tracing::info!(so_far = total, "XMem: pages already showing what they were asked to, not remapped (VICTORY_REMAP_SAME)");
+    }
 }
 
 /// [`map_alias`] of many ranges, in order.
@@ -1497,25 +1545,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     // as before.
     if remap_same() {
         let before = ops.len();
-        ops.retain(|op| {
-            let Some(want) = &op.slice else { return true };
-            let there = physical
-                .views
-                .range(..=op.at)
-                .next_back()
-                .filter(|(base, view)| op.at < **base + view.0);
-            !there.is_some_and(|(base, (_, shows))| {
-                Arc::ptr_eq(&shows.section, &want.section) && shows.index + (op.at - *base) / PAGE == want.index
-            })
-        });
-        let skipped = before - ops.len();
-        if skipped > 0 {
-            let skipped = skipped as u64;
-            let total = REMAPS_SKIPPED.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed) + skipped;
-            if total / 10_000 != (total - skipped) / 10_000 {
-                tracing::info!(so_far = total, "XMem: pages already showing what they were asked to, not remapped (VICTORY_REMAP_SAME)");
-            }
-        }
+        ops.retain(|op| op.slice.as_ref().is_none_or(|want| !shows_already(&*physical, op.at, want)));
+        note_skipped((before - ops.len()) as u64);
         if ops.is_empty() {
             return true;
         }

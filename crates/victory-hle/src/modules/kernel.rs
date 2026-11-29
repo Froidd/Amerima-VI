@@ -476,7 +476,10 @@ fn title_affinity() -> TitleAffinity {
                 let hybrid = fast_first().is_some() && hybrid();
                 #[cfg(not(windows))]
                 let hybrid = false;
-                if hybrid { TitleAffinity::Fast } else { TitleAffinity::Free }
+                // Run s3vQCt (2026-11-29, i5-12400): `free` gave no gain (the
+                // card idle while the title had not submitted 45 -> 53 ms a
+                // frame): as before there; `VICTORY_TITLE_AFFINITY=free` to try it.
+                if hybrid { TitleAffinity::Fast } else { TitleAffinity::Keep }
             }
         }
     });
