@@ -284,9 +284,13 @@ impl Own {
                 state = Some(write);
             }
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            // Whenever it is left in a copy or write state: one only looked at
+            // (`upcheck`, in `COPY_DEST`, no runs of its own) was read by the
+            // hash pass from there with no barrier, the debug layer said
+            // (359,080 times in a 37-minute run, 2026-11-29): the hash could
+            // be made of bytes the copy had not written yet.
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }

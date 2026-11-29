@@ -4454,7 +4454,9 @@ impl Host {
                         crate::landnot::title_sent(shadow.span(), ranges);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        // (Also one only looked at, `upcheck`, left in `COPY_DEST`.)
+                        let looked = looks.as_ref().is_some_and(|l| l.hold(shadow));
+                        if own.is_none() && before.is_some() && (!ranges.is_empty() || looked) {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);

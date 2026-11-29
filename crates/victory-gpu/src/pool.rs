@@ -600,10 +600,19 @@ pub(crate) unsafe fn texture(
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    // Not asked when it cannot be: half a byte a texel is the least any
+    // format takes (BC1, BC4), so a top level of more than 131,072 texels
+    // is past 64 KiB whatever the format. Asked anyway, the host refused
+    // 175,053 times in a 37-minute run (debug layer, 2026-11-29), each a
+    // query wasted before the one that counts.
+    let texels = d.Width.saturating_mul(u64::from(d.Height)).saturating_mul(
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { u64::from(d.DepthOrArraySize) } else { 1 },
+    );
+    let small = texels <= 131_072;
+    d.Alignment = if small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if small && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
