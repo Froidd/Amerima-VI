@@ -4184,34 +4184,14 @@ impl State {
                         .entry(k)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled, listed.held);
+                    let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        // Finer (`VICTORY_LISTED_ONCE`): a texture read at an
-                        // earlier draw of the list is still ready while that
-                        // texture kept its number in the list, whatever other
-                        // textures changed (the epoch moves at nearly every draw).
-                        let copies = crate::resource::COPIES_REPLACED.load(Ordering::Relaxed);
-                        let held = kind == ResourceType::Srv
-                            && listed.texture
-                            && listed_once()
-                            && listed.held.is_some_and(|(r, g, other, c, t)| {
-                                t == tested.0
-                                    && c == copies
-                                    && other == list.other_generation()
-                                    && list.resources_unchanged(&[(r, g)])
-                            });
-                        if held {
-                            LISTED_ONCE[0].fetch_add(1, Ordering::Relaxed);
-                        }
-                        if held || (kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0) {
+                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            if kind == ResourceType::Srv && listed.texture {
-                                LISTED_ONCE[1].fetch_add(1, Ordering::Relaxed);
-                            }
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
@@ -4219,15 +4199,6 @@ impl State {
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
                                 listed.ready = (list.epoch(), tested.0, depth);
-                                listed.held = None;
-                                if listed.texture
-                                    && listed_once()
-                                    && let Some(r) = texture_shown(&view)
-                                {
-                                    let mut gens = Vec::with_capacity(1);
-                                    list.resource_generations(&[r], &mut gens);
-                                    listed.held = Some((r, gens[0], list.other_generation(), copies, tested.0));
-                                }
                             }
                         }
                     }
@@ -4241,7 +4212,7 @@ impl State {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
-                    if was != (listed.ready, listed.tabled, listed.held) {
+                    if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
                     continue;
@@ -4988,31 +4959,6 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
-/// Whether a texture view a fresh table holds, read at an earlier draw of the
-/// list, is taken as ready while that texture kept its number in the list
-/// (`crate::host::HostList::changed_resource`), the list's number for other
-/// changes stays and no host copy was let go or made anew; not only while the
-/// list's epoch stays, which nearly every draw moves. `VICTORY_LISTED_ONCE=0`:
-/// by the epoch alone, as before. Run 85jS4P (2026-11-29): 10,200 fresh tables
-/// made a frame, 8.5 slots and 12.7 us each.
-fn listed_once() -> bool {
-    crate::toggled!("VICTORY_LISTED_ONCE")
-}
-
-/// Since the last frame line: texture views of fresh tables found ready by
-/// [`listed_once`], and those made ready again.
-static LISTED_ONCE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The title texture a view shows, if it is one a list keeps numbers for (not
-/// an aliased one).
-fn texture_shown(view: &View) -> Option<usize> {
-    let placed = crate::descriptor::host::placed_texture(view);
-    match placed.as_ref().unwrap_or(view) {
-        View::Shader(r, _) if crate::resource::alias_of(*r as This).is_none() => Some(*r),
-        _ => None,
-    }
-}
-
 /// Whether ordinary tables are brought up to date once while what they
 /// show stays as it was ([`State::ordinary_tables`]; `VICTORY_TABLE_ONCE=0`:
 /// for every draw, as before). From Draesia/victory-drae ddea39c; its
@@ -5112,13 +5058,6 @@ pub(crate) fn table_once_line(frames: f64) {
         tracing::info!(
             "descriptor tables per frame (VICTORY_TABLE_ONCE): {skipped:.0} stages found as a draw of the list left them and skipped, {done:.0} brought up to date ({:.0} % skipped)",
             100.0 * skipped / (skipped + done)
-        );
-    }
-    let [kept, redone] = LISTED_ONCE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
-    if kept + redone > 0.0 {
-        tracing::info!(
-            "texture views of fresh tables per frame (VICTORY_LISTED_ONCE): {kept:.0} found ready since an earlier draw of the list, {redone:.0} made ready ({:.0} % found)",
-            100.0 * kept / (kept + redone)
         );
     }
 }

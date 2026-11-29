@@ -3033,7 +3033,6 @@ impl HostHeap {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ready: (0, 0, false),
-                    held: None,
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
@@ -6147,12 +6146,6 @@ pub(crate) struct Listed {
     /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
     /// this depth target tested: up to date; and whether it is that target's.
     pub(crate) ready: (u64, usize, bool),
-    /// Finer, for a texture (`VICTORY_LISTED_ONCE`): read with this depth target
-    /// tested while title resource `.0` had number `.1` in the list
-    /// ([`crate::host::HostList::changed_resource`]), the list's number for
-    /// other changes was `.2` and `crate::resource::COPIES_REPLACED` was `.3`;
-    /// up to date while all four hold.
-    pub(crate) held: Option<(usize, u64, u64, u64, usize)>,
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
 }

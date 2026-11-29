@@ -536,46 +536,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    if !retire_batch() {
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
-        return;
-    }
-    // Run Oi40CW (2026-11-29): every slot of the 9,000 fresh tables a frame
-    // retired what it showed before, ~75,000 times a frame from five
-    // translating threads, each under this one lock. A thread keeps its own
-    // and hands them over 64 at a time: one is let go later than it could be,
-    // never sooner (`started` is taken now).
-    RETIRE_BATCH.with(|batch| {
-        let mut batch = batch.borrow_mut();
-        batch.0.push((started, Retired::Resource(object)));
-        if batch.0.len() >= 64 {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(batch.0.drain(..));
-        }
-    });
-}
-
-/// Whether [`retire_resource`] hands retired resources over in batches of a
-/// thread (`VICTORY_RETIRE_BATCH=0`: one at a time, as before).
-fn retire_batch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RETIRE_BATCH").is_none_or(|v| v != "0"))
-}
-
-/// A thread's retired resources not handed over yet ([`retire_resource`]).
-/// Handed over, not dropped, when the thread ends: a submission may still
-/// read them.
-struct RetireBatch(Vec<(u64, Retired)>);
-
-impl Drop for RetireBatch {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.drain(..));
-        }
-    }
-}
-
-thread_local! {
-    static RETIRE_BATCH: std::cell::RefCell<RetireBatch> = const { std::cell::RefCell::new(RetireBatch(Vec::new())) };
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
