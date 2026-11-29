@@ -30,6 +30,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | Setting | What it does |
 |---|---|
 | Profile | **Fast**: no ray-traced light, more frames. **Full**: ray-traced light, slower. Both are tuned for 8 GB cards. |
+| Console | Which Xbox the game is told it runs on: it picks its graphics settings from that. **Series S**: the cheapest settings, the fastest (recommended). **Series X**: finer shadows and more detail, much slower; the game then upscales by itself, so DLSS and frame generation are off. |
 | Upscaling | DLSS draws the picture smaller and NVIDIA's model brings it up to 1080p. **Performance** is the recommended one. **Ultra Performance** is faster but blurry and can smear characters. |
 | DLSS model | The DLSS preset. Default lets the driver choose. |
 | Frame generation | Shows generated frames between the real ones: smoother motion, the same input delay. **2x** on RTX 40 and 50, **3x and 4x** on RTX 50 only. Needs DLSS on and Windows' *Hardware-accelerated GPU scheduling* on (Settings > Display > Graphics). |

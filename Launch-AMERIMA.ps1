@@ -40,6 +40,7 @@ $Gpu = Get-Gpu
 $Defaults = [ordered]@{
     GameDir    = ''
     Profile    = 'rtx4060-fast'
+    Console    = 'series-s'
     Upscaler   = 'performance'
     Preset     = 'default'
     FrameGen   = 0
@@ -77,7 +78,7 @@ $form.Text = 'AMERIMA-VI Launcher'
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
-$form.ClientSize = New-Object System.Drawing.Size(560, 520)
+$form.ClientSize = New-Object System.Drawing.Size(560, 556)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
 $y = 12
@@ -140,6 +141,16 @@ $Profiles = @(
 [void](Add-Label 'Profile' $y $false)
 $profileBox = Add-Combo $y $Profiles 366
 Select-Value $profileBox $Profiles $Settings.Profile
+$y += 34
+
+# Console: the game picks its graphics settings by the Xbox it is told it runs on.
+$Consoles = @(
+    @('series-s', 'Series S (faster, recommended)'),
+    @('series-x', 'Series X (better shadows and detail, much slower, no DLSS)')
+)
+[void](Add-Label 'Console' $y $false)
+$consoleBox = Add-Combo $y $Consoles 366
+Select-Value $consoleBox $Consoles $Settings.Console
 $y += 34
 
 # Upscaler
@@ -223,8 +234,10 @@ $y += 36
 # DLSS on or off follows the upscaler; the DLSS rows only matter with it.
 function Update-Enabled {
     $nvidia = $Gpu.Series -ge 20
-    $dlss = $nvidia -and $upBox.SelectedIndex -gt 0
-    $upBox.Enabled = $nvidia
+    # Series X takes its own upscaling path (DLSS takes the Series S one).
+    $seriesX = $Consoles[$consoleBox.SelectedIndex][0] -eq 'series-x'
+    $dlss = $nvidia -and -not $seriesX -and $upBox.SelectedIndex -gt 0
+    $upBox.Enabled = $nvidia -and -not $seriesX
     $presetBox.Enabled = $dlss
     $fgBox.Enabled = $dlss -and $Gpu.Series -ge 40
     if (-not $fgBox.Enabled) { $fgBox.SelectedIndex = 0 }
@@ -235,11 +248,13 @@ function Update-Enabled {
 }
 if ($Gpu.Series -lt 20) { $upBox.SelectedIndex = 0 }
 $upBox.Add_SelectedIndexChanged({ Update-Enabled })
+$consoleBox.Add_SelectedIndexChanged({ Update-Enabled })
 
 function Current-Settings {
     $s = [ordered]@{}
     $s.GameDir = $gameBox.Text.Trim()
     $s.Profile = $Profiles[$profileBox.SelectedIndex][0]
+    $s.Console = $Consoles[$consoleBox.SelectedIndex][0]
     $s.Upscaler = $Upscalers[$upBox.SelectedIndex][0]
     $s.Preset = $Presets[$presetBox.SelectedIndex][0]
     $s.FrameGen = [int]$FrameGens[$fgBox.SelectedIndex][0]
@@ -256,6 +271,7 @@ function Set-Switches($s) {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
+    $env:VICTORY_CONSOLE = $s.Console
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {
@@ -264,7 +280,7 @@ function Set-Switches($s) {
         default { }
     }
     if (-not $env:VICTORY_LOG) { $env:VICTORY_LOG = 'info' }
-    if ($s.Upscaler -ne 'off' -and $Gpu.Series -ge 20) {
+    if ($s.Upscaler -ne 'off' -and $Gpu.Series -ge 20 -and $s.Console -ne 'series-x') {
         $env:VICTORY_FFX = '1'
         $env:VICTORY_DLSS = '1'
         $env:VICTORY_DLSS_MODE = $s.Upscaler

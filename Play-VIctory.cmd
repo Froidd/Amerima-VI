@@ -105,9 +105,12 @@ if exist "%data%\7952987A\temp\" (
   if not exist "%data%\crash-reports\" mkdir "%data%\crash-reports"
   move /y "%data%\7952987A\temp" "%data%\crash-reports\temp-%RANDOM%%RANDOM%" >nul
 )
+rem The console the title is told it runs on (VICTORY_CONSOLE): series-s, its cheapest settings (the default),
+rem or series-x: finer shadows and detail, much slower; the title then upscales by itself (no DLSS).
+if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 if /i "%~2"=="shaders" (
   "%runner%" shaders "%VICTORY_GAME_DIR%"
   exit /b %errorlevel%
 )
-"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+"%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute
 exit /b %errorlevel%
