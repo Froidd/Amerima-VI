@@ -264,6 +264,72 @@ fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static S
         .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
 }
 
+/// Series X and S route pipe and bank address bits differently in the XOR modes
+/// ([`render_xor_pattern`]); set from the console the title is told it runs on.
+static SERIES_S_TILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which console's pipe and bank layout the XOR mode addressing follows (Series S
+/// when true, else Series X); call before layouts are made.
+pub fn set_series_s_tiling(series_s: bool) {
+    SERIES_S_TILING.store(series_s, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// AMD GFX10_SW_64K_R_X_1xaa_RBPLUS, no additional base pipe XOR, for single-mip 2D
+/// textures of 2-, 4- and 8-byte elements: each entry is the in-block byte offset one
+/// coordinate bit toggles; the high coordinate bits from neighbouring blocks also
+/// take part in the pipe. 32 pipes / 8 packers on Series X, 8 / 4 on Series S.
+/// From DexNom/VIctory (checked there against AMD addrlib's offsets). The Series X
+/// ocean's height and displacement maps use it: without it their copy back to title
+/// memory was refused ("a texture copied back could not be tiled") and the sea was
+/// flat.
+fn render_xor_pattern(series_s: bool, element_bytes: u32) -> SwizzlePattern {
+    let (x, y): (&[u16], &[u16]) = match (series_s, element_bytes) {
+        (false, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000],
+        ),
+        (false, 4) => (
+            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000],
+        ),
+        (false, 8) => (
+            &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
+        ),
+        (true, 2) => (
+            &[2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000],
+            &[0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000],
+        ),
+        (true, 4) => (
+            &[4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000],
+            &[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000],
+        ),
+        (true, 8) => (
+            &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
+            &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
+        ),
+        _ => return Default::default(),
+    };
+    fn contributions(basis: &[u16]) -> Vec<u32> {
+        let mut offsets = vec![0; 1 << basis.len()];
+        for (bit, &value) in basis.iter().enumerate() {
+            let n = 1 << bit;
+            for i in 0..n {
+                offsets[n + i] = offsets[i] ^ u32::from(value);
+            }
+        }
+        offsets
+    }
+    [contributions(x), contributions(y), Vec::new()]
+}
+
+/// [`render_xor_pattern`], made once per console and element size.
+fn shared_render_xor(series_s: bool, element_bytes: u32) -> &'static SwizzlePattern {
+    static PATTERNS: [[OnceLock<SwizzlePattern>; 4]; 2] = [const { [const { OnceLock::new() }; 4] }; 2];
+    let at = (element_bytes.trailing_zeros() as usize).min(3);
+    PATTERNS[usize::from(series_s)][at].get_or_init(|| render_xor_pattern(series_s, element_bytes))
+}
+
 const MAX_MIPS: u32 = 16;
 
 /// The largest width, height and depth (or array size) accepted, in texels.
@@ -509,6 +575,15 @@ impl Layout {
                 usize::from(d.swizzle.display())
             };
             shared_pattern(kind, element_log2, block_log2)
+        } else if d.swizzle == Swizzle::SW_64KB_R_X
+            && d.dimension == Dimension::Tex2d
+            && d.depth == 1
+            && d.mips == 1
+            && d.samples == 1
+            && d.block == 1
+            && matches!(d.element_bytes, 2 | 4 | 8)
+        {
+            shared_render_xor(SERIES_S_TILING.load(std::sync::atomic::Ordering::Relaxed), d.element_bytes)
         } else {
             &EMPTY_PATTERN
         };
@@ -570,7 +645,21 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            return Ok(self.render_xor_offset(m, x, y));
+        }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    /// Byte offset of element (`x`, `y`) in a single-mip `SW_64KB_R_X` texture
+    /// ([`render_xor_pattern`]): the 64 KiB block, then the XOR of the two
+    /// coordinates' contributions inside it.
+    fn render_xor_offset(&self, mip: &Mip, x: u32, y: u32) -> u64 {
+        let [w, h, _] = self.block;
+        let block = u64::from(y / h) * u64::from(mip.pitch / w) + u64::from(x / w);
+        let ox = &self.pattern[0];
+        let oy = &self.pattern[1];
+        block * self.alignment + u64::from(ox[x as usize & (ox.len() - 1)] ^ oy[y as usize & (oy.len() - 1)])
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -706,6 +795,18 @@ impl Layout {
         let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
+        }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            // The low four byte-address bits are column/element bits only: every
+            // element size here (2, 4, 8 bytes) has 16-byte runs. One mip, one slice.
+            for y in 0..m.height {
+                for x in (0..m.width).step_by(16 / n) {
+                    let lx = x as usize * n;
+                    let at = self.render_xor_offset(m, x, y) as usize;
+                    copy_run::<DETILE>(src, dst, at, y as usize * row_pitch + lx, 16.min(bytes - lx));
+                }
+            }
+            return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
