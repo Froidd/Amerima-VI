@@ -53,6 +53,11 @@ const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
+
+// PS5 (DualSense, DualSense Edge) and PS4 (DualShock 4) pads read straight from HID, USB or
+// Bluetooth, with rumble: from trustno1-coder/VIctory-NVIDIA (`gameinput/playstation.rs`; its
+// DualShock 4 and rumble reports from FrancescoGelosoEterea/VIscosity d8db7a0).
+mod playstation;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
@@ -1177,10 +1182,16 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The PlayStation pad (its id) a slot shows, if one does
+        /// ([`super::playstation`]).
+        assigned: [Option<u64>; PADS],
+        /// The slots as read at the last look at slot 0: XInput's pads and
+        /// the PlayStation pads in the slots XInput leaves empty.
+        merged: [Option<PadState>; PADS],
     }
 
-    impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+    impl Host {
+        fn xinput(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1191,8 +1202,28 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            Some(convert(&state.Gamepad))
+        }
+    }
+
+    impl Source for Host {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // A poll asks the slots in order: at slot 0 every slot is read
+            // again, XInput's first, then the PlayStation pads (DualSense,
+            // DualSense Edge, DualShock 4) read from HID into the empty ones
+            // (`VICTORY_DUALSENSE`: unset, only while XInput lists none; 1
+            // beside XInput's; 0 never).
+            if slot == 0 {
+                let xinput: [Option<PadState>; PADS] = std::array::from_fn(|s| self.xinput(s));
+                self.merged = super::playstation::slots(
+                    super::playstation::mode(),
+                    xinput,
+                    &mut self.assigned,
+                    super::playstation::pads,
+                );
+            }
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = self.merged[slot]?;
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1232,6 +1263,11 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A PlayStation pad's motors take a report of their own.
+            if let Some(id) = self.assigned.get(slot).copied().flatten() {
+                super::playstation::rumble(id, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
