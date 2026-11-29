@@ -43,6 +43,7 @@ $Defaults = [ordered]@{
     Upscaler   = 'performance'
     Preset     = 'default'
     FrameGen   = 0
+    Streaming  = 'balanced'
     WriteLog   = $true
     Extra      = ''
 }
@@ -181,6 +182,17 @@ $fgLabel = Add-Label $fgNote $y $false
 $fgLabel.ForeColor = [System.Drawing.Color]::DimGray
 $y += 30
 
+# Texture streaming: how much of a frame the texture pass may take.
+$Streamings = @(
+    @('smooth', 'Smooth (fewest stutters, textures load slowest)'),
+    @('balanced', 'Balanced (recommended)'),
+    @('fast', 'Fast loading (textures sooner, more stutters)')
+)
+[void](Add-Label 'Texture streaming' $y $false)
+$streamBox = Add-Combo $y $Streamings 366
+Select-Value $streamBox $Streamings $Settings.Streaming
+$y += 34
+
 # Log
 $logBox = New-Object System.Windows.Forms.CheckBox
 $logBox.Text = 'Write a log (logs\game-<date>.log), for reporting problems'
@@ -231,6 +243,7 @@ function Current-Settings {
     $s.Upscaler = $Upscalers[$upBox.SelectedIndex][0]
     $s.Preset = $Presets[$presetBox.SelectedIndex][0]
     $s.FrameGen = [int]$FrameGens[$fgBox.SelectedIndex][0]
+    $s.Streaming = $Streamings[$streamBox.SelectedIndex][0]
     $s.WriteLog = $logBox.Checked
     $s.Extra = $extraBox.Text
     return $s
@@ -239,10 +252,17 @@ function Current-Settings {
 # The switches for these settings, into this process's environment (the
 # game's window inherits them).
 function Set-Switches($s) {
-    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X') {
+    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB') {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
+    # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
+    # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
+    switch ($s.Streaming) {
+        'smooth' { $env:VICTORY_TEXTURE_CATCHUP = '0'; $env:VICTORY_TEXTURE_STAGE_MS = '30'; $env:VICTORY_TEXTURE_STAGE_MB = '64' }
+        'balanced' { $env:VICTORY_TEXTURE_CATCHUP = '0'; $env:VICTORY_TEXTURE_STAGE_MS = '60'; $env:VICTORY_TEXTURE_STAGE_MB = '128' }
+        default { }
+    }
     if (-not $env:VICTORY_LOG) { $env:VICTORY_LOG = 'info' }
     if ($s.Upscaler -ne 'off' -and $Gpu.Series -ge 20) {
         $env:VICTORY_FFX = '1'
@@ -324,6 +344,9 @@ $play = Add-Button 'PLAY' 202 {
 }
 $play.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
 $form.AcceptButton = $play
+
+# Saved whenever the window closes, PLAY or not.
+$form.Add_FormClosing({ try { Save-Settings (Current-Settings) } catch { } })
 
 Update-Enabled
 [void]$form.ShowDialog()
