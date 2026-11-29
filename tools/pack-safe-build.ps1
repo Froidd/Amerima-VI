@@ -1,8 +1,8 @@
-# Packs the newest safe build (safe-build-2) of AMERIMA-VI into a zip to send to someone.
+# Packs the newest safe build (the safe-build branch) of AMERIMA-VI into a zip to send to someone.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\pack-safe-build.ps1
 #
-# Builds the `safe-build` tag in a folder of its own beside this checkout
+# Builds the `safe-build` branch in a folder of its own beside this checkout
 # (..\Amerima-VI-safe, a git worktree; this checkout is not touched), then
 # puts into AMERIMA-VI-safe-build.zip, at the top of this checkout:
 #   target\release\victory.exe, Play-VIctory.cmd, Launch-AMERIMA.cmd/.ps1,
@@ -12,14 +12,14 @@
 
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Tag = 'safe-build-2'
+$Tag = 'origin/safe-build'
 $Tree = Join-Path (Split-Path -Parent $Here) 'Amerima-VI-safe'
 $Stage = Join-Path $env:TEMP 'AMERIMA-VI-safe-build'
 $Zip = Join-Path $Here 'AMERIMA-VI-safe-build.zip'
 
 Push-Location $Here
 try {
-    git fetch --tags origin
+    git fetch origin
     if (-not (Test-Path $Tree)) {
         Write-Host "Making $Tree at $Tag ..." -ForegroundColor Cyan
         git worktree add --detach $Tree $Tag
@@ -61,7 +61,7 @@ foreach ($f in 'Launch-AMERIMA.cmd', 'Launch-AMERIMA.ps1', 'README-AMERIMA.md') 
 @"
 AMERIMA-VI safe-build ($commit)
 
-Source code (GPL-3.0): https://github.com/froidd/Amerima-VI/tree/$Tag
+Source code (GPL-3.0): https://github.com/froidd/Amerima-VI/tree/$commit
 
 To play: double click Launch-AMERIMA.cmd, press "Get DLSS files" once,
 pick the game folder (the one with game_scarlett_master.exe), press PLAY.
