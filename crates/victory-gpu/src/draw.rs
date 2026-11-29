@@ -3508,10 +3508,27 @@ impl State {
     /// VIctory-NVIDIA (`sky_miss_left_out`, and #3058 for the builder).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        p.stages.first().is_some_and(|s| s.shader.ray_miss)
-            && !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
-            && !crate::pipeline::builder_runs()
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        // Each layer value seen, said once (bit 63: one past 62, or unknown).
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if !p.stages.first().is_some_and(|s| s.shader.ray_miss) {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"));
+        let builder = crate::pipeline::builder_runs();
+        let out = !keep && !builder && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA);
+        let bit = 1u64 << layer.min(63);
+        if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::warn!(
+                pipeline = %p.name,
+                layer,
+                left_out = out,
+                keep,
+                builder,
+                "reflections' miss program dispatched (layer 0: opaque, 1: transparent, then water's; 4294967295: its constant not found)"
+            );
+        }
+        out
     }
 
     /// In place of a left-out dispatch of the miss program: its output
