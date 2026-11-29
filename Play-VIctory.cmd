@@ -89,6 +89,9 @@ rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streaml
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
 rem The water's two light programs translated by fxceless's fork (tools\water-shaders.md), used where their bindings match ours.
 if not defined VICTORY_SHADER_IMPORT if exist "%~dp0water-shaders\*.vsh" set "VICTORY_SHADER_IMPORT=%~dp0water-shaders"
+rem The water's tile lists (GenerateTiles 1aa247ed3653b616, wave64): a loop closed by a plain jump takes the
+rem iteration limit at its own exits, so every lane passes the wave-wide count after it (demoz53 ec51e9045).
+if not defined VICTORY_LOOP_EXITS set "VICTORY_LOOP_EXITS=1"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
 if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
 if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"
