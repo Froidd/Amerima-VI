@@ -1,4 +1,4 @@
-# Packs the safe-build of AMERIMA-VI into a zip to send to someone.
+# Packs the newest safe build (safe-build-2) of AMERIMA-VI into a zip to send to someone.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\pack-safe-build.ps1
 #
@@ -12,7 +12,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Here = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$Tag = 'safe-build'
+$Tag = 'safe-build-2'
 $Tree = Join-Path (Split-Path -Parent $Here) 'Amerima-VI-safe'
 $Stage = Join-Path $env:TEMP 'AMERIMA-VI-safe-build'
 $Zip = Join-Path $Here 'AMERIMA-VI-safe-build.zip'
