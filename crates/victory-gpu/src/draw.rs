@@ -4024,7 +4024,10 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let ordinary_began = std::time::Instant::now();
         self.ordinary_tables(list, plan, &fresh, compute);
+        let fresh_began = std::time::Instant::now();
+        TABLE_SPLIT[0].fetch_add((fresh_began - ordinary_began).as_nanos() as u64, Ordering::Relaxed);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -4080,6 +4083,7 @@ impl State {
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let known_began = std::time::Instant::now();
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -4092,6 +4096,8 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    TABLE_SPLIT[1].fetch_add(known_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    TABLE_SPLIT[3].fetch_add(1, Ordering::Relaxed);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -4128,6 +4134,8 @@ impl State {
                         known.ready.push((reader, depth));
                     }
                 }
+                TABLE_SPLIT[1].fetch_add(known_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                TABLE_SPLIT[4].fetch_add(1, Ordering::Relaxed);
                 made.push((slot, first * 32));
                 continue;
             }
@@ -4141,6 +4149,8 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            TABLE_SPLIT[5].fetch_add(1, Ordering::Relaxed);
+            TABLE_SPLIT[6].fetch_add(u64::from(n), Ordering::Relaxed);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4250,6 +4260,7 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        TABLE_SPLIT[2].fetch_add(fresh_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         made
     }
 
@@ -5017,7 +5028,28 @@ pub(crate) fn bind_line(frames: f64) {
         us(4),
         ms(4)
     );
+    let t: Vec<u64> = TABLE_SPLIT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let fresh_new_ns = t[2].saturating_sub(t[1]);
+    tracing::info!(
+        "descriptor tables per frame, all threads: ordinary {:.1} ms; fresh {:.1} ms: found in the list {:.0} times ({:.0} as left, {:.0} brought up to date) in {:.1} ms, made {:.0} times in {:.1} ms ({:.1} us and {:.1} slots each)",
+        ms(t[0]),
+        ms(t[2]),
+        (t[3] + t[4]) as f64 / frames,
+        t[3] as f64 / frames,
+        t[4] as f64 / frames,
+        ms(t[1]),
+        t[5] as f64 / frames,
+        ms(fresh_new_ns),
+        if t[5] > 0 { fresh_new_ns as f64 / 1000.0 / t[5] as f64 } else { 0.0 },
+        if t[5] > 0 { t[6] as f64 / t[5] as f64 } else { 0.0 }
+    );
 }
+
+/// Since the last frame line, of [`State::tables`]: nanoseconds in ordinary tables,
+/// in fresh tables found already made in the list, in all fresh tables; then fresh
+/// tables found as left, found and brought up to date, made, and the slots made.
+static TABLE_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the frame lines: [`TABLE_ONCE`] per frame.
 pub(crate) fn table_once_line(frames: f64) {
