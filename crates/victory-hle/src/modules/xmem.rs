@@ -84,46 +84,6 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-/// GPU page protection bits of `XMemVirtualAlloc` and `VirtualProtect`: the
-/// read-only kinds (`READONLY`, `EXECUTE`, `EXECUTE_READ`) without a writable
-/// one (`READWRITE`, `EXECUTE_READWRITE`) cannot be written by shaders on the
-/// console. (`PAGE_GRAPHICS_NOACCESS`, 0x800, is left out: titles pass
-/// `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS` on empty placeholder reservations
-/// before replacing parts of them.) From trustno1-coder/VIctory-NVIDIA
-/// (`VICTORY_GPU_RO_SKIP`).
-const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
-const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
-const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
-const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
-const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
-const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
-const PAGE_GRAPHICS_RO_MASK: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
-const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
-
-/// `[at, at + size)` grown to the whole 4 KiB host pages.
-fn host_page_range(at: usize, size: usize) -> Option<(usize, usize)> {
-    if at == 0 || size == 0 {
-        return None;
-    }
-    let start = at & !4095;
-    let end = at.checked_add(size)?.checked_next_multiple_of(4096)?;
-    Some((start, end - start))
-}
-
-/// Notes `[at, at + size)` as GPU-read-only, or not, by the GPU protection asked.
-fn note_gpu_protection(at: usize, size: usize, asked: u32) {
-    let Some((at, size)) = host_page_range(at, size) else {
-        return;
-    };
-    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
-        victory_gpu::title_memory_gpu_readonly(at, size);
-    } else if asked & PAGE_GRAPHICS_RW_MASK != 0 || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0 {
-        // GPU-writable, or no GPU bits at all (a plain re-protect): a
-        // read-only note there must not stay.
-        victory_gpu::title_memory_gpu_writable(at, size);
-    }
-}
-
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -154,12 +114,7 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one. Its GPU
-            // protection is noted all the same (a CPU-written ring beside
-            // GPU-written pools in one buffer, `VICTORY_GPU_RO_SKIP`).
-            if !base.is_null() {
-                note_gpu_protection(base as usize, size, asked);
-            }
+            // Part of a placeholder the title split: it stays one.
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -224,15 +179,6 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
-    }
-    if !at.is_null() {
-        // A fresh reservation: no read-only note of earlier memory stays.
-        if kind & MEM_RESERVE != 0
-            && let Some((page_at, page_size)) = host_page_range(at as usize, size)
-        {
-            victory_gpu::title_memory_gpu_writable(page_at, page_size);
-        }
-        note_gpu_protection(at as usize, size, asked);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -2098,26 +2044,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
-    if ok != 0
-        && kind & MEM_COALESCE_PLACEHOLDERS != 0
-        && let Some((page_at, page_size)) = host_page_range(address as usize, size)
-    {
-        victory_gpu::title_memory_gpu_writable(page_at, page_size);
-    }
-    ok
-}
-
-/// The title's own `VirtualProtect`: its GPU protection bits are noted
-/// (`VICTORY_GPU_RO_SKIP`), so memory made GPU-writable again is no longer
-/// taken as read-only.
-extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    // SAFETY: the title's own arguments.
-    let ok = unsafe { windows_sys::Win32::System::Memory::VirtualProtect(address, size, protect, old) };
-    if ok != 0 {
-        note_gpu_protection(address as usize, size, protect);
-    }
-    ok
+    unsafe { VirtualFree(address, size, kind) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2126,7 +2053,6 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
-            crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
