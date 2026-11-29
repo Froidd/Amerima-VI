@@ -3370,6 +3370,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            self.zero_miss_output(list, p);
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3474,6 +3478,163 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
+    }
+
+    /// Which surfaces a dispatch of the reflections' miss program is of: its
+    /// first root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then
+    /// water's); `u32::MAX` if unknown. From trustno1-coder/VIctory-NVIDIA.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for
+    /// opaque or transparent surfaces, which is left out: reflections are
+    /// then the title's screen-space ones alone. Without the ray-tracing
+    /// structures (the builder off) every ray the screen-space march does
+    /// not resolve reaches it, and it gives each the sky's light: white,
+    /// grainy, sky-coloured reflections on floors, glass and metal in place
+    /// of the world (the owner: "reflections look bad", 2026-11-29). Water's
+    /// are kept (without them its reflections hold earlier frames' bytes),
+    /// and with the builder on it runs as the title means it to.
+    /// `VICTORY_RAYMISS_KEEP=1`: run, as before. From trustno1-coder/
+    /// VIctory-NVIDIA (`sky_miss_left_out`, and #3058 for the builder).
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        p.stages.first().is_some_and(|s| s.shader.ray_miss)
+            && !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
+            && !crate::pipeline::builder_runs()
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// In place of a left-out dispatch of the miss program: its output
+    /// (`crate::ambient::MISS_LIGHT`) cleared to zero, so the texels the
+    /// screen-space resolve does not write afterwards hold no reflection
+    /// instead of earlier frames' bytes (coloured blocks and smearing on
+    /// glass, trustno1-coder/VIctory-NVIDIA #2764). `VICTORY_RAYMISS_ZERO=0`:
+    /// left as it is.
+    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_GPU_DESCRIPTOR_HANDLE,
+            ID3D12DescriptorHeap,
+        };
+        /// Our own slots for the clears' views (a clear takes one in a
+        /// shader-visible heap and one in a CPU heap), used in turn.
+        struct Slots {
+            shader: ID3D12DescriptorHeap,
+            cpu: ID3D12DescriptorHeap,
+            step: u32,
+            next: u32,
+        }
+        // SAFETY: descriptor heaps are free-threaded; the slots are taken
+        // under the lock.
+        unsafe impl Send for Slots {}
+        const SLOTS: u32 = 4096;
+        // R11G11B10_FLOAT: what the miss program writes.
+        const FORMAT: i32 = 26;
+        const UNORDERED: u32 = 0x8;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static VIEWS: std::sync::Mutex<Option<Slots>> = std::sync::Mutex::new(None);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
+            return;
+        }
+        let (slot, offset) = crate::ambient::MISS_LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        if !t.used.iter().any(|u| {
+            u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        }) {
+            once!("reflections' miss program without its output at the usual place: not cleared");
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)).cloned() else {
+            return;
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return;
+        };
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let View::Unordered(resource, _, words) = view else {
+            return;
+        };
+        let Some(texture) = crate::resource::host_resource(resource as This).cloned() else {
+            return;
+        };
+        // SAFETY: a live resource.
+        let made = unsafe { texture.GetDesc() };
+        let desc = words.map(|w| crate::descriptor::host::uav_desc(&w));
+        let view_format = desc.as_ref().map_or(FORMAT, |d| d.Format.0);
+        if made.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || made.Format.0 != FORMAT
+            || (view_format != FORMAT && view_format != 0)
+        {
+            once!(
+                format = made.Format.0,
+                view_format,
+                "reflections' miss program writes another image than the usual one: not cleared"
+            );
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        if views.is_none() {
+            let heap = |flags| {
+                // SAFETY: a plain heap description.
+                unsafe {
+                    host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: SLOTS,
+                        Flags: flags,
+                        NodeMask: 0,
+                    })
+                }
+            };
+            match (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)) {
+                (Ok(shader), Ok(cpu)) => {
+                    // SAFETY: a plain query.
+                    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                    *views = Some(Slots { shader, cpu, step, next: 0 });
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    once!(error = %e, "reflections' miss program left out: no heap to clear its output with");
+                    return;
+                }
+            }
+        }
+        let Some(v) = views.as_mut() else {
+            return;
+        };
+        let at = (v.next % SLOTS) * v.step;
+        v.next = v.next.wrapping_add(1);
+        crate::list::ensure_state(list, resource as This, UNORDERED);
+        let desc = desc.as_ref().map(std::ptr::from_ref);
+        // SAFETY: an open list; a live texture, now in the unordered access
+        // state; slots of our heaps, used again only 4096 clears later.
+        unsafe {
+            let cpu_at = |heap: &ID3D12DescriptorHeap| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + at as usize,
+            };
+            let (shader_cpu, cpu) = (cpu_at(&v.shader), cpu_at(&v.cpu));
+            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, desc, shader_cpu);
+            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, desc, cpu);
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(at) };
+            list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
+            list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &[0.0; 4], &[]);
+        }
+        once!("reflections: the miss program is left out and its output cleared, screen-space reflections alone (VICTORY_RAYMISS_KEEP=1 runs it)");
+        // The clear set our heap on the list: the next bind sets the title's again.
+        self.host_heaps_set = false;
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -4577,6 +4738,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            self.zero_miss_output(list, p);
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

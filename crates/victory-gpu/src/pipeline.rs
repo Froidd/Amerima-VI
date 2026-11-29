@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// The reflections' miss program (`CS_RayMiss`, `crate::ambient::is_miss`).
+    #[cfg(windows)]
+    pub(crate) ray_miss: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -116,6 +119,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                ray_miss: stage == "compute" && crate::ambient::is_miss(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
