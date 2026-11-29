@@ -6442,9 +6442,30 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            // A list whose Close failed can only be reset (D3D12). Seen on an
+            // RTX 4070 Ti about two minutes in (2026-11-29): one invalid
+            // command, the run ended. Now the list is reset and closed empty,
+            // so it runs as nothing: its work is lost for that frame (a
+            // glitch), the run goes on. VICTORY_LIST_CLOSE_FATAL=1 ends the
+            // run as before; past 64 such lists it ends too.
+            static DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let fatal = std::env::var("VICTORY_LIST_CLOSE_FATAL").is_ok_and(|v| v.trim() == "1");
+            let dropped = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // SAFETY: our list and its allocator; the list is not executing
+            // (it was being recorded).
+            let emptied = !fatal
+                && dropped <= 64
+                && unsafe { self.list.Reset(&self.allocator, None).and_then(|()| self.list.Close()) }.is_ok();
+            if !emptied {
+                fail(format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                ));
+            }
+            tracing::error!(
+                dropped,
+                "a host command list did not close ({e}): a command recorded into it was invalid; \
+                 its work is dropped for this frame and the run goes on (VICTORY_LIST_CLOSE_FATAL=1 ends it)"
+            );
         }
     }
 
