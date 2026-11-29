@@ -35,6 +35,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | DLSS model | The DLSS preset. Default lets the driver choose. |
 | Frame generation | Shows generated frames between the real ones: smoother motion, the same input delay. **2x** on RTX 40 and 50, **3x and 4x** on RTX 50 only. Needs DLSS on and Windows' *Hardware-accelerated GPU scheduling* on (Settings > Display > Graphics). |
 | Texture streaming | How much of each frame may go to loading textures. **Smooth**: fewest stutters, textures sharpen slowest. **Balanced** (recommended). **Fast loading**: textures arrive sooner, with stutters while many are loading. |
+| Controllers | **Built-in**: Xbox controllers, and PS4 / PS5 controllers read directly (used when no Xbox controller is connected). **SDL3**: every controller SDL3 knows (PlayStation, Switch Pro, Joy-Cons, 8BitDo, generic USB pads); press **Get SDL3** once. |
 | Write a log | Saves `logs\game-<date>.log`. Send it with any bug report. |
 | Extra switches | Advanced: `VICTORY_...=value` lines passed to the emulator. |
 

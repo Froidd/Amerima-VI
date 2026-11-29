@@ -87,6 +87,8 @@ rem Series S, 22.7 -> 26.1 fps and 63 -> 17.7 MB a frame fetched there (RTX 4070
 if not defined VICTORY_LAND_NOT set "VICTORY_LAND_NOT=1412200,2d00000,5265c0,1cc000,3200000,c00000,2a3000"
 rem DLSS (VICTORY_DLSS=1 with VICTORY_FFX=1): Streamline where tools\get-streamline.ps1 puts it.
 if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\streamline\bin\x64"
+rem SDL3 for VICTORY_GAMEPADS=sdl (every gamepad through SDL3): sdl3\SDL3.dll beside this, from tools\get-sdl3.ps1.
+if not defined VICTORY_SDL_DIR if exist "%~dp0sdl3\SDL3.dll" set "VICTORY_SDL_DIR=%~dp0sdl3"
 rem The screen probes' light goes through CS_RaytracingResolve: left out, they kept stale memory, purple at night (Neptune-fork 362f600 bisect).
 if not defined VICTORY_RT_RESOLVE set "VICTORY_RT_RESOLVE=1"
 if not defined VICTORY_ACTIVATE_RAYS set "VICTORY_ACTIVATE_RAYS=1"

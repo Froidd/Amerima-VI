@@ -58,6 +58,14 @@ Copy-Item (Join-Path $Tree 'tools\get-streamline.ps1') (Join-Path $Stage 'tools'
 foreach ($f in 'Launch-AMERIMA.cmd', 'Launch-AMERIMA.ps1', 'README-AMERIMA.md') {
     Copy-Item (Join-Path $Here $f) $Stage
 }
+# SDL3 for the launcher's Controllers setting: its download script, and SDL3.dll
+# with its licence (zlib) when this checkout has them.
+if (Test-Path (Join-Path $Here 'tools\get-sdl3.ps1')) {
+    Copy-Item (Join-Path $Here 'tools\get-sdl3.ps1') (Join-Path $Stage 'tools')
+}
+if (Test-Path (Join-Path $Here 'sdl3\SDL3.dll')) {
+    Copy-Item -Recurse (Join-Path $Here 'sdl3') (Join-Path $Stage 'sdl3')
+}
 @"
 AMERIMA-VI safe-build ($commit)
 

@@ -58,6 +58,8 @@ const PADS: usize = 4;
 // Bluetooth, with rumble: from trustno1-coder/VIctory-NVIDIA (`gameinput/playstation.rs`; its
 // DualShock 4 and rumble reports from FrancescoGelosoEterea/VIscosity d8db7a0).
 mod playstation;
+// Every pad through SDL3 (`VICTORY_GAMEPADS=sdl`), SDL3.dll loaded at run time.
+mod sdl;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
@@ -1213,14 +1215,19 @@ mod host {
             // DualSense Edge, DualShock 4) read from HID into the empty ones
             // (`VICTORY_DUALSENSE`: unset, only while XInput lists none; 1
             // beside XInput's; 0 never).
+            // `VICTORY_GAMEPADS=sdl`: every slot from SDL3 instead ([`super::sdl`]).
             if slot == 0 {
-                let xinput: [Option<PadState>; PADS] = std::array::from_fn(|s| self.xinput(s));
-                self.merged = super::playstation::slots(
-                    super::playstation::mode(),
-                    xinput,
-                    &mut self.assigned,
-                    super::playstation::pads,
-                );
+                if super::sdl::on() {
+                    self.merged = super::sdl::pads();
+                } else {
+                    let xinput: [Option<PadState>; PADS] = std::array::from_fn(|s| self.xinput(s));
+                    self.merged = super::playstation::slots(
+                        super::playstation::mode(),
+                        xinput,
+                        &mut self.assigned,
+                        super::playstation::pads,
+                    );
+                }
             }
             #[allow(unused_mut)]
             let mut pad = self.merged[slot]?;
@@ -1263,6 +1270,10 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if super::sdl::on() {
+                super::sdl::rumble(slot, low, high);
+                return;
+            }
             // A PlayStation pad's motors take a report of their own.
             if let Some(id) = self.assigned.get(slot).copied().flatten() {
                 super::playstation::rumble(id, low, high);

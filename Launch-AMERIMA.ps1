@@ -18,6 +18,7 @@ $SettingsFile = Join-Path $SettingsDir 'launcher.json'
 $Exe = Join-Path $Root 'target\release\victory.exe'
 $Batch = Join-Path $Root 'Play-VIctory.cmd'
 $Streamline = Join-Path $Root 'nvidia-sdk\streamline\bin\x64\sl.interposer.dll'
+$Sdl3 = Join-Path $Root 'sdl3\SDL3.dll'
 
 # --- The GPU ---------------------------------------------------------------
 
@@ -45,6 +46,7 @@ $Defaults = [ordered]@{
     Preset     = 'default'
     FrameGen   = 0
     Streaming  = 'balanced'
+    Gamepads   = 'builtin'
     WriteLog   = $true
     Extra      = ''
 }
@@ -78,7 +80,7 @@ $form.Text = 'AMERIMA-VI Launcher'
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
-$form.ClientSize = New-Object System.Drawing.Size(560, 556)
+$form.ClientSize = New-Object System.Drawing.Size(560, 590)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
 $y = 12
@@ -204,6 +206,24 @@ $streamBox = Add-Combo $y $Streamings 366
 Select-Value $streamBox $Streamings $Settings.Streaming
 $y += 34
 
+# Controllers: our own (Xbox through XInput, PS4 and PS5 pads read directly) or SDL3 (every pad).
+$Gamepads = @(
+    @('builtin', 'Built-in (Xbox, PS4, PS5)'),
+    @('sdl', 'SDL3 (every controller: PlayStation, Switch, 8BitDo, generic)')
+)
+[void](Add-Label 'Controllers' $y $false)
+$padBox = Add-Combo $y $Gamepads 276
+Select-Value $padBox $Gamepads $Settings.Gamepads
+$sdlButton = New-Object System.Windows.Forms.Button
+$sdlButton.Text = 'Get SDL3'
+$sdlButton.Location = New-Object System.Drawing.Point(464, ($y - 4))
+$sdlButton.Width = 82
+$sdlButton.Add_Click({
+    Start-Process -FilePath 'cmd.exe' -WorkingDirectory $Root -ArgumentList '/k', 'title AMERIMA-VI SDL3 & powershell -NoProfile -ExecutionPolicy Bypass -File tools\get-sdl3.ps1'
+})
+$form.Controls.Add($sdlButton)
+$y += 34
+
 # Log
 $logBox = New-Object System.Windows.Forms.CheckBox
 $logBox.Text = 'Write a log (logs\game-<date>.log), for reporting problems'
@@ -244,11 +264,13 @@ function Update-Enabled {
     $msgs = @()
     if (-not (Test-Path $Exe)) { $msgs += 'victory.exe is not built yet: press Build first (needs Rust).' }
     if ($dlss -and -not (Test-Path $Streamline)) { $msgs += 'DLSS files are missing: press Get DLSS files.' }
+    if ($Gamepads[$padBox.SelectedIndex][0] -eq 'sdl' -and -not (Test-Path $Sdl3)) { $msgs += 'SDL3.dll is missing: press Get SDL3.' }
     $status.Text = ($msgs -join "`n")
 }
 if ($Gpu.Series -lt 20) { $upBox.SelectedIndex = 0 }
 $upBox.Add_SelectedIndexChanged({ Update-Enabled })
 $consoleBox.Add_SelectedIndexChanged({ Update-Enabled })
+$padBox.Add_SelectedIndexChanged({ Update-Enabled })
 
 function Current-Settings {
     $s = [ordered]@{}
@@ -259,6 +281,7 @@ function Current-Settings {
     $s.Preset = $Presets[$presetBox.SelectedIndex][0]
     $s.FrameGen = [int]$FrameGens[$fgBox.SelectedIndex][0]
     $s.Streaming = $Streamings[$streamBox.SelectedIndex][0]
+    $s.Gamepads = $Gamepads[$padBox.SelectedIndex][0]
     $s.WriteLog = $logBox.Checked
     $s.Extra = $extraBox.Text
     return $s
@@ -267,11 +290,12 @@ function Current-Settings {
 # The switches for these settings, into this process's environment (the
 # game's window inherits them).
 function Set-Switches($s) {
-    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB') {
+    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_GAMEPADS') {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
     $env:VICTORY_CONSOLE = $s.Console
+    if ($s.Gamepads -eq 'sdl') { $env:VICTORY_GAMEPADS = 'sdl' }
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {
