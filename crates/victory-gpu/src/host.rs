@@ -6458,7 +6458,8 @@ impl HostList {
                 && unsafe { self.list.Reset(&self.allocator, None).and_then(|()| self.list.Close()) }.is_ok();
             if !emptied {
                 fail(format_args!(
-                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                    "a host command list did not close ({e}): a command recorded into it was invalid \
+                     (not emptied: {dropped} dropped, VICTORY_LIST_CLOSE_FATAL={fatal})"
                 ));
             }
             tracing::error!(
