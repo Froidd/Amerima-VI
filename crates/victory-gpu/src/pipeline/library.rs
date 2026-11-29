@@ -596,10 +596,36 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        // The whole library (over 500 MB once warm) is serialised through the
+        // PC's memory and holds off every store while it is: at most every
+        // `VICTORY_LIBRARY_SAVE_S` (300 s), 900 s while host memory is
+        // pressured; at exit always. The early list below goes on being
+        // written as before. After trustno1-coder/VIctory-NVIDIA #81: saves
+        // every 20 s while pipelines were made were hitches, and under memory
+        // pressure the write pushed the title's own pages out (the card idle
+        // while the title had not submitted). Run EmP4IN (2026-11-29, 32 GB
+        // PC, 2.8 GB free): 63 saves of 555 MB in 59 minutes.
+        let full_due = now || {
+            static LAST_FULL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            static EVERY_S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let every = *EVERY_S.get_or_init(|| {
+                std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300)
+            });
+            let every = if crate::residency::pressured() { every.max(900) } else { every };
+            let mut last = LAST_FULL.lock().unwrap_or_else(|e| e.into_inner());
+            // The first full save waits a whole interval too (from now).
+            let since = last.get_or_insert_with(std::time::Instant::now).elapsed();
+            if since >= std::time::Duration::from_secs(every) {
+                *last = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && (added == 0 || !full_due) {
             return;
         }
-        if added == 0 {
+        if added == 0 || !full_due {
             0
         } else {
             // SAFETY: a plain query.
