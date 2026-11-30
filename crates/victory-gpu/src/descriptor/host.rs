@@ -1688,28 +1688,44 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
-/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA):
-/// 393,216, leaving the title 606,783 slots (`VICTORY_DYNAMIC_SLOTS` in its
-/// place, at least [`DYNAMIC`], at most half the heap). Before this the
-/// capped path took [`DYNAMIC`] and read no switch at all, so the count
-/// could not be raised from the outside either.
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA).
+/// Before this the capped path returned [`DYNAMIC`] flat and **read no
+/// switch at all**, so the count could not be changed from the outside on
+/// the one kind of host where it is scarce. That is the bug fixed here;
+/// the default is left where this fork measured it.
 ///
-/// [`DYNAMIC`] ran out in play on NVIDIA: trustno1-coder/VIctory-NVIDIA
-/// d7c2d8a7 measured **up to 1,900 draws dropped in five seconds** with
-/// 262,144 and **none** with 393,216 on a recorded walk, no title slot past
-/// 475,711 ever asked for; readmet3xt-lab/foxhound carries the same count
-/// after its sessions of 2026-11-30, where the slots ran out minutes before
-/// missing objects and black patches of ground were seen. That matches the
-/// `n=13` warnings of this fork's own runs (docs/nvidia-plan.md, goal 6).
+/// Two findings disagree, and both are about *this* path:
 ///
-/// Ported from readmet3xt-lab/foxhound
+/// - [`DYNAMIC`] (262,144) **runs out**: this fork's own runs warn "no free
+///   dynamic descriptor slots" (n=13, docs/nvidia-plan.md goal 6), and
+///   trustno1-coder/VIctory-NVIDIA d7c2d8a7 measured up to 1,900 draws
+///   dropped in five seconds with it and none with 393,216, on a recorded
+///   walk where no title slot past 475,711 was ever asked for.
+/// - [`DYNAMIC`] is **already as large as it can be here**: these slots come
+///   out of the title's, and this fork has seen the title ask for slots up
+///   to about 720,000 (see [`DYNAMIC`]). 262,144 leaves it 737,855, which
+///   just covers that; 393,216 would leave 606,783, and an index past the
+///   null slot is **clamped to the null slot** ([`probe_view_limit`]), so
+///   the title's top slots would quietly read the null descriptor —
+///   missing or wrong resources, not a message.
+///
+/// Both cannot hold on a heap of 1,000,000: 720,000 of title slots and
+/// 393,216 of ours do not fit. The measurements come from different trees,
+/// scenes and console profiles (that one ran Series X at 1440p), so the
+/// foreign number does not override the local one: **the default stays
+/// [`DYNAMIC`]**, and `VICTORY_DYNAMIC_SLOTS` now actually works if you
+/// want to trade the one symptom for the other. Raising it, watch for
+/// missing textures and objects; leaving it, watch the log for refused
+/// tables.
+///
+/// After readmet3xt-lab/foxhound
 /// `crates/victory-gpu/src/descriptor/host.rs` (`capped_dynamic`),
-/// GPL-3.0-or-later.
+/// GPL-3.0-or-later, with its default not taken.
 fn capped_dynamic(null: u32) -> u32 {
     static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
     // Even, so a table of two slots never straddles the end.
-    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
+    (asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 impl HostHeap {

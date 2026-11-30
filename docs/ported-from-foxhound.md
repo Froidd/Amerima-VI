@@ -24,13 +24,34 @@ Everything below is GPL-3.0-or-later, as this tree. Each port names its source.
 | What | Switch | Files | Measured, and by whom |
 |---|---|---|---|
 | **Float forms for NVIDIA.** The translator had none: only `set_host_rdna` / `VICTORY_RDNA_FLOAT` existed, and those forms are never written for another vendor, so on a GeForce every max/min/med3/legacy-product of the console was spelled out in operations every host agrees on | `VICTORY_HOST_FLOAT` | `victory-shader/src/emit/mod.rs`, `emit/lower.rs`, `victory-gpu/src/host.rs`, `indirect.rs`, `apps/victory/src/{translate,replay}.rs` | foxhound, RTX 4070 SUPER, replay 2 GB over the card's budget (**as an 8 GB card runs**): the title's pipelines 50.7 -> 40.3 and 44.4 -> 36.5 ms in two of four replays; the volumetric light pass 5.0 -> 1.2 ms, the tiled lighting 4.1 -> 0.2 ms. In the other two the old forms ran fast too |
-| **Descriptor slots on NVIDIA.** `dynamic_slots()` returned 2^18 flat on the capped-heap path and read no switch there, so the count could not even be raised from outside | `VICTORY_DYNAMIC_SLOTS` (now honoured; 393,216 by default) | `victory-gpu/src/descriptor/host.rs` | VIctory-NVIDIA d7c2d8a7: **up to 1,900 draws dropped in five seconds** at 262,144, **none** at 393,216, on a recorded walk. Matches this fork's own `n=13` "no free dynamic descriptor slots" warnings |
+| **Descriptor slots on NVIDIA.** `dynamic_slots()` returned 2^18 flat on the capped-heap path and **read no switch there**, so the count could not be changed from outside on the one host where it is scarce. The switch works now; **the default is unchanged** (see the warning below) | `VICTORY_DYNAMIC_SLOTS` (now honoured) | `victory-gpu/src/descriptor/host.rs` | VIctory-NVIDIA d7c2d8a7: **up to 1,900 draws dropped in five seconds** at 262,144, **none** at 393,216, on a recorded walk where no title slot past 475,711 was asked for. Matches this fork's own `n=13` "no free dynamic descriptor slots" warnings — but see below |
 | **Unchanged CPU-written planes not uploaded again.** Every single-level linear R8 texture was filled into an upload buffer by every list that used it, every frame, changed or not. `VICTORY_TEXTURE_SAME` does not cover this path: it asks about the levels of *tiled* textures | `VICTORY_PLANE_SAME` | `victory-gpu/src/texture.rs` | foxhound, a world cutscene with **no video playing**: a fifth of the submitting thread's samples were `fill_plane`; 21 % -> 2 %, the cutscene's frames 48-69 -> 33-43 ms |
 | **Plane uploads off the runtime's mapping lock**, read without it first | `VICTORY_PLANE_PIN` | `victory-gpu/src/texture.rs` | foxhound: 19 waits and 4.9 ms a frame of the submitting thread while a scene streams in |
 | **Retired objects dropped by a thread of their own**, not by the thread that lands flights and tells the title the card is done | `VICTORY_BURY_ASIDE` | `victory-gpu/src/host.rs` | foxhound, 60 frames of a scene's start: that stage 533 ms with twelve stalls of 10-27 ms -> about 100 ms with none or one |
 | **The water's tile lists, a slot per lane on 32-lane hosts.** The console reserved list slots for a whole wave at once; across two host waves that hand-over went wrong: two tiles in one slot, a tile in none — **the dark rectangles on open water** | `VICTORY_WATER_TILE_APPEND`, `VICTORY_WATER_LOCAL_PLAIN` | `victory-shader/src/emit/water_tile_append.rs` (new) | VIctory-NVIDIA 69e7e009 (xss3009) via foxhound: 28 of 3,334 entries repeats; `_Tiled_LocalLights` never ended on wave32 (its tiles kept **no** light) at 8.5 ms of the card for one dispatch; the frame 55.6 -> 45.9 ms |
 | **Every lane of the tiled water light programs writes its own froxel column** | `VICTORY_WATER_ALL_WRITE` | `victory-shader/src/emit/water_light_writers.rs` (new) | foxhound: the plain program's tiles left without light 384 of 3,334 -> 10 |
 | **Pipelines left out in release builds.** `VICTORY_SKIP_PIPELINES` only works in diagnostics builds, so a pass measured as not worth its card time could not be left out of a release build at all | `VICTORY_LEAVE_OUT` | `victory-gpu/src/pipeline/make.rs`, `scripts/play.ps1` | see below |
+
+### Why foxhound's descriptor-slot default was **not** taken
+
+foxhound and VIctory-NVIDIA both carry 393,216 dynamic slots. Taking that here
+would have been a regression, and it was nearly shipped as one:
+
+- These slots come out of the title's. On a heap capped at 1,000,000, 393,216
+  leaves the title 606,783.
+- **This fork has seen the title ask for slots up to about 720,000** (the comment
+  on `DYNAMIC`, from its own runs). 262,144 leaves 737,855, which just covers it.
+- A view index at or past the null slot is **clamped to the null slot**
+  (`probe_view_limit`). So with 393,216 the title's top slots would quietly read
+  the null descriptor: missing or wrong resources, with nothing in the log.
+
+720,000 of the title's and 393,216 of ours do not fit in 1,000,000. The two
+measurements come from different trees, scenes and console profiles (that one ran
+Series X at 1440p), so the foreign number does not override the local one. The
+default stays at 262,144 and the switch is now real: raise it with
+`VICTORY_DYNAMIC_SLOTS` and watch for missing textures and objects; leave it and
+watch the log for refused tables. On a card whose driver takes a heap of 2^21
+descriptors this path is not used at all and nothing here applies.
 
 ### Deliberate deviations from foxhound
 
@@ -119,5 +140,6 @@ Linux, which can typecheck Windows code but not link it, so:
 - Take the switches one at a time on the owner's save, as `docs/nvidia-plan.md`
   does. `VICTORY_HOST_FLOAT=0`, `VICTORY_PLANE_SAME=0`, `VICTORY_PLANE_PIN=1`,
   `VICTORY_BURY_ASIDE=0`, `VICTORY_WATER_TILE_APPEND=0`,
-  `VICTORY_WATER_ALL_WRITE=0`, `VICTORY_WATER_LOCAL_PLAIN=0` and
-  `VICTORY_DYNAMIC_SLOTS=262144` each put one of them back as it was.
+  `VICTORY_WATER_ALL_WRITE=0` and `VICTORY_WATER_LOCAL_PLAIN=0` each put one of
+  them back as it was. `VICTORY_DYNAMIC_SLOTS` needs no reverting: its default
+  is what the tree already did.
