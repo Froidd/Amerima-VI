@@ -58,3 +58,9 @@ memory and a six-core CPU; other PCs may want other settings.
 
 Press **Build** again: it runs `git pull` and builds. After an update that
 changes the shader translator, **Prepare shaders** once more.
+
+The update of 2026-11-30 (NVIDIA float forms and the water patches, see
+[docs/ported-from-foxhound.md](docs/ported-from-foxhound.md)) changes the
+translator, so **Prepare shaders** is needed once after it. Without it nothing
+breaks; the first minutes in the world just stutter while the shaders are
+translated.

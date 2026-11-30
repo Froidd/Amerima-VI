@@ -5,6 +5,8 @@
 # -Rtx4060      8 GB cards: Series S at 1080p, textures no larger than 1,024 texels and those past
 #               the card's memory in the PC's (on 8 GB they were black otherwise), the 4060's warm cache
 # -FullTextures with -Rtx4060: every texture level (sharper, but black surfaces on 8 GB)
+# -NoHeatHaze  leaves out the title's heat-haze / in-scattering pass: about 5.6 ms of the card a
+#              frame, and it smears blocks of pixels (water included). A quality option, off here
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -14,6 +16,7 @@ param(
     [switch]$RayTracing,
     [switch]$Rtx4060,
     [switch]$FullTextures,
+    [switch]$NoHeatHaze,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -22,6 +25,11 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
+    # The decal heap's CS_DefragHeap_ComputeRelocations: this fork refuses it anyway ("no wave32
+    # lowering for this wave64 program", docs/nvidia-plan.md goal 4), so naming it here only saves
+    # the translator the attempt and makes the gap deliberate. Where it does translate,
+    # readmet3xt-lab/foxhound measured it at 11.85 ms of the card a frame.
+    VICTORY_LEAVE_OUT = '02384a60fda6f2d0'
 }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
@@ -29,6 +37,8 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+# The heat-haze / in-scattering pass, which does run here.
+if ($NoHeatHaze) { $settings.VICTORY_LEAVE_OUT = $settings.VICTORY_LEAVE_OUT + ',731a39171b568298' }
 $console = @()
 if ($Rtx4060) {
     $console = @('--console', 'series-s')
