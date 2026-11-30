@@ -2,7 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 rem Play-VIctory.cmd [pareto-residency | rtx4060 | rtx4060-fast] [shaders]
 rem   shaders           (second argument) translate every shader of the game into the
-rem                     profile's cache with the profile's switches, instead of playing:
+rem                     profile's cache with the profile's switches, then make the pipelines
+rem                     earlier runs drew with (victory warm --used), instead of playing:
 rem                     a few minutes once, again after each change of the translator
 rem   pareto-residency  the RTX-tested residency settings (default)
 rem   rtx4060           8 GB cards (RTX 4060): 1080p, ray-traced light on, textures
@@ -116,8 +117,11 @@ rem The console the title is told it runs on (VICTORY_CONSOLE): series-s, its ch
 rem or series-x: finer shadows and detail, much slower; the title then upscales by itself (no DLSS).
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 if /i "%~2"=="shaders" (
-  "%runner%" shaders "%VICTORY_GAME_DIR%"
-  exit /b %errorlevel%
+  "%runner%" shaders "%VICTORY_GAME_DIR%" || exit /b
+  rem Then the pipelines earlier runs drew with, into the driver's cache, with this profile's switches:
+  rem a warm without them (VICTORY_COLOR_CLAMP, VICTORY_PROBE_RAYS are in the key) makes other pipelines.
+  "%runner%" warm --used
+  exit /b
 )
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute
 exit /b %errorlevel%
