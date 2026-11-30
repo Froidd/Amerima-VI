@@ -138,7 +138,7 @@ $y += 34
 # Profile
 $Profiles = @(
     @('rtx4060-fast', 'Fast (8 GB cards, no ray-traced light)'),
-    @('rtx4060', 'Full (8 GB cards, ray-traced light, slower)')
+    @('rtx4060', 'Full (ray-traced light: slower, may crash while loading; 32 GB RAM)')
 )
 [void](Add-Label 'Profile' $y $false)
 $profileBox = Add-Combo $y $Profiles 366
