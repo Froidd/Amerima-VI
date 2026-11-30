@@ -77,6 +77,15 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // And the three that patch the water programs for 32-lane hosts
+            // (`victory_shader::emit::water_tile_append`,
+            // `water_light_writers`). Each changes the console code before it
+            // is translated, so a cache made with one must not be served to a
+            // run without it: the fault readmet3xt-lab/foxhound's PR #25
+            // (tv7) fixed for its own pair of water switches.
+            "VICTORY_WATER_TILE_APPEND",
+            "VICTORY_WATER_LOCAL_PLAIN",
+            "VICTORY_WATER_ALL_WRITE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

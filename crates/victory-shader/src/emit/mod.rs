@@ -417,13 +417,27 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod water_light_writers;
+mod water_tile_append;
+
+/// Said once: a water patch of [`water_tile_append`] did not apply, so the
+/// program is translated as the title built it.
+fn once_water(said: &std::sync::atomic::AtomicBool, what: &str, error: ShaderError) {
+    // (This crate takes no logging dependency; the window shows its stderr.)
+    // A flag per call site: with one shared flag, a failure of the second
+    // patch was never said once the first had failed.
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{what}: this build of the title is not the one the patch was read in ({error:?})");
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -435,6 +449,33 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water's tile lists, a slot per lane on hosts of 32-lane waves
+    // ([`water_tile_append`]), and every lane of the tiled light programs
+    // writing its own froxel column ([`water_light_writers`]): the dark
+    // rectangles and slabs on open water on NVIDIA, and 8.5 ms of the card
+    // for one dispatch that never ended.
+    //
+    // A failed patch is said once and the program is left as it was, rather
+    // than refused as in foxhound: a build of the title whose body differs
+    // from the one these offsets were read in would otherwise generate no
+    // water tiles at all, which is worse than the fault being patched.
+    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
+        if water_tile_append::on()
+            && let Err(error) = water_tile_append::rewrite(&mut native)
+        {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            once_water(&SAID, "the water's tile lists are left as built", error);
+        }
+        if water_tile_append::local_plain()
+            && let Err(error) = water_tile_append::local_to_plain(&mut native)
+        {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            once_water(&SAID, "the water's tiles with local lights keep their own list", error);
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
