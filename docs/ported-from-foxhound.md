@@ -90,6 +90,50 @@ descriptors this path is not used at all and nothing here applies.
   PR #25 fixed for its own pair). `VICTORY_HOST_FLOAT` needs no entry: it reaches
   the key through `host_settings()` -> `host_rdna()`.
 
+## Second batch (2026-11-30), after three RTX 4070 Ti logs
+
+Three consecutive runs of the **pre-patch** tree on a friend's RTX 4070 Ti
+(`game-20261130-000829 / -001201 / -001512`, 186 / 55 / 203 s) changed the
+priorities. What they show:
+
+- 0-159 s of the first run sit at a locked **30.0 fps / 33.3 ms** (menus and
+  cutscenes, the title's own interval). The world arrives at 159 s and runs at
+  **3.4-9.6 fps**, recovering to 13-17 fps by the end of the third run.
+- The same **six** compute programs are refused every run with "no wave32
+  lowering for this wave64 program", and their draws are dropped: one frame went
+  **894 draws with 471 dropped** for want of a host pipeline.
+- All three end in the **same** failure: `a host command list did not close
+  (0x80070057): a command recorded into it was invalid`.
+- "the card has no room for new ones" **8, 6 and 29** times, growing run over
+  run; 26,214 texture slots waiting in the first.
+
+Two things were ported from that:
+
+| What | Switch | Why |
+|---|---|---|
+| **The four transmission volumetrics kernels and the four GPU particle emitters widened** | (`VICTORY_WAVE_WIDE`) | Four of the six refusals are the water kernels — including the two `water_light_writers` rewrites, which never reached the rewrite because the program was refused first. All eight are groups of 64, which this tree's `widen()` already handled: only the digest list was missing, so there is no signature change |
+| **No room in the card within 256 MB of its budget** | `VICTORY_ROOM_REAL` | The state all three runs die in. Here it is better than foxhound's: `room()` is `card_room() \|\| ram_room()`, so with `VICTORY_TEXTURE_RAM=1` the texture goes to the PC's memory instead of staying black. Not applied under `VICTORY_TEXTURE_SPILL=1`, whose point is to exceed the budget |
+
+**What the logs do not let me claim.** Whether `VICTORY_ROOM_REAL` ends that
+crash is unknown: a command list that will not close is not the same signature
+as the device hang foxhound fixed with it. And the crash itself is not diagnosed
+— the message says what would: a diagnostics build with `VICTORY_D3D12_DEBUG=1`
+names the invalid command.
+
+Two readings of these logs that looked like findings and were **wrong**, kept
+here so they are not made again:
+
+- Gaps of 1.03 s between log lines are not stalls. The log writes a block of
+  statistics once a second; the gap is that interval.
+- 2,000-3,000 "first bind pipeline" lines per run do not mean the driver
+  recompiled them. `pipeline::bound` logs the first time *this process* binds a
+  pipeline, compiled or served from the 350 MB library. The library loads in all
+  three runs.
+
+The sixth refused program, `CS_DefragHeap_ComputeRelocations`, is groups of 128
+and stays refused: it needs foxhound's `with_pair_meetings`, absent here, and
+widening it only to leave its pipeline out is what it already does.
+
 ## Not ported, and why
 
 - **`VICTORY_FAULT_ASK` (11-15 ms a frame on the title's threads in a cutscene).**

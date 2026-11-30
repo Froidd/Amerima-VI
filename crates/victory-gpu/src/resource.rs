@@ -1769,15 +1769,68 @@ pub(crate) fn card_room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, shared_budget, shared_used]) => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let credited = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            used < budget / 100 * room_percent()
-                || spill() && used + shared_used < budget / 100 * room_percent() + shared_budget / 2
+            let fits = credited < budget / 100 * room_percent();
+            // The card's memory in use as the *system* counts it, against
+            // what lies free inside our texture blocks (`VICTORY_ROOM_REAL`,
+            // on unless `=0`). The rule above credits that free space as
+            // room, which it is only for a texture that fits a hole; past
+            // the budget the system moves the card's memory into the PC's.
+            // With this there is no room in the card either while what is in
+            // use is within [`REAL_MARGIN`] of the budget.
+            //
+            // readmet3xt-lab/foxhound turned it on for its issues #27 and #29,
+            // device hangs and "out of VRAM" with the card at 99-100 % of its
+            // budget and "room" still said; on its 12 GB bench frame times did
+            // not change. Locally, the three RTX 4070 Ti runs of 2026-11-29
+            // (logs 000829 / 001201 / 001512) each end in the same host GPU
+            // failure after this exact state: "a texture already on the card is
+            // brought up to date although the card has no room for new ones"
+            // 8, 6 and 29 times, 26,214 texture slots waiting in the first.
+            // **Whether it ends that failure is not known** -- a command list
+            // that will not close (0x80070057) is not the same signature as a
+            // device hang -- so this is a candidate, not a proven fix.
+            //
+            // Not applied where `VICTORY_TEXTURE_SPILL=1` asks to go past the
+            // budget on purpose: that switch's whole point is to exceed it.
+            // And unlike foxhound's, saying no here is not the end of the
+            // matter: [`room`] is `card_room() || ram_room()`, so with
+            // `VICTORY_TEXTURE_RAM=1` the texture is made in the PC's memory
+            // and read over the bus -- slower to sample, not black.
+            if fits && !spill() && used + REAL_MARGIN > budget {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                if on {
+                    return false;
+                }
+            }
+            fits || spill() && credited + shared_used < budget / 100 * room_percent() + shared_budget / 2
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room in the card ([`card_room`]).
+#[cfg(windows)]
+const REAL_MARGIN: u64 = 256 << 20;
+/// Since the start: askings of [`card_room`] that found room by the free
+/// space in texture blocks alone, with the card's memory in use at its
+/// budget.
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
 /// `VICTORY_TEXTURE_SPILL=1`: past the card's share ([`room`]), host copies
 /// of textures go on being made while the card's and the shared memory in use
