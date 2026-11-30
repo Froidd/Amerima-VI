@@ -251,7 +251,18 @@ pub fn run(
         victory_shader::emit::set_host_max_wave(n);
     }
     // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
-    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `VICTORY_HOST_NVIDIA=0`: not as for an NVIDIA card either.
+    //
+    // NVIDIA is the default here where RDNA was not asked for, because this
+    // fork's runs are on NVIDIA and the cache keys on which float forms were
+    // written (`translation_fingerprint` -> `host_rdna`): translated for no
+    // host in particular, every shader this command prepares would be
+    // translated again by the run that needs it, which is the whole point of
+    // preparing them. Where `--pipelines` makes a device below, its real
+    // vendor overrides this.
+    let rdna = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
+    victory_shader::emit::set_host_rdna(rdna);
+    victory_shader::emit::set_host_nvidia(!rdna && std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v != "0"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
