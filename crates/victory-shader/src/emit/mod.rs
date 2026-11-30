@@ -465,10 +465,11 @@ mod water_tile_append;
 
 /// Said once: a water patch of [`water_tile_append`] did not apply, so the
 /// program is translated as the title built it.
-fn once_water(what: &str, error: ShaderError) {
+fn once_water(said: &std::sync::atomic::AtomicBool, what: &str, error: ShaderError) {
     // (This crate takes no logging dependency; the window shows its stderr.)
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // A flag per call site: with one shared flag, a failure of the second
+    // patch was never said once the first had failed.
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!("{what}: this build of the title is not the one the patch was read in ({error:?})");
     }
 }
@@ -505,12 +506,14 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         if water_tile_append::on()
             && let Err(error) = water_tile_append::rewrite(&mut native)
         {
-            once_water("the water's tile lists are left as built", error);
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            once_water(&SAID, "the water's tile lists are left as built", error);
         }
         if water_tile_append::local_plain()
             && let Err(error) = water_tile_append::local_to_plain(&mut native)
         {
-            once_water("the water's tiles with local lights keep their own list", error);
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            once_water(&SAID, "the water's tiles with local lights keep their own list", error);
         }
     }
     if lower::host_max_wave() == 32 && water_light_writers::on() {
@@ -658,11 +661,11 @@ pub fn emit(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-                    // Tiled (5dc3b25986622949), Tiled_LocalLights (6f225b641c5b0708):
-                    // the two the water patches of `water_light_writers` rewrite, which
-                    // only reach that rewrite once they translate at all.
+                    // Tiled (5dc3b25986622949): the one `water_light_writers`
+                    // rewrites, which only reached that rewrite once it translates
+                    // at all. (`Tiled_LocalLights`, 6f225b641c5b0708, is below:
+                    // widening it is only safe with its tiles taken away.)
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
-                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     // Submerged (926c46bab3b86bd6), VolumePortalsOnly (a10179ab7eda0dc3),
                     // as named in the 1.0.2.1 archive. The latter digest is from
                     // trustno1-coder/VIctory-NVIDIA#101.
@@ -678,7 +681,19 @@ pub fn emit(
                     | [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2]
                     | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
                     | [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd]
-            );
+            )
+            // `Tiled_LocalLights` (6f225b641c5b0708) only while its tiles are
+            // taken away from it ([`water_tile_append::local_plain`], on by
+            // default). Widened it translates, but it does **not end** on a
+            // 32-lane host: its lanes loop until the translation's round limit
+            // stops them, so the tiles keep no light anyway and the one
+            // dispatch costs 8.5 ms of the card (readmet3xt-lab/foxhound,
+            // capture-4). Refused it costs nothing. So with
+            // `VICTORY_WATER_LOCAL_PLAIN=0` widening it would be **worse than
+            // leaving it refused**, which is where this tree started.
+            || water_tile_append::local_plain()
+                && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+                && c.digest == [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6];
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions

@@ -1682,7 +1682,12 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(DYNAMIC << 2)
     });
-    if null < PORTABLE_VIEWS {
+    // `null == 0` is "no null slot": the heap is made as `count + extra`
+    // ([`HostHeap::new`]), not cut to a limit, so there is nothing to share
+    // out and [`capped_dynamic`]'s `.min(null)` would hand back **no dynamic
+    // slots at all**. That path keeps [`DYNAMIC`], as it always did, through
+    // the expression below.
+    if null != 0 && null < PORTABLE_VIEWS {
         return capped_dynamic(null);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
