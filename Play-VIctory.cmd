@@ -60,6 +60,10 @@ rem Six cores, twelve threads: fewer threads of ours than the 8 and 8 tuned on 8
 rem (the frame 158 -> 120 ms in the owner's save, 1% low 0.9 -> 2.1 fps).
 if not defined VICTORY_THIN_THREADS set "VICTORY_THIN_THREADS=5"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=4"
+rem A frame more in the submission line: the title's threads waited 40-60 ms a frame at presents for the
+rem frame before to be sent (rtx4060-fast, 2026-11-30); with 2 they make the next one meanwhile, one frame
+rem later on screen. VICTORY_SUBMIT_FRAMES=1: as before.
+if not defined VICTORY_SUBMIT_FRAMES set "VICTORY_SUBMIT_FRAMES=2"
 if /i "%profile%"=="rtx4060" if not defined VICTORY_BVH_BUILDER set "VICTORY_BVH_BUILDER=1"
 rem Rays off: the screen probes' BVH ray tracing (f22a76fcb967ee59) walks structures nothing built; the owner found it
 rem behind NPCs' stretched vertices and black flicker in shops. VICTORY_SKIP_PIPELINES=none runs it again.
