@@ -599,12 +599,48 @@ pub fn emit(
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
+        // The four transmission volumetrics kernels in build 1.0.2.1 also
+        // have LDS reads and writes in a single lane-branch region. Keep
+        // this digest-scoped: independent half-waves can't exchange there.
+        //
+        // Why they are here: a run on an RTX 4070 Ti of 2026-11-29 refused all
+        // four ("no wave32 lowering for this wave64 program") and **dropped
+        // their dispatches' draws every frame** -- 471 of 894 draws in one
+        // frame of that log went without a host pipeline. Widened they
+        // translate. The `CS_DefragHeap_ComputeRelocations` of that same log
+        // (groups of 128) is deliberately **not** here: it would need
+        // foxhound's `with_pair_meetings`, which this tree has no equivalent
+        // of, and widening it only to leave its pipeline out
+        // (`VICTORY_LEAVE_OUT`, the rtx4060 profiles) is the outcome it
+        // already has while refused, minus the attempt.
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-            );
+                    // Tiled (5dc3b25986622949): the one `water_light_writers`
+                    // rewrites, which only reached that rewrite once it translates
+                    // at all. (`Tiled_LocalLights`, 6f225b641c5b0708, is below:
+                    // widening it is only safe with its tiles taken away.)
+                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
+                    // Submerged (926c46bab3b86bd6), VolumePortalsOnly (a10179ab7eda0dc3),
+                    // as named in the 1.0.2.1 archive. The latter digest is from
+                    // trustno1-coder/VIctory-NVIDIA#101.
+                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
+            )
+            // `Tiled_LocalLights` (6f225b641c5b0708) only while its tiles are
+            // taken away from it ([`water_tile_append::local_plain`], on by
+            // default). Widened it translates, but it does **not end** on a
+            // 32-lane host: its lanes loop until the translation's round limit
+            // stops them, so the tiles keep no light anyway and the one
+            // dispatch costs 8.5 ms of the card (readmet3xt-lab/foxhound,
+            // capture-4). Refused it costs nothing. So with
+            // `VICTORY_WATER_LOCAL_PLAIN=0` widening it would be **worse than
+            // leaving it refused**, which is where this tree started.
+            || water_tile_append::local_plain()
+                && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+                && c.digest == [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6];
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
