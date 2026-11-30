@@ -36,6 +36,11 @@ if not defined VICTORY_TEXTURE_DROP_MIPS set "VICTORY_TEXTURE_DROP_MIPS=4"
 if not defined VICTORY_TEXTURE_DROP_MIPS_FLOOR set "VICTORY_TEXTURE_DROP_MIPS_FLOOR=1024"
 rem A CPU read waits for the card only where shaders wrote lately (+20 % in light scenes).
 if not defined VICTORY_LEARNED_WRITES set "VICTORY_LEARNED_WRITES=1"
+rem The decal heap's CS_DefragHeap_ComputeRelocations (02384a60fda6f2d0): this fork refuses it anyway
+rem ("no wave32 lowering for this wave64 program"), so naming it only saves the translator the attempt
+rem and makes the gap deliberate. Add ,731a39171b568298 to leave out the heat-haze / in-scattering
+rem pass as well: about 5.6 ms of the card a frame, and it smears blocks of pixels (water included).
+if not defined VICTORY_LEAVE_OUT set "VICTORY_LEAVE_OUT=02384a60fda6f2d0"
 rem The memory manager (docs\artificial-uma.md): card memory held under its budget, no residency waits
 rem for private memory, and windows in private memory read by the card in place, not copied.
 if not defined VICTORY_UMA set "VICTORY_UMA=1"
