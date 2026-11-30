@@ -322,6 +322,19 @@ function Set-Switches($s) {
     }
 }
 
+# The title and our copies of its memory commit about 23 GB (22.8 GB measured on a 32 GB PC). Below
+# 28 GB of RAM plus page file, buffers are refused (0x8007000E) or paging stalls the card past its
+# timeout entering the world (0x887A0006): both seen on a 16 GB PC with a small page file.
+function Check-Memory {
+    $gb = [math]::Round((Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize / 1MB)
+    if ($gb -ge 28) { return $true }
+    $text = "This PC can hold $gb GB (RAM plus page file). The game needs about 28 GB and crashes with less.`n`n" +
+        "Raise the page file: press Windows, type 'advanced system settings', then Performance Settings, " +
+        "Advanced, Virtual memory, Change. Untick Automatic, choose the fastest drive, Custom size " +
+        "32768 to 49152 MB, Set, OK, and restart the PC.`n`nPlay anyway?"
+    return [System.Windows.Forms.MessageBox]::Show($text, 'AMERIMA-VI', 'YesNo', 'Warning') -eq 'Yes'
+}
+
 function Check-Game($s) {
     if (-not $s.GameDir -or -not (Test-Path (Join-Path $s.GameDir 'game_scarlett_master.exe'))) {
         [System.Windows.Forms.MessageBox]::Show('Pick the game folder: the one that holds game_scarlett_master.exe.', 'AMERIMA-VI') | Out-Null
@@ -371,8 +384,9 @@ $play = Add-Button 'PLAY' 202 {
     $s = Current-Settings
     Save-Settings $s
     if (-not (Check-Game $s)) { return }
+    if (-not (Check-Memory)) { return }
     Set-Switches $s
-    $run = "`"$Batch`" $($s.Profile)"
+    $run ="`"$Batch`" $($s.Profile)"
     if ($s.WriteLog) {
         $logs = Join-Path $Root 'logs'
         if (-not (Test-Path $logs)) { New-Item -ItemType Directory -Path $logs | Out-Null }
