@@ -566,8 +566,81 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
+    // before). The caller is the thread that lands flights and tells the
+    // title the card is done: in readmet3xt-lab/foxhound's run opt2-tl the
+    // timeline's stage "read-backs, telling the title" took 15 to 27 ms ten
+    // times in 2.4 s with nothing of its own parts inside (some 20,000 slot
+    // references a frame released here, and host copies whose release frees
+    // their memory), and the title's blocking waits for the next landing
+    // stood behind it. Over 60 frames of a scene's start that stage went
+    // from 533 ms with twelve stalls of 10 to 27 ms to about 100 ms with
+    // none or one. Dropped later is as safe as dropped now: nothing names
+    // these objects any more.
+    //
+    // But not much later: what waits to be dropped holds the card's memory,
+    // which an 8 GB card has least of. So while more than [`BURY_MOST`]
+    // objects wait for it the caller drops its own, as before. (At the
+    // helpers' priority and with a bound of 40,000 the caller's stalls were
+    // back there; the bound is far now, the priority normal.)
+    //
+    // Ported from readmet3xt-lab/foxhound `crates/victory-gpu/src/host.rs`
+    // (`bury`), GPL-3.0-or-later; without its diagnostics-only `bury_timed`.
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    let aside = ASIDE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                for gone in receiver {
+                    let _dropping = crate::timeline::span("retired objects dropped");
+                    let n = gone.len() as u64;
+                    drop(gone);
+                    BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(sender))
+    });
+    match aside {
+        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+            let n = done.len() as u64;
+            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+            BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
+            // (The thread gone, which it never is: here.)
+            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+                BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                drop(back.0);
+            }
+        }
+        _ => {
+            if aside.is_some() {
+                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(1000) {
+                    tracing::info!(
+                        times = n,
+                        waiting = BURY_WAITING.load(Ordering::Relaxed),
+                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                    );
+                }
+            }
+            drop(done);
+        }
+    }
 }
+
+/// Retired objects handed to the thread that drops them and not dropped yet
+/// ([`bury`]); the most there were, and how often the caller dropped its own
+/// because more than [`BURY_MOST`] waited.
+static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Some fifty frames' worth of what a frame retires (some 20,000 slot
+/// references).
+const BURY_MOST: u64 = 1_000_000;
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
