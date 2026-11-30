@@ -48,6 +48,15 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The title frame in which a thread first waited for it (`u64::MAX`:
+    /// none yet). A pipeline is waited for in one frame only: one the
+    /// worker has not made within that frame's budget (a slow or stuck
+    /// driver compile) is dropped in later frames until it is made, instead
+    /// of taking the whole budget again in every frame that draws with it
+    /// (fxceless/victory-fork #1234, issue #1181: felt as a freeze while the
+    /// player moves). Passes over the screen still wait in every frame.
+    /// `VICTORY_PIPELINE_WAIT_EVERY_FRAME=1`: every pipeline, as before.
+    waited_frame: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -75,6 +84,10 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
         if builder {
             return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
+        }
+        // `VICTORY_PROBE_RAYS=1`: made, against empty structures.
+        if victory_shader::emit::probe_rays() {
+            return false;
         }
         std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
     });
@@ -130,6 +143,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_frame: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -236,12 +250,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// The programs of `p`, as the log names them (stage and hash).
-pub(crate) fn names(p: &Pending) -> String {
-    let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
-    names.join(", ")
-}
-
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -256,21 +264,10 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-<<<<<<< HEAD
-    // A pipeline `VICTORY_SKIP_PIPELINES` names is not started early
-    // either: the early list keeps what an earlier run drew with, skipped
-    // or not, and the host compile the skip avoids would run here.
-    #[cfg(windows)]
-    if super::skipped_shader(&p.shaders).is_some() {
-        return;
-    }
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
-=======
     if p.left_out.is_some() {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
->>>>>>> nvidia-lowmem
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -284,6 +281,25 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// of waiting in every frame in which pipelines were being made (runs
 /// 34-49: "2504 ms waiting for pipelines" in each such frame).
 /// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
+/// Whether a pipeline is waited for in every frame that draws with it (the
+/// old behaviour), not only in the first one that had budget for it.
+fn wait_every_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
+}
+
+/// Claims frame `frame` as the one in which `p` is waited for; whether
+/// `frame` is (or already was) that frame.
+fn claim_wait(p: &Pending, frame: u64) -> bool {
+    if wait_every_frame() || p.screen {
+        return true;
+    }
+    match p.waited_frame.compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(first) => first == frame,
+    }
+}
+
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
@@ -307,14 +323,16 @@ fn wait(p: &Pending, frame: u64) {
             *spent = (frame, Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1);
+        // Claimed only with time left, so a pipeline first bound when the
+        // frame's budget is spent keeps its one wait for a later frame.
+        if left.is_zero() || !claim_wait(p, frame) {
+            return;
+        }
         if shared {
             spent.1 += left;
         }
         left
     };
-    if left.is_zero() {
-        return;
-    }
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -518,19 +536,11 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
-<<<<<<< HEAD
-                // A worker translates the pipeline's programs: as much stack
-                // as `victory precompile` gives the same work.
-                .stack_size(crate::shader_cache::TRANSLATOR_STACK)
-                .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-=======
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
                     let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
->>>>>>> nvidia-lowmem
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;

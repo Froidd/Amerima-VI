@@ -305,6 +305,16 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            // Below the title's threads and the submitting one, which the
+            // frame waits for more than for a list's translation
+            // (`VICTORY_LIST_LOW=0`: normal). adanaport/adanaport e47bfa0:
+            // in-run A/B 37.2 -> 36.3 ms a frame. Six cores here, five of
+            // these threads.
+            if std::env::var_os("VICTORY_LIST_LOW").is_none_or(|v| v != "0") {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -357,6 +367,7 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    kinds_line(frames);
 }
 
 #[inline]
@@ -469,6 +480,25 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const EXTERNAL: u64 = after(17);
+
+/// Host work put in a title list in place of a console call
+/// (`crate::upscale`: the FidelityFX upscaling, DLSS): run where the stream
+/// is translated, in order, on the list it is translated onto.
+pub(crate) type External = Box<dyn FnOnce(This) + Send>;
+
+/// Writes `work` into the stream of `this` if its calls are written down;
+/// gives it back otherwise (the caller runs it at once). A recording let go
+/// of before it is translated drops nothing: the work is leaked, a box.
+pub(crate) fn external(this: This, work: External) -> Result<(), External> {
+    let front = front(this);
+    if front.recording.is_none() || front.closed {
+        return Err(work);
+    }
+    let boxed: Box<External> = Box::new(work);
+    front.put(EXTERNAL, &[Box::into_raw(boxed) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -699,10 +729,20 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             held(uploads).push(block);
             continue;
         }
+        if op == EXTERNAL {
+            // SAFETY: made by `external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut External) };
+            if !skip {
+                work(list);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        let began = std::time::Instant::now();
         if run_plain(op, list, w) {
+            note_op(op, began);
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -781,6 +821,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+        note_op(op, began);
     }
     (calls, closed)
 }
@@ -909,4 +950,78 @@ mod tests {
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }
+}
+
+/// What a translated call was, for [`kinds_line`]: draws and dispatches,
+/// indirect executions, state a draw binds (tables, constants, views,
+/// pipeline, buffers, viewports), targets and clears, copies, barriers with
+/// writes, waits and syncs, and the rest (resets, closes).
+const KIND_NAMES: [&str; 7] = ["draws and dispatches", "indirect", "binding state", "targets and clears", "copies", "barriers, writes and waits", "the rest"];
+
+fn kind_of(op: u64) -> usize {
+    let is = |p: Plain| op == p as u64;
+    if is(Plain::DRAW) || is(Plain::DRAW_INDEXED) || is(Plain::DISPATCH) || is(Plain::DISPATCH_X) || is(Plain::DISPATCH_MESH) || is(Plain::DISPATCH_MESH_X) {
+        0
+    } else if is(Plain::EXECUTE_INDIRECT) {
+        1
+    } else if is(Plain::COMPUTE_TABLE)
+        || is(Plain::GRAPHICS_TABLE)
+        || is(Plain::COMPUTE_CONSTANT)
+        || is(Plain::GRAPHICS_CONSTANT)
+        || is(Plain::COMPUTE_VIEW)
+        || is(Plain::GRAPHICS_VIEW)
+        || is(Plain::SET_PIPELINE)
+        || is(Plain::TOPOLOGY)
+        || is(Plain::STENCIL_REF)
+        || is(Plain::DEPTH_BOUNDS)
+        || [COMPUTE_CONSTANTS, GRAPHICS_CONSTANTS, INDEX_BUFFER, VERTEX_BUFFERS, VIEWPORTS, SCISSORS, BLEND_FACTOR, HEAPS].contains(&op)
+    {
+        2
+    } else if [TARGETS, CLEAR_RTV, CLEAR_DSV].contains(&op) {
+        3
+    } else if is(Plain::COPY_BUFFER)
+        || is(Plain::COPY_RESOURCE)
+        || is(Plain::COPY_RESOURCE_X)
+        || is(Plain::COPY_MEMORY)
+        || is(Plain::RESOLVE)
+        || is(Plain::RESOLVE_QUERIES)
+        || op == COPY_TEXTURE
+    {
+        4
+    } else if is(Plain::WRITE32) || is(Plain::WRITE64) || is(Plain::WAIT_VALUE) || is(Plain::WAIT_VALUE64) || is(Plain::SYNC) || [BARRIER, BARRIER_GROUPS].contains(&op) {
+        5
+    } else {
+        6
+    }
+}
+
+/// Since the last frame line, by [`kind_of`]: calls, then nanoseconds.
+static KINDS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+#[inline]
+fn note_op(op: u64, began: std::time::Instant) {
+    let k = kind_of(op);
+    KINDS[k].fetch_add(1, Relaxed);
+    KINDS[7 + k].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// For the frame lines: where the translating threads' time went, by kind of call.
+pub(crate) fn kinds_line(frames: f64) {
+    let s: Vec<u64> = KINDS.iter().map(|c| c.swap(0, Relaxed)).collect();
+    if s[..7].iter().all(|&n| n == 0) {
+        return;
+    }
+    let parts: Vec<String> = (0..7)
+        .filter(|&k| s[k] != 0)
+        .map(|k| {
+            format!(
+                "{} {:.0} a frame, {:.1} ms ({:.2} us each)",
+                KIND_NAMES[k],
+                s[k] as f64 / frames,
+                s[7 + k] as f64 / 1e6 / frames,
+                s[7 + k] as f64 / 1000.0 / s[k] as f64
+            )
+        })
+        .collect();
+    tracing::info!("list calls translated per frame, all threads, by kind (VICTORY_THIN): {}", parts.join("; "));
 }

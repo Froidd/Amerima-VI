@@ -54,11 +54,6 @@ type Out = *mut *mut c_void;
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
-    }
-    // SAFETY: checked non-null; the title passes room for a pointer.
-    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if iid == FACTORY => {
@@ -1541,17 +1536,8 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
-<<<<<<< HEAD
-/// Win32 `ERROR_INVALID_USER_BUFFER`: a read whose destination the kernel
-/// may not write.
-const INVALID_USER_BUFFER: i32 = 1784;
-/// Reads that met a guarded destination and went through memory of ours
-/// (see `read_into`); said once, then counted.
-static GUARDED_READS: AtomicU64 = AtomicU64::new(0);
-=======
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
->>>>>>> nvidia-lowmem
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1572,39 +1558,6 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
-<<<<<<< HEAD
-            Ok(n) => done += n,
-            // The kernel refuses a destination it may not write: a block of
-            // it is read-only, guarded again by a copy of the GPU side
-            // between our announcement of the write and the read (or through
-            // another view of its pages). The rest is read into memory of
-            // ours and copied in, which faults into the guard like any
-            // write of the title's.
-            Err(error) if error.raw_os_error() == Some(INVALID_USER_BUFFER) => {
-                let n = GUARDED_READS.fetch_add(1, Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!(reads = n, "dstorage: reads into guarded title memory went through memory of ours");
-                }
-                let mut held = vec![0u8; out.len() - done];
-                let mut got = 0;
-                let read = loop {
-                    if got == held.len() {
-                        break Ok(());
-                    }
-                    match file.seek_read(&mut held[got..], request.offset + (done + got) as u64) {
-                        Ok(0) => break Err(END_OF_FILE),
-                        Ok(n) => got += n,
-                        Err(error) => break Err(from_win32(&error)),
-                    }
-                };
-                if let Err(hr) = read {
-                    break Err(hr);
-                }
-                out[done..].copy_from_slice(&held);
-                done = out.len();
-            }
-            Err(error) => break Err(from_win32(&error)),
-=======
             Ok(n) => {
                 done += n;
                 continue;
@@ -1625,7 +1578,6 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         );
         if tries == READ_RETRIES {
             break Err(from_win32(&error));
->>>>>>> nvidia-lowmem
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
@@ -1715,21 +1667,12 @@ fn into_pages(
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
     let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
-<<<<<<< HEAD
-    let mut tries = 0u32;
-    while written.is_err() && tries < retries {
-=======
     let mut tries = 0;
     while !written && tries < retries {
->>>>>>> nvidia-lowmem
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
-<<<<<<< HEAD
-    if let Err(error) = written {
-        let given_up = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;
-=======
     if written {
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
@@ -1739,7 +1682,6 @@ fn into_pages(
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
->>>>>>> nvidia-lowmem
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
         // is a model or texture that silently holds whatever its pages
@@ -1748,28 +1690,10 @@ fn into_pages(
             offset,
             len,
             pages = pages.len(),
-            %error,
-            tries,
-            given_up,
-            on_a_retry = RETRIED[0].load(Ordering::Relaxed),
-            "dstorage: a destination's physical pages could not be written, retries used up (VICTORY_DSTORAGE_RETRIES); its request fails"
+            "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
         );
-        return Err(E_INVALIDARG);
+        Err(E_INVALIDARG)
     }
-    if tries > 0 {
-        let on_a_retry = RETRIED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::info!(
-            offset,
-            len,
-            tries,
-            on_a_retry,
-            given_up = RETRIED[1].load(Ordering::Relaxed),
-            "dstorage: a destination's physical pages written after a retry"
-        );
-    }
-    // As above, after the write that succeeded.
-    super::xmem::pages_written(pages, offset, n);
-    Ok(())
 }
 
 /// The page numbers `list` holds now, one per 64 KiB of destination.
@@ -1855,27 +1779,6 @@ mod tests {
         let mut factory = std::ptr::null_mut();
         assert_eq!(DStorageGetFactory(&FACTORY, &mut factory), S_OK);
         factory
-    }
-
-    #[test]
-    fn a_refused_factory_interface_clears_the_out_pointer() {
-        // `_COM_Outptr_`: *ppv is null on failure, not the caller's stale value.
-        let unknown = Guid::new(0, 0, 0, [0; 8]);
-        let mut out = 0x1234 as *mut c_void;
-        assert_eq!(DStorageGetFactory(&unknown, &mut out), E_NOINTERFACE);
-        assert!(out.is_null());
-
-        let mut out = 0x1234 as *mut c_void;
-        assert_eq!(
-            DStorageGetFactory(std::ptr::null(), &mut out),
-            E_NOINTERFACE
-        );
-        assert!(out.is_null());
-
-        assert_eq!(
-            DStorageGetFactory(&FACTORY, std::ptr::null_mut()),
-            E_INVALIDARG
-        );
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {

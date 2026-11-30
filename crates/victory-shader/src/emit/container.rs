@@ -50,31 +50,6 @@ impl SigElement {
         }
     }
 
-    fn semantic_name(&self) -> &str {
-        match self.kind {
-            1 => "SV_VertexID",
-            2 => "SV_InstanceID",
-            3 => "SV_Position",
-            4 => "SV_RenderTargetArrayIndex",
-            5 => "SV_ViewportArrayIndex",
-            6 => "SV_ClipDistance",
-            7 => "SV_CullDistance",
-            10 => "SV_PrimitiveID",
-            12 => "SV_SampleIndex",
-            13 => "SV_IsFrontFace",
-            14 => "SV_Coverage",
-            15 => "SV_InnerCoverage",
-            16 => "SV_Target",
-            17 => "SV_Depth",
-            18 => "SV_DepthLessEqual",
-            19 => "SV_DepthGreaterEqual",
-            20 => "SV_StencilRef",
-            28 => "SV_Barycentrics",
-            30 => "SV_CullPrimitive",
-            _ => &self.name,
-        }
-    }
-
     fn sig_comp(&self) -> u32 {
         match self.comp {
             1 | 5 => 1, // bool and u32
@@ -85,8 +60,7 @@ impl SigElement {
     }
 
     fn mask(&self) -> u8 {
-        let col = if self.row.is_some() { self.col } else { 0 };
-        ((1u8 << self.cols) - 1) << col
+        ((1u8 << self.cols) - 1) << self.col
     }
 }
 
@@ -97,14 +71,8 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
-<<<<<<< HEAD
-    // the semantic's canonical string, which is one static string per system
-    // value); the rows sorted by register (unallocated last), breaking ties
-    // by semantic-name offset (`DxilContainerAssembler`'s `sort_sig`).
-=======
     // the semantic's string, which is one static string per system value);
     // the rows sorted by register (unallocated last), then name offset.
->>>>>>> nvidia-lowmem
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -115,10 +83,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         match shared {
             Some(j) => offsets.push(offsets[j]),
             None => {
-                let name = e.semantic_name();
                 offsets.push(next);
-                next += name.len() as u32 + 1;
-                names.push(name);
+                next += e.name.len() as u32 + 1;
+                names.push(&e.name);
             }
         }
     }
@@ -126,11 +93,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
-        let used = if e.row.is_some() {
-            e.usage << e.col
-        } else {
-            e.usage
-        };
+        let used = e.usage << e.col;
         let rw = if input { used } else { !used & 0xf };
         for v in [
             0,
@@ -267,17 +230,20 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             );
         }
     }
-    // Names of arbitrary semantics (system values and unnamed ones use
-    // ""), then indices. Validators before 1.8 compare this part byte for
-    // byte with their own, which writes every name again, repeats
-    // included; 1.8 compares by content and takes either.
+    // Names of arbitrary semantics (system values use ""), then indices.
     let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
-        let name = if e.kind == 0 && !e.name.is_empty() {
-            strings.extend(e.name.bytes().chain([0]));
-            strings.len() - e.name.len() - 1
+        let name = if e.kind == 0 {
+            let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
+            match find(&strings, &needle) {
+                Some(at) => at,
+                None => {
+                    strings.extend(&needle);
+                    strings.len() - needle.len()
+                }
+            }
         } else {
             0
         };
@@ -334,6 +300,10 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     out
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -449,54 +419,6 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 mod tests {
     use super::*;
 
-    /// DXC writes one PSV0 name per named arbitrary element, in element
-    /// order and repeats included, and validators before 1.8 refuse the
-    /// part otherwise ("Pipeline State Validation does not match").
-    #[test]
-    fn psv_names_repeat_as_dxc_writes_them() {
-        let el = |name: &str, index, kind, row| SigElement {
-            name: name.into(),
-            index,
-            kind,
-            comp: 9,
-            interp: 0,
-            row: Some(row),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        };
-        let inputs = [el("TEXCOORD", 0, 0, 0), el("TEXCOORD", 1, 0, 1)];
-        let outputs = [
-            el("SV_Position", 0, 3, 0),
-            el("TEXCOORD", 0, 0, 1),
-            el("", 2, 0, 2),
-            el("COLOR", 0, 0, 3),
-        ];
-        let part = psv(&Psv {
-            stage: 1,
-            flag: true,
-            inputs: &inputs,
-            outputs: &outputs,
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        let u32_at = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
-        // Runtime info size and info, no bindings, then the strings.
-        let at = 4 + u32_at(0) as usize + 4;
-        let len = u32_at(at) as usize;
-        let strings = &part[at + 4..at + 4 + len];
-        assert_eq!(strings, b"\0TEXCOORD\0TEXCOORD\0TEXCOORD\0COLOR\0\0\0");
-        let at = at + 4 + len;
-        let elements = at + 4 + 4 * u32_at(at) as usize + 4;
-        let names: Vec<u32> = (0..6).map(|i| u32_at(elements + 16 * i)).collect();
-        assert_eq!(names, [1, 10, 0, 19, 0, 28]);
-    }
-
     #[test]
     fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
         let integer = SigElement {
@@ -566,75 +488,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    /// DXC's `DxilProgramSignatureWriter` (`sort_sig`) orders elements sharing
-    /// a register by semantic-name offset rather than start column, writes
-    /// canonical system-value strings regardless of input casing, and leaves
-    /// unallocated elements' component and usage masks unshifted.
-    #[test]
-    fn signature_matches_dxc_row_order_and_canonical_system_names() {
-        let pos = SigElement {
-            name: "SV_POSITION".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 4,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0b0011,
-            half: false,
-        };
-        // Declared first in HLSL (`TEXCOORD0`, 1 float packed at `.w`), before
-        // `TEXCOORD1` (3 floats packed at `.xyz`) in the same register row.
-        let tc0 = SigElement {
-            name: "TEXCOORD".into(),
-            index: 0,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(1),
-            col: 3,
-            cols: 1,
-            usage: 0b0001,
-            half: false,
-        };
-        let tc1 = SigElement {
-            name: "TEXCOORD".into(),
-            index: 1,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(1),
-            col: 0,
-            cols: 3,
-            usage: 0b0111,
-            half: false,
-        };
-        let unallocated = SigElement {
-            name: "sv_sampleindex".into(),
-            index: 0,
-            kind: 12,
-            comp: 5,
-            interp: 1,
-            row: None,
-            col: 2,
-            cols: 1,
-            usage: 0b0001,
-            half: false,
-        };
-        let bytes = signature(&[pos, tc0, tc1, unallocated], true);
-        let parsed = crate::emit::signature(&bytes).unwrap();
-        assert_eq!(parsed.len(), 4);
-        assert_eq!(parsed[0].name, "SV_Position");
-        // Row 1 keeps element order (`TEXCOORD0` at col 3 before `TEXCOORD1` at col 0).
-        assert_eq!((parsed[1].index, parsed[1].col, parsed[1].cols), (0, 3, 1));
-        assert_eq!((parsed[2].index, parsed[2].col, parsed[2].cols), (1, 0, 3));
-        // Unallocated element last, canonical name, unshifted mask & usage.
-        assert_eq!(parsed[3].name, "SV_SampleIndex");
-        assert_eq!((parsed[3].row, parsed[3].col, parsed[3].cols), (None, 0, 1));
-        assert_eq!(bytes[8 + 32 * 3 + 24], 0b0001);
-        assert_eq!(bytes[8 + 32 * 3 + 25], 0b0001);
     }
 }

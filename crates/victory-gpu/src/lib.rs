@@ -45,6 +45,9 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod land;
+/// `VICTORY_LAND_NOT`: host copies only shaders use keep what they wrote on the card.
+#[cfg(windows)]
+mod landnot;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -62,6 +65,7 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -88,6 +92,14 @@ pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
+mod uma;
+/// The title's FidelityFX upscaler, served by us (`VICTORY_FFX=1`, DLSS stage D1).
+#[cfg(windows)]
+pub mod upscale;
+/// DLSS through NVIDIA Streamline (`VICTORY_DLSS=1`, stage D2; after trustno1-coder/VIctory-NVIDIA).
+#[cfg(windows)]
+mod streamline;
+#[cfg(windows)]
 mod upload;
 #[cfg(windows)]
 mod watch;
@@ -95,9 +107,6 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-<<<<<<< HEAD
-pub use host::{on_failure, set_caption_extra};
-=======
 pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
@@ -112,9 +121,17 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
->>>>>>> nvidia-lowmem
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+/// Whether the runtime should make the title's page pool of committed
+/// sections (with `VICTORY_UMA=1` unless `VICTORY_UMA_COMMIT=0`), which the
+/// card can also copy from with `VICTORY_UMA_DMA=1` (the memory manager's
+/// stage 3, `docs/artificial-uma.md`).
+#[cfg(windows)]
+pub fn title_sections_committed() -> bool {
+    uma::dma::sections_committed()
+}
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

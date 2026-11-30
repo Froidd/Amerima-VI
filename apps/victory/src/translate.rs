@@ -1,7 +1,7 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,13 +71,6 @@ struct Tally {
     ms_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
-    /// Console wave64 compute programs given another form for a host of
-    /// 32-lane waves (`emit::take_wave_form`), by form.
-    wave_forms: BTreeMap<String, usize>,
-    /// Of those, the ones in an approximate form (each host wave taking its
-    /// own wave-wide results), by what keeps them from the exact one, with
-    /// the first such program.
-    approximate: BTreeMap<&'static str, (usize, String)>,
     /// With `--list`: one line per program and outcome.
     list: bool,
     lines: Vec<String>,
@@ -141,12 +134,6 @@ impl Tally {
             *self.exports.entry(k).or_default() += n;
         }
         self.lines.extend(other.lines);
-        for (form, n) in other.wave_forms {
-            *self.wave_forms.entry(form).or_default() += n;
-        }
-        for (reason, (n, example)) in other.approximate {
-            self.approximate.entry(reason).or_insert((0, example)).0 += n;
-        }
         for (reason, (n, example)) in other.failed {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
@@ -287,79 +274,46 @@ pub fn run(
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
-    let dump = FailDump::from_env();
-    // One tally and one set of checks per worker, made once: a host device
-    // and a validator per file made a folder of single containers (a run's
-    // `shader-requests`) translate on one thread at a time, most of it
-    // spent making devices.
-    let workers: Vec<Mutex<(Tally, Checks)>> = (0..threads.max(1))
-        .map(|_| {
-            Mutex::new((
-                Tally {
-                    list,
-                    ..Tally::default()
-                },
-                Checks {
-                    keep: (!pairs.is_empty()).then(|| kept.clone()),
-                    validator: validate
-                        .then(|| Validator::load(dll.as_deref()).ok())
-                        .flatten(),
-                    host: pipelines
-                        .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                        .flatten(),
-                },
-            ))
-        })
-        .collect();
-    let files: Vec<PathBuf> = paths
-        .iter()
-        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok))
-        .filter(|e| e.file_type().is_file() && e.metadata().map_or(0, |m| m.len()) <= MAX_FILE)
-        .map(walkdir::DirEntry::into_path)
-        .collect();
-    // Files of one container are shared out among the workers; a file of
-    // several (an engine archive) is left for after, when its containers
-    // are shared out among them.
-    let next = AtomicUsize::new(0);
-    let several = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for worker in &workers {
-            s.spawn(|| {
-                let (t, checks) = &mut *lock(worker);
-                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(data) = std::fs::read(path) else {
-                        continue;
-                    };
-                    match &sources(&data)[..] {
-                        [] => {}
-                        [one] => translate(one, path, &seen, dump.as_ref(), t, checks),
-                        _ => lock(&several).push(path),
-                    }
+    let total = Mutex::new(Tally::default());
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let jobs = sources(&data);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|| {
+                        let mut t = Tally {
+                            list,
+                            ..Tally::default()
+                        };
+                        let mut checks = Checks {
+                            keep: (!pairs.is_empty()).then(|| kept.clone()),
+                            validator: validate
+                                .then(|| Validator::load(dll.as_deref()).ok())
+                                .flatten(),
+                            host: pipelines
+                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                                .flatten(),
+                        };
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                        }
+                        lock(&total).merge(t);
+                    });
                 }
             });
         }
-    });
-    for path in several.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        let Ok(data) = std::fs::read(path) else {
-            continue;
-        };
-        let jobs = sources(&data);
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for worker in workers.iter().take(jobs.len()) {
-                s.spawn(|| {
-                    let (t, checks) = &mut *lock(worker);
-                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        translate(job, path, &seen, dump.as_ref(), t, checks);
-                    }
-                });
-            }
-        });
     }
-    let mut t = Tally::default();
-    for worker in workers {
-        t.merge(worker.into_inner().unwrap_or_else(|e| e.into_inner()).0);
-    }
+    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
@@ -424,21 +378,6 @@ pub fn run(
                 _ => "not emitted".to_owned(),
             };
             println!("pair {v} + {p}: {made}");
-        }
-    }
-    if !t.wave_forms.is_empty() {
-        println!(
-            "wave64       {} compute programs in another form for 32-lane waves, {} of them approximate (each host wave takes its own wave-wide results)",
-            t.wave_forms.values().sum::<usize>(),
-            t.approximate.values().map(|a| a.0).sum::<usize>()
-        );
-        for (form, n) in &t.wave_forms {
-            println!("  {n:>7}  form: {form}");
-        }
-        let mut approximate: Vec<_> = t.approximate.iter().collect();
-        approximate.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
-        for (reason, (n, example)) in approximate {
-            println!("  {n:>7}  approximate: {reason}  (e.g. {example})");
         }
     }
     let mut lines = t.lines;
@@ -519,7 +458,6 @@ fn translate(
     source: &Source,
     path: &Path,
     seen: &Mutex<HashSet<blake3::Hash>>,
-    dump: Option<&FailDump>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -586,76 +524,20 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    let before = dump.map(|_| FailDump::counts(&t.failed));
+    // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
+    // has them (`.cdxil`), to work on a translator gap offline
+    let dump = std::env::var_os("VICTORY_FAIL_DUMP");
+    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     translate_programs(&container, programs, &example, t, checks);
-    if let (Some(dump), Some(before)) = (dump, before) {
-        dump.record(&before, &t.failed, &bytes);
-    }
-}
-
-/// `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
-/// has them (`.cdxil`), to work on a translator gap offline. The count is kept for the whole
-/// command, across files and threads (each thread's tally only sees its own containers).
-struct FailDump {
-    dir: PathBuf,
-    /// Reason → samples handed out so far.
-    taken: Mutex<HashMap<String, usize>>,
-}
-
-impl FailDump {
-    const PER_REASON: usize = 3;
-
-    fn from_env() -> Option<Self> {
-        std::env::var_os("VICTORY_FAIL_DUMP").map(|dir| Self::new(dir.into()))
-    }
-
-    fn new(dir: PathBuf) -> Self {
-        Self { dir, taken: Mutex::new(HashMap::new()) }
-    }
-
-    /// Programs per reason in a tally, to compare after one container.
-    fn counts(failed: &BTreeMap<String, (usize, String)>) -> BTreeMap<String, usize> {
-        failed.iter().map(|(k, v)| (k.clone(), v.0)).collect()
-    }
-
-    /// Writes the container once for each reason that stopped one of its programs (`failed`
-    /// grew from `before`), while that reason has fewer than three samples.
-    fn record(
-        &self,
-        before: &BTreeMap<String, usize>,
-        failed: &BTreeMap<String, (usize, String)>,
-        bytes: &[u8],
-    ) {
-        for (reason, (n, _)) in failed {
-            if *n > before.get(reason).copied().unwrap_or(0)
-                && let Some(name) = self.claim(reason)
-            {
-                let _ = std::fs::create_dir_all(&self.dir);
-                let _ = std::fs::write(self.dir.join(name), bytes);
+    if let (Some(dir), Some(before)) = (dump, before) {
+        for (reason, (n, _)) in &t.failed {
+            let was = before.get(reason).copied().unwrap_or(0);
+            if *n > was && was < 3 {
+                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
             }
         }
-    }
-
-    /// The next sample's file name for `reason`, or `None` once it has three. The name is
-    /// the reason made safe for a path, plus a hash of the whole reason so that reasons
-    /// alike up to the cut or the replaced characters get files of their own.
-    fn claim(&self, reason: &str) -> Option<String> {
-        let slot = {
-            let mut taken = lock(&self.taken);
-            let n = taken.entry(reason.to_owned()).or_default();
-            if *n >= Self::PER_REASON {
-                return None;
-            }
-            *n += 1;
-            *n - 1
-        };
-        let stem: String = reason
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .take(60)
-            .collect();
-        let hash = &blake3::hash(reason.as_bytes()).to_hex()[..8];
-        Some(format!("{stem}_{hash}_{slot}.cdxil"))
     }
 }
 
@@ -686,12 +568,6 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         None
                     }
                 };
-                // The programs of the title's ray tracing, found by what
-                // they use (`victory_shader::marks`).
-                let marks = victory_shader::marks::Marks::of(&p, &program, res.as_ref());
-                if t.list && marks.any() {
-                    t.lines.push(format!("{} {:?}  marks: {marks}", example(), p.stage));
-                }
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
                 let mut raised = None;
@@ -729,26 +605,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    let emitted = emit::emit(container, &p, &program, &s, &i, &r);
-                    // The form a wave64 program got on a host of 32-lane waves, and whether
-                    // that form computes what the console does.
-                    if let (Some(form), Ok(_)) = (emit::take_wave_form(), &emitted) {
-                        let threads = match p.io {
-                            victory_shader::native::StageIo::Cs(cs) => cs.threads,
-                            _ => [0; 3],
-                        };
-                        let [x, y, z] = threads;
-                        *t.wave_forms.entry(form.form.clone()).or_default() += 1;
-                        let mut line = format!("{}  wave64 form: {}; threads {x}x{y}x{z}", label(), form.form);
-                        if let Some((offset, what)) = form.approximate {
-                            line.push_str(&format!("; approximate: at {offset:#x}: {what}"));
-                            t.approximate.entry(what).or_insert_with(|| (0, label())).0 += 1;
-                        }
-                        if t.list {
-                            t.lines.push(line);
-                        }
-                    }
-                    match emitted {
+                    match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
@@ -808,12 +665,6 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         console[k] += 1;
     }
     let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
-    // A compute program's group size: with a dispatch's group count (the
-    // timing table's notes) it says how many threads a pass runs.
-    if let victory_shader::native::StageIo::Cs(cs) = native.io {
-        let [x, y, z] = cs.threads;
-        line.push_str(&format!("\tthreads={x}x{y}x{z}"));
-    }
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
         line.push_str(&format!("\t{name}={n}"));
     }
@@ -1092,113 +943,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-<<<<<<< HEAD
-    use std::collections::BTreeMap;
-    use std::path::Path;
-
-    use super::FailDump;
-
-    /// A fresh tally's failures after one container, as each file's workers start with.
-    fn failed(reasons: &[&str]) -> BTreeMap<String, (usize, String)> {
-        let mut f = BTreeMap::new();
-        for r in reasons {
-            f.entry(r.to_string()).or_insert((0, String::new())).0 += 1;
-        }
-        f
-    }
-
-    /// A fresh folder of this test's own under the system's temporary
-    /// folder, removed when dropped.
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new(test: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("victory-fail-dump-{}-{test}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Scratch(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// The files written, by name.
-    fn samples(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return BTreeMap::new();
-        };
-        entries
-            .flatten()
-            .map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                (name, std::fs::read(e.path()).unwrap())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn fail_dump_keeps_first_three_of_a_reason_across_inputs() {
-        let tmp = Scratch::new("three");
-        let dump = FailDump::new(tmp.path().to_owned());
-        // Five inputs (files, or workers of one file), each with a tally of its own, whose
-        // container fails with the same reason; the first one's container fails twice.
-        let reason = "unsupported opcode V_FOO";
-        for i in 0..5u8 {
-            let f = failed(&[reason, reason][..if i == 0 { 2 } else { 1 }]);
-            dump.record(&BTreeMap::new(), &f, &[i]);
-        }
-        let got = samples(tmp.path());
-        let mut kept: Vec<_> = got.values().cloned().collect();
-        kept.sort();
-        assert_eq!(kept, [vec![0], vec![1], vec![2]], "{:?}", got.keys());
-    }
-
-    #[test]
-    fn fail_dump_names_reasons_that_sanitize_alike_apart() {
-        let tmp = Scratch::new("alike");
-        let dump = FailDump::new(tmp.path().to_owned());
-        let long = "x".repeat(60);
-        let (a, b) = (format!("{long}a"), format!("{long}b"));
-        let reasons = ["bad operand: v0", "bad operand; v0", &a, &b];
-        for (i, r) in (0u8..).zip(reasons) {
-            dump.record(&BTreeMap::new(), &failed(&[r]), &[i]);
-        }
-        let got = samples(tmp.path());
-        assert_eq!(got.len(), 4, "{:?}", got.keys());
-    }
-
-    #[test]
-    fn fail_dump_only_counts_reasons_the_container_added() {
-        let tmp = Scratch::new("added");
-        let dump = FailDump::new(tmp.path().to_owned());
-        // `a` was in the tally before this container; only `b` is its failure.
-        dump.record(&FailDump::counts(&failed(&["a"])), &failed(&["a", "b"]), b"c");
-        let got = samples(tmp.path());
-        assert_eq!(got.len(), 1);
-        assert!(got.keys().all(|k| k.starts_with("b_")), "{:?}", got.keys());
-    }
-
-    #[test]
-    fn fail_dump_slots_are_distinct_between_threads() {
-        let dump = FailDump::new(Path::new("unused").to_owned());
-        let names: Vec<_> = std::thread::scope(|s| {
-            let all: Vec<_> = (0..8).map(|_| s.spawn(|| dump.claim("r"))).collect();
-            all.into_iter().filter_map(|h| h.join().unwrap()).collect()
-        });
-        let mut distinct = names.clone();
-        distinct.sort();
-        distinct.dedup();
-        assert_eq!((names.len(), distinct.len()), (3, 3), "{names:?}");
-=======
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
@@ -1215,6 +959,5 @@ mod tests {
             ),
             "{err}"
         );
->>>>>>> nvidia-lowmem
     }
 }

@@ -15,6 +15,22 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// This process's working set and private bytes, in MiB: how much of the
+/// PC's memory is ours when it runs short.
+fn process_mib() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a correctly sized structure the call fills.
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(), c.cb) == 0 {
+            return (0, 0);
+        }
+        ((c.WorkingSetSize as u64) >> 20, (c.PrivateUsage as u64) >> 20)
+    }
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -113,8 +129,12 @@ pub(crate) fn refresh() {
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
+            let (working_set_mib, private_mib) = process_mib();
             tracing::warn!(
                 pid = std::process::id(),
+                working_set_mib,
+                private_mib,
+                total_mib = status.ullTotalPhys >> 20,
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,

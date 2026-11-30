@@ -207,11 +207,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-<<<<<<< HEAD
-    rage_debug_info(image.base(), image.info().size_of_image as usize);
-=======
     poke(image.base(), image.info().size_of_image as usize);
->>>>>>> nvidia-lowmem
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -259,66 +255,6 @@ fn watch(base: usize, size: usize) {
     });
 }
 
-<<<<<<< HEAD
-/// Debugging aid: `VICTORY_RAGE_DEBUGINFO=<seconds>` has the title write
-/// its own "DEBUG INFO" block (the one its crash handler attaches: frame,
-/// streaming requests, tile heap, memory, mission, camera, pools) every that
-/// many seconds, into our log. The builder is the title's routine at
-/// `VICTORY_RAGE_DEBUGINFO_RVA` (hex; 0x21b9a40 in 1.0.2.1), called with a
-/// writer of ours `{ buf, cap, used }`. Each section takes its cache's lock
-/// with a try-lock and skips it when busy, so the call never waits on the
-/// title; its formatting goes through one global buffer of the title's, so
-/// only this thread calls it.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn rage_debug_info(base: usize, size: usize) {
-    let Some(every) = std::env::var("VICTORY_RAGE_DEBUGINFO").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
-        return;
-    };
-    let rva = std::env::var("VICTORY_RAGE_DEBUGINFO_RVA")
-        .ok()
-        .and_then(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .unwrap_or(0x21b9a40);
-    if rva >= size || every == 0 {
-        return;
-    }
-    #[repr(C)]
-    struct Writer {
-        buf: *mut u8,
-        cap: u64,
-        used: u64,
-    }
-    std::thread::spawn(move || {
-        // SAFETY: an address inside the title image; the title's routine of
-        // this type (one pointer argument, Windows x64 convention).
-        let build: extern "system" fn(*mut Writer) = unsafe { std::mem::transmute(base + rva) };
-        let mut buf = vec![0u8; 64 * 1024];
-        // Leave the title's start-up alone.
-        std::thread::sleep(std::time::Duration::from_secs(every.max(20)));
-        loop {
-            let mut w = Writer { buf: buf.as_mut_ptr(), cap: (buf.len() - 1) as u64, used: 0 };
-            build(&mut w);
-            let used = (w.used as usize).min(buf.len() - 1);
-            let text = String::from_utf8_lossy(&buf[..used]);
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                eprintln!("RAGE: {line}");
-            }
-            // The figures worth seeing while playing, in the window's caption.
-            let field = |key: &str| {
-                text.lines()
-                    .find_map(|l| l.trim().strip_prefix(key))
-                    .map(|v| v.split(" [").next().unwrap_or("").trim().to_owned())
-                    .unwrap_or_default()
-            };
-            let tile = field("TileHeap:").replace("used (", "").replace("Mb) - total (", "/").replace("Mb)", " MB");
-            victory_hle::set_caption_extra(format!(
-                " | RAGE frame {} stream {} tileheap {} {}",
-                field("Frame:"),
-                field("Streaming Requests:"),
-                tile,
-                field("Game State:")
-            ));
-            std::thread::sleep(std::time::Duration::from_secs(every));
-=======
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
@@ -343,7 +279,6 @@ fn poke(base: usize, size: usize) {
                 unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
->>>>>>> nvidia-lowmem
         }
     });
 }
@@ -551,12 +486,18 @@ fn apply_title_patches(
     let patches = title_patches(
         build,
         // `VICTORY_TITLE_PATCHES=0`: none of the known build's patches (for
-        // whoever brings the title's FSR 4 path up).
-        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0"),
+        // whoever brings the title's FSR 4 path up). Left out too with
+        // `VICTORY_FFX=1`: the title then takes its FidelityFX path, which
+        // `victory_gpu::upscale` serves (the known patches are the upscaler
+        // choice only).
+        std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0")
+            && std::env::var("VICTORY_FFX").as_deref() != Ok("1"),
         // `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`: more, for
         // experiments; each checked like the known ones.
         &std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default(),
     )?;
+    let mut patches = patches;
+    patches.extend(upscaler_mode_patches(prepared)?);
     if patches.is_empty() {
         return Ok(());
     }
@@ -734,61 +675,81 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
     anyhow::bail!("running titles requires Windows")
 }
 
-/// Bytes as lower-case hex.
+/// `VICTORY_DLSS_MODE` (dlaa, quality, balanced, performance,
+/// ultraperformance) with `VICTORY_FFX=1`: the title's FidelityFX path
+/// renders its scene at that mode's scale of the output (1, 2/3, 0.58,
+/// 1/2, 1/3; the Series S stock is quality, 1280x720 for 1920x1080), and
+/// notes the mode. Every place is checked against the stock bytes' BLAKE3
+/// first (no bytes of the title are kept here). From
+/// trustno1-coder/VIctory-NVIDIA's `native_1440p::prepare_upscaler`
+/// (after DexNom's `prepare_fsr_4k`, GPL-3.0-or-later), without its
+/// renderer selection (a Series S picks the FidelityFX path itself).
 #[cfg(windows)]
-fn hex_str(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The known build's code patches (`VICTORY_TITLE_PATCHES=0`: none), then
-/// any from `VICTORY_TITLE_PATCH=<rva>:<old hex>:<new hex>,...`. The old
-/// bytes must be there (another build of the title is refused), and the
-/// patched copy has a file name of its own.
-#[cfg(windows)]
-fn apply_title_patches(
-    prepared: &mut victory_loader::PreparedImage,
-    build: Option<&victory_game::KnownBuild>,
-) -> Result<()> {
-    let mut patches = Vec::new();
-    let mut names = Vec::new();
-    if std::env::var("VICTORY_TITLE_PATCHES").as_deref() != Ok("0") {
-        for p in build.map_or(&[][..], |b| b.patches) {
-            patches.push((p.rva, p.expect.to_vec(), p.write.to_vec()));
-            names.push(p.name.to_owned());
-        }
+fn upscaler_mode_patches(prepared: &victory_loader::PreparedImage) -> Result<Vec<TitlePatch>> {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const UPSCALER_SIZING: u32 = 0x028e_f69a;
+    const STOCK_UPSCALER_SIZING: &str = "2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd";
+    const NATIVE_LOAD: u32 = 0x028e_f6a8;
+    const STOCK_NATIVE_LOAD: &str = "2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5";
+    const SCALED_LOAD: u32 = 0x028e_f6b2;
+    const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
+    const UPSCALER_SCALE: u32 = 0x0615_d95c;
+    const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+    let Ok(name) = std::env::var("VICTORY_DLSS_MODE") else {
+        return Ok(Vec::new());
+    };
+    if std::env::var("VICTORY_FFX").as_deref() != Ok("1") {
+        return Ok(Vec::new());
     }
-    let spec = std::env::var("VICTORY_TITLE_PATCH").unwrap_or_default();
-    for one in spec.split(',').filter(|p| !p.trim().is_empty()) {
-        let parts: Vec<&str> = one.split(':').collect();
-        anyhow::ensure!(
-            parts.len() == 3,
-            "VICTORY_TITLE_PATCH entry is not <rva>:<old>:<new>: {one}"
-        );
-        let rva = u32::from_str_radix(parts[0].trim().trim_start_matches("0x"), 16)?;
-        patches.push((rva, from_hex(parts[1])?, from_hex(parts[2])?));
-        names.push("VICTORY_TITLE_PATCH".to_owned());
+    let (ffx_mode, scale) = match name.trim().to_ascii_lowercase().as_str() {
+        "dlaa" | "native" => (0u8, 1.0f32),
+        "quality" => (1, 2.0 / 3.0),
+        "balanced" => (2, 0.58),
+        "performance" => (3, 0.5),
+        "ultraperformance" | "ultra-performance" | "ultra_performance" => (4, 1.0 / 3.0),
+        other => anyhow::bail!("VICTORY_DLSS_MODE={other}: not one of dlaa, quality, balanced, performance, ultraperformance"),
+    };
+    anyhow::ensure!(
+        prepared.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "VICTORY_DLSS_MODE: the render size is only known for the retail build"
+    );
+    let bytes = |rva: u32, len: usize| -> Result<Vec<u8>> {
+        let at = prepared.info.rva_to_file_offset(rva).context("an upscaler field is not file-backed")? as usize;
+        Ok(prepared.bytes.get(at..at + len).context("an upscaler field past the file")?.to_vec())
+    };
+    let same = |rva: u32, len: usize, hash: &str| -> Result<Vec<u8>> {
+        let b = bytes(rva, len)?;
+        anyhow::ensure!(blake3::hash(&b).to_hex().as_str() == hash, "the upscaler code at +{rva:#x} is not the stock one");
+        Ok(b)
+    };
+    let sizing = same(UPSCALER_SIZING, 14, STOCK_UPSCALER_SIZING)?;
+    same(NATIVE_LOAD, 10, STOCK_NATIVE_LOAD)?;
+    same(SCALED_LOAD, 8, STOCK_SCALED_LOAD)?;
+    anyhow::ensure!(bytes(UPSCALER_SCALE, 4)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected upscaler scale");
+    let temporal = bytes(TEMPORAL_SCALE, 4)?;
+    let t = f32::from_le_bytes(temporal[..4].try_into().unwrap_or([0; 4]));
+    anyhow::ensure!(t == 2.0 / 3.0 || t == 1.0, "unexpected temporal scene scale {t}");
+    let mut out: Vec<TitlePatch> = Vec::new();
+    // `mov eax, mode; mov [r14+0x90], eax; jmp scaled`.
+    out.push((
+        format!("upscaler render size ({name})"),
+        UPSCALER_SIZING,
+        sizing,
+        vec![0xb8, ffx_mode, 0, 0, 0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0xeb, 0x0a],
+    ));
+    if ffx_mode != 1 {
+        // The jump leaves the native branch unreached: its load's operand
+        // becomes a literal of ours, which the scaled branch loads.
+        let literal = NATIVE_LOAD + 4;
+        out.push(("upscaler scale literal".into(), literal, bytes(literal, 4)?, scale.to_le_bytes().to_vec()));
+        let displacement = literal as i32 - (SCALED_LOAD as i32 + 8);
+        out.push((
+            "upscaler scaled load".into(),
+            SCALED_LOAD + 4,
+            bytes(SCALED_LOAD + 4, 4)?,
+            displacement.to_le_bytes().to_vec(),
+        ));
     }
-    if patches.is_empty() {
-        return Ok(());
-    }
-    prepared.patch(&patches)?;
-    for ((rva, old, new), name) in patches.iter().zip(names) {
-        println!(
-            "title patch    +{rva:#x} {name}: {} -> {}",
-            hex_str(old),
-            hex_str(new)
-        );
-    }
-    Ok(())
-}
-
-/// Bytes from hex digits.
-#[cfg(windows)]
-fn from_hex(s: &str) -> Result<Vec<u8>> {
-    let s = s.trim();
-    anyhow::ensure!(s.len().is_multiple_of(2), "odd hex length: {s}");
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
-        .collect()
+    out.push(("temporal scene scale".into(), TEMPORAL_SCALE, temporal, scale.to_le_bytes().to_vec()));
+    Ok(out)
 }

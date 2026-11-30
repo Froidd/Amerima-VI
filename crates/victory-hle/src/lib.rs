@@ -23,15 +23,11 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
-<<<<<<< HEAD
-pub use victory_gpu::set_caption_extra;
-=======
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
->>>>>>> nvidia-lowmem
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;

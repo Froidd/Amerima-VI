@@ -50,12 +50,6 @@ pub(crate) struct Staging {
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
-<<<<<<< HEAD
-    /// The title's levels the host texture leaves out
-    /// (`crate::resource::drop_levels`): host level `m` is title level
-    /// `m + drop`.
-    drop: u32,
-=======
     /// The first of them that is read and uploaded
     /// (`crate::resource::held_only`), the one the host copy begins at, and
     /// the bytes of title memory read.
@@ -68,7 +62,6 @@ pub(crate) struct Staging {
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
->>>>>>> nvidia-lowmem
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
@@ -98,21 +91,11 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
-<<<<<<< HEAD
-    /// The buffer's bytes as made (at least `bytes`): what it goes back to
-    /// the pool as ([`POOL`]).
-    capacity: u64,
-    /// Whether the buffer came from the pool and has not been detiled into
-    /// yet: it holds another texture's texels, which a refresh that does
-    /// not detile (a texture all zero, or not there yet) must not upload.
-    stale: std::sync::atomic::AtomicBool,
-=======
     /// Recorded for a one-shot decoration bake (`BAKING`): submission-time
     /// refresh must wait for title memory to stop remapping
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
->>>>>>> nvidia-lowmem
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -196,16 +179,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-<<<<<<< HEAD
-    // Host copies with other levels than each other's: filled from title
-    // memory instead (`crate::resource::drop_levels`).
-    if crate::resource::dropped(placed) != crate::resource::dropped(source) {
-        return false;
-    }
-=======
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
->>>>>>> nvidia-lowmem
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -373,7 +348,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
-/// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT=0` to wait).
+/// goes on without waiting for it (`VICTORY_TEXTURE_NO_WAIT=1`; off by
+/// default).
 ///
 /// A texture whose memory is all mapped is read in place, under a lock
 /// the runtime takes alone while it changes a mapping
@@ -385,7 +361,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// of it (1,345 of 1,381 ms; 3,630 of 3,708; the write-watch askings 3-12
 /// ms, the texture's own lock 0).
 ///
-/// With this on, the refresh asks for the lock without waiting. If the
+/// With the switch the refresh asks for the lock without waiting. If the
 /// runtime has it, the texture is read through the kernel instead, which
 /// needs no lock: it fails if a page is not there, and then the texture is
 /// left as it is and read at its next refresh, a frame later. A read
@@ -397,7 +373,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
@@ -440,13 +416,6 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sy
 /// its own time a frame beside 1,100-1,800 ms of "textures"): it waits.
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Since the last frame-rate line: texture refreshes that read title memory
-/// in place and so took [`crate::watch::title_memory_reading`], and those
-/// of them that found the runtime remapping (or about to) and waited; then
-/// the textures detiled and the microseconds the detiling took (the rest of
-/// a refresh is reading and hashing).
-pub(crate) static LOCK_TURNS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
@@ -512,147 +481,7 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
-        // The lists that recorded a copy from it held it until they were
-        // reset, after the card ran them: the card is done with it.
-        give_back(self.buffer.clone(), self.data, self.capacity);
     }
-}
-
-/// An upload buffer of a staging buffer let go, mapped, kept for another.
-struct Pooled {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-}
-
-// SAFETY: a buffer no list holds and no thread writes while it is pooled.
-unsafe impl Send for Pooled {}
-
-/// Upload buffers of staging buffers let go, by size class, oldest first
-/// in each, and their bytes.
-///
-/// A staging buffer was an upload buffer made for its texture and released
-/// with it. On the RTX 5070 making and mapping one costs 1.9 ms a megabyte
-/// and releasing it 1.2 more, whatever the heap flags (the system zeroes
-/// the pages), against 0.36 to write one already there (`upload_bench`:
-/// 1,000 buffers, 350 MB). The pass over the heap's textures makes up to
-/// 192 MB of them a frame (576 MB while it catches up), on the thread that
-/// records the frame: most of its 250-750 ms. Kept here, the next texture
-/// of the same size class takes one ([`class`]).
-///
-/// Most staging buffers live a frame (the pass lets go of what it uploaded,
-/// and a texture found changed is staged again), so the buffers given back
-/// last are the likeliest to be asked for: with the pool full, the oldest
-/// of the class holding the most bytes goes to make room. (Refusing the
-/// new one instead left the pool full of sizes no longer asked for: 5 % of
-/// buffers taken from it, 93 % released with it full.)
-struct Pool {
-    free: std::collections::BTreeMap<u64, std::collections::VecDeque<Pooled>>,
-    bytes: u64,
-}
-
-static POOL: Mutex<Pool> = Mutex::new(Pool {
-    free: std::collections::BTreeMap::new(),
-    bytes: 0,
-});
-
-/// The bytes a staging buffer of `size` is made with, so that buffers of
-/// nearby sizes are one class: whole 64 KiB up to 1 MiB (the system gives
-/// no less), then eight steps per power of two (at most an eighth unused).
-fn class(size: u64) -> u64 {
-    const LINE: u64 = 64 << 10;
-    let size = size.max(1);
-    if size <= 1 << 20 {
-        return size.next_multiple_of(LINE);
-    }
-    let step = (1u64 << (63 - size.leading_zeros())) / 8;
-    size.next_multiple_of(step)
-}
-
-/// Since the start: staging buffers made anew, taken from the pool, given
-/// back to it, and released because the pool was full.
-static POOL_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// The most bytes the pool keeps: `VICTORY_STAGING_POOL_MB` (512; 0 keeps
-/// none, and every staging buffer is made and released as before).
-fn pool_limit() -> u64 {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("VICTORY_STAGING_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20
-    })
-}
-
-/// An upload buffer of at least `size` bytes, its mapping, its bytes, and
-/// whether it was used before: from the pool, the last given back of the
-/// size's class, else made with the class's bytes.
-fn take(size: u64) -> Option<(ID3D12Resource, *mut u8, u64, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let capacity = class(size);
-    if pool_limit() > 0 {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = pool.free.get_mut(&capacity)
-            && let Some(p) = list.pop_back()
-        {
-            if list.is_empty() {
-                pool.free.remove(&capacity);
-            }
-            pool.bytes -= capacity;
-            POOL_COUNTS[1].fetch_add(1, Relaxed);
-            return Some((p.buffer, p.data, capacity, true));
-        }
-    }
-    let (buffer, data) = host()?.upload_buffer(capacity)?;
-    POOL_COUNTS[0].fetch_add(1, Relaxed);
-    Some((buffer, data, capacity, false))
-}
-
-/// A staging buffer's upload buffer, let go: kept in the pool, the oldest
-/// of the fullest class released while the pool is over its bytes. A
-/// buffer not of a class's size (or bigger than the whole pool) is released.
-fn give_back(buffer: ID3D12Resource, data: *mut u8, capacity: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let limit = pool_limit();
-    if capacity > limit || class(capacity) != capacity {
-        POOL_COUNTS[3].fetch_add(1, Relaxed);
-        return;
-    }
-    let mut released = Vec::new();
-    {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        while pool.bytes + capacity > limit {
-            let Some((&fullest, _)) = pool
-                .free
-                .iter()
-                .max_by_key(|&(&class, list)| class * list.len() as u64)
-            else {
-                break;
-            };
-            let list = pool.free.get_mut(&fullest).expect("the class just found");
-            if let Some(oldest) = list.pop_front() {
-                released.push(oldest);
-            }
-            if list.is_empty() {
-                pool.free.remove(&fullest);
-            }
-            pool.bytes -= fullest;
-        }
-        pool.bytes += capacity;
-        pool.free.entry(capacity).or_default().push_back(Pooled { buffer, data });
-    }
-    POOL_COUNTS[2].fetch_add(1, Relaxed);
-    POOL_COUNTS[3].fetch_add(released.len() as u64, Relaxed);
-    // Released outside the lock: a release costs about 1.2 ms a megabyte.
-    drop(released);
-}
-
-/// For the memory line: staging buffers made, taken from the pool, given
-/// back, released with the pool full; then the pool's buffers and bytes.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn pool_stats() -> [u64; 6] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = pool.free.values().map(|l| l.len() as u64).sum();
-    let [made, taken, given, released] = [0, 1, 2, 3].map(|i| POOL_COUNTS[i].load(Relaxed));
-    [made, taken, given, released, kept, pool.bytes]
 }
 
 /// For the memory line: staging buffers alive, their bytes, and how many
@@ -1404,14 +1233,6 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
-        // A buffer from the pool that this refresh did not detile into
-        // holds another texture's texels: zeros instead, as a buffer made
-        // anew has.
-        if self.stale.swap(false, Relaxed) {
-            // SAFETY: the mapped staging buffer, `bytes` long; written only
-            // here and in `detile`, both at submission under no other use.
-            unsafe { self.data.write_bytes(0, self.bytes as usize) };
-        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1444,12 +1265,6 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
-<<<<<<< HEAD
-        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let guard_on = *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"));
-        if let Some((now, written, guarded)) =
-            waited(1, || crate::watch::writes_since_kind(start, start + size, guard_on, last.asked))
-=======
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
@@ -1486,25 +1301,9 @@ impl Staging {
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
->>>>>>> nvidia-lowmem
         {
-            if !guarded {
-                if last.asked != 0 && written.is_empty() {
-                    return 0;
-                }
-                last.asked = now;
-                // Read through the copy, which stands unmapped pages: memory of
-                // big pools is too slow to ask page by page.
-                with_read(size, |read| {
-                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                    self.detile(read);
-                });
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-                return size;
-            }
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.is_empty();
+            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1539,20 +1338,12 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now(start, size) else {
+            let Some(mapped) = crate::watch::title_memory_reading_now() else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
-            use std::sync::atomic::Ordering::Relaxed;
-            LOCK_TURNS[0].fetch_add(1, Relaxed);
-            match crate::watch::title_memory_reading_now(start, size) {
-                Some(mapped) => mapped,
-                None => {
-                    LOCK_TURNS[1].fetch_add(1, Relaxed);
-                    waited(2, || crate::watch::title_memory_reading(start, size))
-                }
-            }
+            waited(2, crate::watch::title_memory_reading)
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
@@ -1698,14 +1489,6 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        let started = std::time::Instant::now();
-        self.detile_timed(tiled);
-        use std::sync::atomic::Ordering::Relaxed;
-        LOCK_TURNS[2].fetch_add(1, Relaxed);
-        LOCK_TURNS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    }
-
-    fn detile_timed(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1749,13 +1532,12 @@ impl Staging {
             }
             if let Err(e) =
                 self.layout
-                    .detile(tiled, mip + self.drop, slice, linear, pitch, pitch * rows as usize)
+                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
         }
-        self.stale.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2105,15 +1887,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-<<<<<<< HEAD
-    let (buffer, data, capacity, reused) = take(total)?;
-    crate::host::name(&buffer, || {
-        format!(
-            "staging of {resource:?} {}x{}x{} f{}",
-            d.Width, d.Height, d.DepthOrArraySize, d.Format.0
-        )
-    });
-=======
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -2124,7 +1897,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer_as(total, crate::uma::Purpose::TextureStaging)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -2134,7 +1907,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
->>>>>>> nvidia-lowmem
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
@@ -2148,10 +1920,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         footprints,
         rows,
         layout,
-<<<<<<< HEAD
-        mips: u32::from(d.MipLevels),
-        drop: crate::resource::drop_levels(&desc),
-=======
         mips,
         first,
         level0,
@@ -2159,7 +1927,6 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
->>>>>>> nvidia-lowmem
         bytes: total,
         memory,
         last: Mutex::default(),
@@ -2171,70 +1938,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
-<<<<<<< HEAD
-        capacity,
-        stale: std::sync::atomic::AtomicBool::new(reused),
-=======
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
->>>>>>> nvidia-lowmem
     });
     map.insert(resource as usize, s.clone());
     Some(s)
-}
-
-#[cfg(test)]
-mod pool_tests {
-    use super::{class, give_back, pool_limit, take};
-    use windows::core::Interface;
-
-    /// Classes are whole 64 KiB up to 1 MiB, then eighths of a power of
-    /// two, and hold the size asked.
-    #[test]
-    fn classes_hold_the_size_with_at_most_an_eighth_unused_past_a_megabyte() {
-        assert_eq!(class(1), 64 << 10);
-        assert_eq!(class(64 << 10), 64 << 10);
-        assert_eq!(class((64 << 10) + 1), 128 << 10);
-        assert_eq!(class(1 << 20), 1 << 20);
-        assert_eq!(class((1 << 20) + 1), (1 << 20) + (128 << 10));
-        for size in [(3 << 20) + 7, 37 << 20, (100 << 20) - 1, 1 << 30] {
-            let c = class(size);
-            assert!(c >= size && c - size <= size / 8, "{size} -> {c}");
-            assert_eq!(class(c), c, "a class is its own class");
-        }
-    }
-
-    /// A buffer given back is taken again for a size of its class, and not
-    /// for one of another class.
-    #[test]
-    fn a_buffer_given_back_is_taken_again_for_its_class() {
-        if pool_limit() == 0 {
-            return;
-        }
-        // A size no other test asks for, so that none takes it meanwhile.
-        const SIZE: u64 = (37 << 20) + 12_345;
-        let Some((buffer, data, capacity, reused)) = take(SIZE) else {
-            eprintln!("no device; skipped");
-            return;
-        };
-        assert!(!reused, "nothing of that size was given back");
-        assert_eq!(capacity, class(SIZE));
-        let raw = buffer.as_raw();
-        give_back(buffer, data, capacity);
-        // The next class up, and far smaller: made anew.
-        let (bigger, data_b, cap_b, reused_b) = take(capacity + 1).unwrap();
-        assert!(!reused_b && bigger.as_raw() != raw);
-        let (small, data_s, cap_s, reused_s) = take(SIZE / 2).unwrap();
-        assert!(!reused_s && small.as_raw() != raw);
-        // Another size of its class: that buffer, mapped as it was.
-        let (again, data_a, cap_a, reused_a) = take(capacity - 1).unwrap();
-        assert!(reused_a);
-        assert_eq!((again.as_raw(), data_a, cap_a), (raw, data, capacity));
-        // SAFETY: the mapping of a buffer of `cap_a` bytes.
-        unsafe { data_a.write_bytes(0xa5, cap_a as usize) };
-        for (b, d, c) in [(bigger, data_b, cap_b), (small, data_s, cap_s), (again, data_a, cap_a)] {
-            give_back(b, d, c);
-        }
-    }
 }
 
 #[cfg(test)]

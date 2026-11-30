@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# AVX2, BMI1/2 and FMA throughout (x86-64-v3: Intel Haswell / AMD Zen and
+# newer; the owner's i5-12400 has them): the submission thread's dword
+# scans and hashing auto-vectorize. After Gonzamen/VIctory-NVIDIA-8GB
+# 35565a2. A PC without AVX2 needs this removed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

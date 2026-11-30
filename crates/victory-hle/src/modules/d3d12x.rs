@@ -78,20 +78,6 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
-/// `victory precompile`: the shaders earlier runs asked for, translated
-/// into the cache given to [`use_shader_cache`] with `jobs` threads (see
-/// `victory_gpu::shader_cache::precompile`): found in the cache, translated
-/// now, refusals found in the cache.
-pub fn precompile_shaders(jobs: usize) -> Option<(u64, u64, u64)> {
-    #[cfg(windows)]
-    return victory_gpu::shader_cache::precompile(jobs);
-    #[cfg(not(windows))]
-    {
-        let _ = jobs;
-        None
-    }
-}
-
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

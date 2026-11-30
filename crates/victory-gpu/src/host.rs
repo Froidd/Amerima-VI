@@ -220,9 +220,40 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether new buffers are waited for as [`wait_resident`] says
+/// (`VICTORY_WAIT_RESIDENT=textures`: they are not, while texture blocks,
+/// textures and targets still are). After Gonzamen/VIctory-NVIDIA-8GB
+/// fc35093 and insenzaboor/victory-rtx3060 4bd6046 (Belobug issue #346,
+/// RTX 3080 10 GB with 32 GB: 212,000 waits, 60.8 s in a few minutes, 3-5
+/// fps; with `textures` about 1,000 waits, 0.7 s, faces clean). Here (run
+/// RXlgIN, RTX 4060): 1.1 to 3.9 s of waits every ten seconds, most for
+/// buffers. The device losses of 2026-11-25 lay in texture blocks, which
+/// still wait.
+fn wait_resident_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "textures"))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// The flags memory for `purpose` is made with, and whether it is then
+/// waited for ([`resident_as`], [`mapped_as`]): private memory
+/// (`crate::uma::Purpose::private`) with `crate::uma::skip_private_waits`
+/// is made resident by its creation and not waited for.
+pub(crate) fn residency_for(purpose: crate::uma::Purpose) -> (D3D12_HEAP_FLAGS, bool) {
+    if purpose.private() && crate::uma::skip_private_waits() {
+        crate::uma::budget::skipped(purpose);
+        (D3D12_HEAP_FLAG_NONE, false)
+    } else if !wait_resident_buffers() {
+        // (Every caller makes a buffer.)
+        crate::uma::budget::skipped(purpose);
+        (D3D12_HEAP_FLAG_NONE, false)
+    } else {
+        (not_resident(), true)
+    }
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -245,6 +276,11 @@ unsafe impl Send for Aside {}
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_as(device, crate::uma::Purpose::Other)
+}
+
+/// [`mapped`], its wait counted as made for `purpose` (`crate::uma::budget`).
+pub(crate) fn mapped_as(device: &ID3D12Device, purpose: crate::uma::Purpose) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
@@ -304,6 +340,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    crate::uma::budget::waited(purpose, crate::uma::budget::Wait::Mapped, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -323,6 +360,11 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_as(device, object, crate::uma::Purpose::Other)
+}
+
+/// [`resident`], its wait counted as made for `purpose` (`crate::uma::budget`).
+pub(crate) fn resident_as(device: &ID3D12Device, object: &impl Interface, purpose: crate::uma::Purpose) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -331,6 +373,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    crate::uma::budget::waited(purpose, crate::uma::budget::Wait::Resident, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -441,10 +484,18 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    // With `VICTORY_UMA=1` only when commit runs out: the spare chunks are
+    // 128 MB at most on a PC of 32 GB or less (`give_chunks`), and dropping
+    // them every second the PC's memory stays pressured had each list make
+    // its chunks again, a `MakeResident` wait each: 200 to 765 of them every
+    // ten seconds, 0.2 to 2.3 s of waiting (run of 2026-11-27 17:55, 2.1 GB
+    // free all along).
+    if crate::residency::pressured() && (!crate::uma::on() || crate::residency::critical_commit()) {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    crate::uma::tick(memory);
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -891,28 +942,16 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        // `VICTORY_DLSS=1`: Streamline is loaded before the device is made.
+        crate::streamline::init();
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
-<<<<<<< HEAD
-        // Diagnostics: a hardware adapter by part of its name
-        // (`VICTORY_D3D12_ADAPTER`, case-insensitive), for machines with
-        // several GPUs: whether a failure follows the GPU or the title.
-        let named = std::env::var("VICTORY_D3D12_ADAPTER")
-            .ok()
-            .filter(|w| cfg!(feature = "diagnostics") && !w.trim().is_empty());
-        if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_WARP").is_some() {
-=======
         if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
->>>>>>> nvidia-lowmem
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
-        } else if let Some(wanted) = named {
-            let (adapter, name) = named_adapter(&wanted)?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            tracing::info!(adapter = %name, "host device on the adapter VICTORY_D3D12_ADAPTER names");
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
@@ -981,6 +1020,10 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!("host D3D12 device ready");
+        crate::uma::caps::detect(&device, adapter.as_ref());
+        // With frame generation the direct queue is made through Streamline's
+        // device proxy: the native queue behind it is ours (ours made above goes).
+        let queue = crate::streamline::device_made(&device).unwrap_or(queue);
         Ok(Host {
             device,
             queue,
@@ -1013,35 +1056,6 @@ impl Host {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
-/// The first hardware adapter whose description contains `wanted`
-/// (case-insensitive), and that description.
-fn named_adapter(wanted: &str) -> windows::core::Result<(IDXGIAdapter1, String)> {
-    let wanted = wanted.trim().to_lowercase();
-    // SAFETY: plain DXGI adapter queries.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        let mut seen = Vec::new();
-        for i in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(i) else {
-                break;
-            };
-            let desc = adapter.GetDesc1()?;
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                && name.to_lowercase().contains(&wanted)
-            {
-                return Ok((adapter, name));
-            }
-            seen.push(name);
-        }
-        tracing::warn!(wanted, ?seen, "VICTORY_D3D12_ADAPTER: no hardware adapter matches");
-        Err(windows::core::Error::from_hresult(
-            windows::Win32::Foundation::E_FAIL,
-        ))
-    }
-}
-
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
@@ -1242,6 +1256,16 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The same, finer ([`HostList::changed_resource`]): by title resource,
+    /// another number each time that resource's state or twin changes in
+    /// this list.
+    resource_gens: Mutex<std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<AddressHash>>>,
+    /// Another number each time something changes that is not one title
+    /// resource's: a copy, a deferred write, a colour twin settled, a reset.
+    other_gen: std::sync::atomic::AtomicU64,
+    /// The DLSS upscaling this list recorded (`crate::streamline::note`, 0: none), told to
+    /// frame generation when the list is submitted.
+    upscale: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1943,23 +1967,59 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A scratch chunk of `size` bytes or more: one kept ([`SPARE`]) or a new
+/// one; and its size.
+///
+/// A small first chunk ([`SCRATCH_FIRST`]) asked for while none of them is
+/// kept is a kept 4 MiB one (`VICTORY_SCRATCH_ANY_SIZE=0`: not). Ported
+/// from fxceless/victory-fork 5a83e5a (#1367): on an RTX 5080 some 35
+/// small first chunks a frame were made new and as many freed (about 1 ms
+/// each, a committed upload buffer); with this and 512 MiB of spares, 52-56
+/// ms a frame instead of 63-84.
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = spare.take(size).map(|c| (c, size)).or_else(|| {
+            let any = size == SCRATCH_FIRST && scratch_any_size();
+            any.then(|| spare.take(SCRATCH_CHUNK).map(|c| (c, SCRATCH_CHUNK))).flatten()
+        });
+        if let Some((chunk, size)) = kept {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = host.upload_buffer_as(size, crate::uma::Purpose::ListScratch)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+    ))
+}
+
+/// Whether a list's small first chunk may be a kept 4 MiB one
+/// (`VICTORY_SCRATCH_ANY_SIZE`, on; `=0`: only one of its own size).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
+}
+
+/// The most bytes of scratch chunks kept while no list holds them on a PC
+/// of 32 GB or less: `VICTORY_SCRATCH_SPARE_MB`, 512 unless given (256
+/// with `VICTORY_UMA=1` before, 128 without). Lists held 160 to 226 MB of
+/// scratch at once on the RTX 4060's PC (2026-11-27); fxceless/victory-fork
+/// 5a83e5a measured the frame 63-84 -> 52-56 ms with 512.
+fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SCRATCH_SPARE_MB").ok();
+        mb.and_then(|v| v.trim().parse::<u64>().ok()).map_or(512 << 20, |mb| mb << 20)
     })
 }
 
@@ -1978,7 +2038,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
-                    SPARE_MOST
+                    // (2 * SPARE_MOST with UMA before: lists held 160 to
+                    // 226 MB of scratch at once on the RTX 4060's PC.)
+                    spare_most()
                 };
                 spare.give(chunk, size, limit)
             } else {
@@ -2045,59 +2107,6 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
-    /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
-    /// made.
-    inflight: Option<CardInflight>,
-}
-
-/// What the fetch inside flights needs ([`inflight_fetch`], [`CARD_FETCH`]).
-struct CardInflight {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    /// PC memory, mapped (buffer, mapping, bytes): one dword per slot, the
-    /// counter of the flight whose region starts at that slot; then, from
-    /// [`CardInflight::entries`] on, one dword per dword of
-    /// `CardWork::differs`, the entry of that piece.
-    table: (ID3D12Resource, usize, u64),
-    /// The card's own memory, [`CardInflight::slots`] slots of
-    /// [`INFLIGHT_SLOT`] bytes: where the shader puts the pieces. A flight's
-    /// region of it is written only by that flight and read only by its
-    /// landing.
-    staging: ID3D12Resource,
-    slots: u32,
-    /// The next region starts here ([`take_region`]).
-    head: u32,
-    /// The regions (first slot, slots) of flights in the air, oldest first.
-    in_air: std::collections::VecDeque<(u32, u32)>,
-    /// What fetches the old way brought (copy, offsets, and the highest
-    /// send whose lists were surely on the queue ahead of the fetch: its
-    /// order of the queue less one). A flight sent at or before that ran
-    /// ahead of the fetch, so the CPU's side holds those bytes as the card
-    /// had them after the flight, or newer: the flight's own slot is older
-    /// there and is not merged there. Dropped once every flight sent up to
-    /// it has landed.
-    brought: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
-}
-
-impl CardInflight {
-    /// Where the entries start in `table`, in bytes.
-    fn entries(&self) -> u32 {
-        self.slots * 4
-    }
-}
-
-/// What the thread that lands flights brings the staged pieces down with
-/// ([`inflight_fetch`]): a copy queue of its own, so the copy runs beside
-/// the flights the submitting thread keeps sending and not behind them, its
-/// list, fence and event, and the PC's memory the pieces come down to.
-struct InflightDown {
-    queue: ID3D12CommandQueue,
-    list: Prelude,
-    fence: ID3D12Fence,
-    event: HANDLE,
-    sent: u64,
-    /// Buffer, mapping, bytes.
-    buffer: Option<(ID3D12Resource, usize, u64)>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -2200,205 +2209,6 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
-<<<<<<< HEAD
-/// Whether the pieces a flight's compare flags come down to the PC inside
-/// the flight itself (`VICTORY_CARD_FETCH_INFLIGHT=1`; off by default, and
-/// only with [`relay`]).
-///
-/// With the relay the thread that lands flights fetched the flagged pieces
-/// with a list of its own on the host's queue, the one the submitting
-/// thread keeps filling: the fetch ran behind every flight sent meanwhile.
-/// Measured on an RTX 3070 Laptop: 140.9 ms a frame of that thread waiting
-/// for fetches, for 63 pieces (3.2 MB) in about five fetches, some 28 ms a
-/// fetch spent queued behind newer flights; and the submitting thread
-/// waited 81.7 ms a frame in "title memory read" settles for that thread.
-///
-/// With the switch the compare's list keeps the flagged pieces: right
-/// behind the compare, [`CARD_FETCH`] copies each piece it flagged into a
-/// slot of the flight's own region of a staging buffer in the card's memory
-/// ([`CardInflight`]). That region is the card's bytes as the flight left
-/// them, and nothing writes it again before the flight has landed; so the
-/// landing brings down exactly the slots the flight used, one copy per
-/// flight on a copy queue of its own (the flights the submitting thread
-/// sent meanwhile are not ahead of it there), and merges them
-/// (`Shadow::card_merge_relay`). The merge's "fetched after" is the
-/// flight's own send number (`CardPlan::sent_as`): see
-/// [`Host::relay_card_inflight`] for why that is exact and what still goes
-/// the old way.
-///
-/// The first version had the shader store the pieces straight into the
-/// PC's memory over the bus. Fine at 600 pieces (36 MB) a frame on an RTX
-/// 3070 Laptop, it cost an RTX 5070 at 1,139 pieces (70 MiB) a frame its
-/// frame rate (4.72 fps without the switch, 1.74 with it; the submitting
-/// thread's waits for the card 83 to 354 ms a frame), and an RTX 4070 Ti
-/// at about 1,280 pieces 40 to 160 ms a frame of card time: thousands of
-/// 16-byte stores from a few groups into memory the CPU caches. In the
-/// card's own memory they are cheap, and the bus sees one copy per flight.
-///
-/// shortcut: the copy is issued at landing, not in the compare's list: the
-/// slots a flight uses are known only when it has run. A copy in the list
-/// would have to be sized beforehand: every slot the flight might use
-/// (each declared piece), or several sizes each predicated on the count,
-/// and predicated copies are not predicated where predication rides on
-/// Vulkan's conditional rendering (draws and dispatches only).
-fn inflight_fetch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_CARD_FETCH_INFLIGHT").is_some_and(|v| v == "1"))
-}
-
-/// The bytes of the card's memory the flights' flagged pieces are staged
-/// in ([`inflight_fetch`]; `VICTORY_CARD_FETCH_INFLIGHT_MB`, 64): 1,024
-/// slots ([`inflight_slots`]), shared by the flights in the air. A flight
-/// that finds no room lands the old way, and pieces beyond its region do.
-fn inflight_fetch_bytes() -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_FETCH_INFLIGHT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64).max(1) << 20
-    })
-}
-
-/// The most slots one flight's region may take
-/// (`VICTORY_CARD_FETCH_INFLIGHT_MAX_KB`, in KiB of pieces; no limit by
-/// default but the staging buffer's): a flight reserves one slot per piece
-/// it compares, up to this. Pieces it flags beyond its region come down the
-/// old way.
-fn inflight_flight_most() -> u32 {
-    static MOST: OnceLock<u32> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_FETCH_INFLIGHT_MAX_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(u32::MAX, |kb| (kb / 64).clamp(1, u64::from(u32::MAX)) as u32)
-    })
-}
-
-/// The slots a flight comparing `compared` pieces reserves: one per piece
-/// compared, never more than `most` (`VICTORY_CARD_FETCH_INFLIGHT_MAX_KB`),
-/// or a quarter of the buffer when that is not set. Without the quarter one
-/// flight comparing 1,024 pieces took the whole staging buffer though it
-/// flagged a handful, and every other flight in the air came down the old
-/// way, behind newer flights: the very wait the fetch inside flights is for.
-/// Sizing by a guess of the share flagged instead left a tenth of the
-/// flagged pieces beyond their regions in the world (the share swings from
-/// flight to flight). Pieces flagged beyond the region come down the old way.
-pub(crate) fn inflight_want(compared: u64, slots: u32, most: u32) -> u32 {
-    let cap = if most == u32::MAX { (slots / 4).max(1) } else { most };
-    compared.min(u64::from(cap)).min(u64::from(slots)) as u32
-}
-
-/// Where a region of `want` slots starts in a staging buffer of `slots`
-/// slots whose next region would start at `head`, with the regions
-/// `in_air` (first slot, slots) still held: at `head`, or at slot 0 where
-/// it would run past the end; `None` where that overlaps a region held (or
-/// `want` is 0 or more than the buffer). Regions are taken and given back
-/// in the same order, so the free room is the stretch from the newest
-/// region's end round to the oldest one's start.
-pub(crate) fn take_region(in_air: &std::collections::VecDeque<(u32, u32)>, head: u32, slots: u32, want: u32) -> Option<u32> {
-    if want == 0 || want > slots {
-        return None;
-    }
-    let at = if head.saturating_add(want) > slots { 0 } else { head };
-    let free = in_air.iter().all(|&(base, len)| at + want <= base || base + len <= at);
-    free.then_some(at)
-}
-
-/// A slot of [`CARD_FETCH`]: a 64 KiB piece as the compare cuts it, widened
-/// to 16 bytes at both ends (one more 16-byte step where the copy does not
-/// start at a multiple of 16 in its piece).
-pub(crate) const INFLIGHT_SLOT: u64 = (64 << 10) + 16;
-
-/// The slots for `bytes` asked of [`inflight_fetch_bytes`]: one per 64 KiB,
-/// at least 1 and at most 2^15 (the shader's byte offsets into the slots
-/// are 32-bit). The buffer is `slots` times [`INFLIGHT_SLOT`], a little over
-/// `bytes`.
-pub(crate) fn inflight_slots(bytes: u64) -> u32 {
-    (bytes >> 16).clamp(1, 1 << 15) as u32
-}
-
-/// [`CARD_FETCH`]'s table entry for a piece the compare did not flag.
-pub(crate) const INFLIGHT_NONE: u32 = 0xffff_ffff;
-
-/// Where piece `i` of `span` starts in its [`CARD_FETCH`] slot, as an
-/// offset of the copy: the compare's lower bound of the piece, widened down
-/// to 16 bytes (`CARD_COMPARE`, before clamping to the declared range).
-/// What `Shadow::card_piece` gives for the piece lies at or above it, and
-/// within [`INFLIGHT_SLOT`] of it.
-pub(crate) fn inflight_piece_from(span: &crate::shadow::CardSpan, i: u32) -> usize {
-    let lo = (span.first + i) as usize * 65536;
-    let lo = lo.saturating_sub(span.skew as usize);
-    lo & !15
-}
-
-/// The 1 KiB steps of a slot: what stage 1 of [`CARD_FETCH`] dispatches
-/// across.
-pub(crate) const INFLIGHT_STEPS: u32 = INFLIGHT_SLOT.div_ceil(1024) as u32;
-
-/// The fetch inside a flight ([`inflight_fetch`]), run in the compare's list
-/// behind the compares of the declared ranges, in two stages with a UAV
-/// barrier between (and none of `groupshared` and group barriers, which
-/// some compilers of HLSL refuse):
-///
-/// - `stage` 0, one thread per piece: where `differs` flags the piece, a
-///   ticket of the flight's counter (`table`, dword `base`); the piece's
-///   entry (from `entries` on, at its dword in `differs`) is the ticket or
-///   [`INFLIGHT_NONE`].
-/// - `stage` 1, groups of 64 threads, x the 1 KiB step of the slot
-///   ([`INFLIGHT_STEPS`]), y the piece (looping on by `rows`): a piece whose
-///   ticket is below `count` is copied, cut and widened as the compare hashes
-///   it, into slot `base + ticket` of `staging`, in the card's memory.
-///
-/// A ticket of `count` or more got no slot: that piece comes down the old
-/// way.
-pub(crate) const CARD_FETCH: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
-#define SLOT 65552u
-#define NONE 0xffffffffu
-cbuffer Span : register(b0) {
-    uint first;    // the first piece
-    uint skew;     // where the copy starts in its piece 0
-    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
-    uint pieces;
-    uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint base;     // the flight's first slot
-    uint count;    // the flight's slots
-    uint stage;    // 0: tickets; 1: copies
-    uint entries;  // where the entries start in `table`, in bytes
-    uint rows;     // pass 1: the rows of groups dispatched
-};
-ByteAddressBuffer now : register(t0);
-RWByteAddressBuffer differs : register(u0);
-RWByteAddressBuffer table : register(u1);
-RWByteAddressBuffer staging : register(u2);
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex) {
-    if (stage == 0u) {
-        if (id.x >= pieces) return;
-        uint entry = NONE;
-        if (differs.Load(out_at + id.x * 4u) != 0u) {
-            table.InterlockedAdd(base * 4u, 1u, entry);
-        }
-        table.Store(entries + out_at + id.x * 4u, entry);
-        return;
-    }
-    [loop]
-    for (uint i = group.y; i < pieces; i += rows) {
-        uint k = table.Load(entries + out_at + i * 4u);
-        if (k >= count) continue;
-        uint piece = first + i;
-        uint lo = piece * 65536u;
-        lo = lo > skew ? lo - skew : 0u;
-        uint hi = min((piece + 1u) * 65536u - skew, size);
-        lo = lo & ~15u;
-        hi = (hi + 15u) & ~15u;
-        uint at = lo + group.x * 1024u + t * 16u;
-        if (at < hi) {
-            staging.Store4((base + k) * SLOT + (at - lo), now.Load4(at));
-        }
-    }
-}
-"#;
-=======
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
@@ -2426,7 +2236,6 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
         done += n;
     }
 }
->>>>>>> nvidia-lowmem
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
@@ -2448,15 +2257,6 @@ fn rehash_runs() -> bool {
 /// hashed, and compare passes after the lists.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-<<<<<<< HEAD
-/// Whether merging fetched card pieces runs on several threads
-/// (`VICTORY_WIDE_MERGE=0` runs on one thread). The pieces the card's
-/// compare found differing come down in one fetch and were then merged one
-/// after the other on the thread that settles: about 630 pieces and 40 MB a
-/// frame (run 104), each compared with the copy's CPU side byte by byte and
-/// put into title memory through the kernel. A piece is its own bytes of
-/// its copy and of title memory, so up to eight threads share the work.
-=======
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
 /// default). The pieces the card's compare found differing come down in
@@ -2466,10 +2266,9 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// the kernel. A piece is its own bytes of its copy and of title memory,
 /// so eight threads take an eighth of them each. (Not with [`relay`], whose
 /// landings do not come here: `crate::land` has threads of its own.)
->>>>>>> nvidia-lowmem
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -2511,17 +2310,6 @@ struct CardPlan {
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
-<<<<<<< HEAD
-    /// With [`relay`], the number of this plan's send of changed ranges
-    /// (`QUEUE_ORDER`); else 0.
-    sent_as: u64,
-    /// Whether the compare's list stages the flagged pieces itself
-    /// ([`inflight_fetch`]): every compared range has its [`CARD_FETCH`].
-    inflight: bool,
-    /// Its region of the staging buffer (first slot, slots), held until it
-    /// has landed ([`inflight_regions_landed`]).
-    region: Option<(u32, u32)>,
-=======
     /// With [`relay`]: the number of the send to copies in the card's memory
     /// that the submission ran behind ([`QUEUE_ORDER`]).
     sent_as: u64,
@@ -2529,7 +2317,6 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
->>>>>>> nvidia-lowmem
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2607,38 +2394,14 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
-<<<<<<< HEAD
-    /// Title memory by address (`crate::memory`): how many of the numbered
-    /// copies the list has brought up to date since its last step that
-    /// writes title memory, and how many it has declared written.
-    memory_read: usize,
-    memory_written: usize,
-=======
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
->>>>>>> nvidia-lowmem
 }
 
 impl Deferred {
-    /// The numbered copies (`numbered` of them now) a dispatch of the list
-    /// has still to bring up to date, and (`writes`) to declare written:
-    /// the first of each. Copies another list numbered since this list's
-    /// last dispatch are among them (after fxceless/victory-fork#205).
-    fn memory_range(&mut self, numbered: usize, writes: bool) -> (usize, usize) {
-        let read = self.memory_read.min(numbered);
-        self.memory_read = numbered;
-        let written = if writes {
-            let from = self.memory_written.min(numbered);
-            self.memory_written = numbered;
-            from
-        } else {
-            numbered
-        };
-        (read, written)
-    }
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -2870,62 +2633,6 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged
-/// from the slots their flights staged them in, their bytes, pieces flagged
-/// beyond their flight's region (or of a flight with none), landings that
-/// fetched pieces the old way, microseconds the thread that lands flights
-/// waited for the staged slots to come down, and their bytes.
-static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-/// After a fetch the old way taken with the queue's count at `after`, for
-/// plans whose highest send is `landed`: up to which send the notes of
-/// sends to card copies may go (`crate::shadow::relay_fetched`).
-///
-/// Without [`inflight_fetch`] every later merge is of a later fetch, whose
-/// count is `after` or more: notes up to `after` are of no use, as before.
-/// With it, a flight still in the air, sent before the fetch, merges its
-/// own slot with "fetched after" its own send, which may be below `after`:
-/// it needs the notes of the sends between, or it takes the title's bytes
-/// that went up in them for its shaders' writes and puts its older card
-/// bytes over them. (Flights 5, 6, 7 in the air; 5 lands the old way with
-/// the count at 7; a title byte went up in send 7 into a piece 6's shaders
-/// write; 6 lands from its slot, which holds that byte from before send 7.)
-/// So the mark goes only to the landed plans' highest send: every flight
-/// still to land was sent after it, and every later fetch the old way
-/// takes a count at least that high. (`CardInflight::brought` is another
-/// matter: the card's bytes the fetch put in the CPU's side, not the
-/// title's.)
-pub(crate) fn fallback_fetched_mark(inflight: bool, after: u64, landed: Option<u64>) -> u64 {
-    match (inflight, landed) {
-        (false, _) => after,
-        (true, Some(landed)) => landed.min(after),
-        (true, None) => 0,
-    }
-}
-
-/// With [`inflight_fetch`], after a landing merged (either way): these
-/// plans' regions of the staging buffer are given back, and may be taken
-/// again by flights recorded from now on. Their slots were brought down and
-/// merged before this; and a later flight's list runs on the host's queue
-/// behind theirs, so its stores into a region given back come after their
-/// stores into it.
-fn inflight_regions_landed(plans: &[&CardPlan]) {
-    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(inflight) = work.as_mut().and_then(|w| w.inflight.as_mut()) else {
-        return;
-    };
-    for region in plans.iter().filter_map(|p| p.region) {
-        if let Some(i) = inflight.in_air.iter().position(|&r| r == region) {
-            inflight.in_air.remove(i);
-        }
-    }
-    // Every flight still to land was sent after these: what fetches the old
-    // way brought up to them concerns none of them.
-    if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
-        inflight.brought.retain(|b| b.3 > last);
-    }
-}
-
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -2954,29 +2661,6 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 #[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
-
-    /// Two lists recorded side by side while copies of title memory are
-    /// numbered: each brings up to date (and, when it writes, declares
-    /// written) every copy once, those the other list numbered too, and
-    /// brings them up to date again after a step that writes title memory.
-    #[test]
-    fn each_list_covers_every_numbered_copy_once() {
-        let (mut a, mut b) = (super::Deferred::default(), super::Deferred::default());
-        // A reads and writes copies 0..10.
-        assert_eq!(a.memory_range(10, true), (0, 0));
-        // B numbers 10..15 and only reads.
-        assert_eq!(b.memory_range(15, false), (0, 15));
-        // A's next dispatch covers 10..15, which B numbered.
-        assert_eq!(a.memory_range(15, true), (10, 10));
-        // A read-only dispatch of A declares nothing written.
-        assert_eq!(a.memory_range(16, false), (15, 16));
-        // B's first writer declares all, and reads only what is new to it.
-        assert_eq!(b.memory_range(17, true), (15, 0));
-        // A step of A that writes title memory: every copy is read again,
-        // none declared written again.
-        a.memory_read = 0;
-        assert_eq!(a.memory_range(17, true), (0, 15));
-    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3816,16 +3500,10 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
-<<<<<<< HEAD
-    /// With [`inflight_fetch`]: what the staged slots come down with, made
-    /// with the first of them.
-    down: Option<InflightDown>,
-=======
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
     had: crate::land::Had,
->>>>>>> nvidia-lowmem
 }
 
 /// The thread that lands flights ([`relay`]): as soon as the card has run
@@ -4061,20 +3739,6 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
-<<<<<<< HEAD
-        if inflight_fetch() {
-            let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-            tracing::info!(
-                "card copies' pieces staged inside their flights per frame (VICTORY_CARD_FETCH_INFLIGHT=1): {:.1} pieces \
-                 ({:.2} MB) merged from their slots, which came down ({:.2} MB) in {:.1} ms of waiting on a copy queue; \
-                 {:.1} pieces flagged beyond their flight's region; {:.1} landings fetched pieces the old way (the wait above)",
-                i[0],
-                i[1] / (1 << 20) as f64,
-                i[5] / (1 << 20) as f64,
-                i[4] / 1000.0,
-                i[2],
-                i[3],
-=======
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -4093,7 +3757,6 @@ fn late_line(frames: f64) {
                 t[0],
                 t[1],
                 t[2],
->>>>>>> nvidia-lowmem
             );
         }
     }
@@ -4221,12 +3884,6 @@ fn join_copies() -> bool {
 /// that continue the one before ([`join_copies`]).
 static COPIES_JOINED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Since the last frame-rate line, what [`copy_mapped`] moved: bytes and
-/// calls into host copies of ours ([0], [1]), and into title memory ([2],
-/// [3]). The frame line's "copies ... MB" is the time of the first; this
-/// says how the bytes are cut into calls.
-pub(crate) static COPY_MOVED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// Whether the copy `next` (destination, source, bytes) goes on exactly
 /// where `last` ended, source and destination both, and the two as one do
 /// not overlap (source over destination): then one copy of both moves the
@@ -4241,43 +3898,10 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
         && (d.checked_add(all).is_some_and(|end| end <= s) || s.checked_add(all).is_some_and(|end| end <= d))
 }
 
-<<<<<<< HEAD
-/// How far apart two refreshes of one title buffer may be and still become
-/// one copy (`coalesce`): a call moves 11 to 21 KB here, so 64 KB of extra
-/// bytes is cheaper than one more kernel call.
-const COPY_GAP: usize = 64 << 10;
-
-/// Joins the refreshes of one title buffer that lie within [`COPY_GAP`] of
-/// each other into one range. The copy takes the bytes between them from
-/// title memory too, which is where both ranges come from; `Shadow::update`
-/// cuts the merged range again around what shaders are writing.
-fn coalesce(refreshes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
-    if refreshes.len() < 2 {
-        return;
-    }
-    refreshes.sort_unstable_by_key(|(shadow, from, _)| (std::sync::Arc::as_ptr(shadow) as usize, *from));
-    let mut out: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> =
-        Vec::with_capacity(refreshes.len());
-    for (shadow, from, to) in refreshes.drain(..) {
-        let mut joined = false;
-        if let Some((last, _, last_to)) = out.last_mut()
-            && std::sync::Arc::ptr_eq(last, &shadow)
-            && from <= last_to.saturating_add(COPY_GAP)
-        {
-            *last_to = (*last_to).max(to);
-            joined = true;
-        }
-        if !joined {
-            out.push((shadow, from, to));
-        }
-    }
-    *refreshes = out;
-=======
 /// See [`HostList::defer_gpu_write`].
 fn declare_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
->>>>>>> nvidia-lowmem
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -4590,6 +4214,9 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resource_gens: Mutex::default(),
+                other_gen: std::sync::atomic::AtomicU64::new(next_epoch()),
+                upscale: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -4684,7 +4311,7 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let (differs, data) = self.shared_buffer_as(RESULTS, crate::uma::Purpose::CardCompare).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -4711,63 +4338,7 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
-        }
-    }
-
-    /// [`CardInflight`] for `results` bytes of the compare's results; `None`
-    /// (and the old fetch) if the shader or the memory cannot be had.
-    ///
-    /// Compiled with [`compile`] (the system's compiler), which logs what a
-    /// compiler that refuses the shader says. shortcut: no DXC here; the
-    /// shader keeps to what older compilers of HLSL take (no `groupshared`,
-    /// no group barriers; `InterlockedAdd` on a raw buffer is what is left).
-    fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        let made = (|| -> windows::core::Result<CardInflight> {
-            let bytes = compile(CARD_FETCH, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
-            let slots = inflight_slots(inflight_fetch_bytes());
-            let table_bytes = u64::from(slots) * 4 + results;
-            let (table, table_data) = self.shared_buffer(table_bytes).ok_or_else(windows::core::Error::empty)?;
-            name(&table, || "card fetch in flight: tickets".into());
-            let staging = self.uav_buffer(u64::from(slots) * INFLIGHT_SLOT).ok_or_else(windows::core::Error::empty)?;
-            name(&staging, || "card fetch in flight: pieces staged on the card".into());
-            // SAFETY: the blob's own bytes; the root signature is inside
-            // the shader.
-            unsafe {
-                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, &bytes)?;
-                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: bytes.as_ptr().cast(),
-                        BytecodeLength: bytes.len(),
-                    },
-                    ..Default::default()
-                })?;
-                Ok(CardInflight {
-                    root,
-                    pso,
-                    table: (table, table_data as usize, table_bytes),
-                    staging,
-                    slots,
-                    head: 0,
-                    in_air: Default::default(),
-                    brought: Vec::new(),
-                })
-            }
-        })();
-        match made {
-            Ok(inflight) => {
-                tracing::info!(
-                    slots = inflight.slots,
-                    "card copies' flagged pieces are staged inside their flights (VICTORY_CARD_FETCH_INFLIGHT=1)"
-                );
-                Some(inflight)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no fetch inside flights (VICTORY_CARD_FETCH_INFLIGHT=1): pieces are fetched the old way");
-                None
-            }
         }
     }
 
@@ -4806,8 +4377,12 @@ impl Host {
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        // What the card copies from the title's pages itself
+        // (`crate::uma::dma`): in the same list, after the copies from the
+        // CPU sides (the card's copy of a page is then the newer one).
+        let dma = crate::shadow::card_dma(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && dma.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4817,7 +4392,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+                let before = self.uav_buffer_as(crate::shadow::card_hash_bytes(size), crate::uma::Purpose::CardCompare)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -4833,7 +4408,7 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !dma.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4854,6 +4429,11 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    // The card's own copies from the title's pages
+                    // (`crate::uma::dma`), first and on their own: every
+                    // buffer they touch is left in the common state, so what
+                    // follows finds them as it did before.
+                    record_dma(list, &dma);
                     if let Some(own) = &own {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
@@ -4869,6 +4449,9 @@ impl Host {
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        // `VICTORY_LAND_NOT` (unset): the pieces the title sent
+                        // up land for a while.
+                        crate::landnot::title_sent(shadow.span(), ranges);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
@@ -4889,7 +4472,7 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
+                    for (shadow, ranges) in &hashed_ranges(&dirty, &dma) {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
@@ -4938,16 +4521,11 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(dma.into_iter().map(|(shadow, _)| shadow)).collect(),
             lists: used,
             sent_as,
-<<<<<<< HEAD
-            inflight: false,
-            region: None,
-=======
             looks,
             sends: own.map(send::Own::memory),
->>>>>>> nvidia-lowmem
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5000,21 +4578,6 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            // The fetch inside the flight (`inflight_fetch`): a region of the
-            // staging buffer, a slot per piece compared (`inflight_want`),
-            // its counter zeroed before the list
-            // goes to the queue (its last user has landed).
-            if flown && let Some(inflight) = work.inflight.as_mut() {
-                let compared: u64 = plan.ranges.iter().filter(|r| r.compared).map(|r| u64::from(r.span.pieces)).sum();
-                let want = inflight_want(compared, inflight.slots, inflight_flight_most());
-                if let Some(base) = take_region(&inflight.in_air, inflight.head, inflight.slots, want) {
-                    inflight.in_air.push_back((base, want));
-                    inflight.head = base + want;
-                    // SAFETY: the counters' mapping holds a dword per slot.
-                    unsafe { (inflight.table.1 as *mut u32).add(base as usize).write_volatile(0) };
-                    plan.region = Some((base, want));
-                }
-            }
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -5049,51 +4612,6 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, tickets for the pieces they
-                    // flagged, then the pieces into the flight's slots of
-                    // the staging buffer, in the card's memory.
-                    if let (Some(inflight), Some((base, count))) = (&work.inflight, plan.region) {
-                        let uav = || D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        };
-                        list.ResourceBarrier(&[uav()]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.staging.GetGPUVirtualAddress());
-                        let mut every = true;
-                        let mut staged: Vec<(u64, [u32; 10])> = Vec::new();
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                every = false;
-                                continue;
-                            };
-                            let rows = r.span.pieces.clamp(1, 65535);
-                            let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, base, count, 0, inflight.entries(), rows];
-                            list.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                            list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
-                            staged.push((r.shadow.buffer.GetGPUVirtualAddress(), constants));
-                        }
-                        // The tickets, then the copies.
-                        list.ResourceBarrier(&[uav()]);
-                        for (now, mut constants) in staged {
-                            constants[7] = 1;
-                            list.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, now);
-                            list.Dispatch(INFLIGHT_STEPS, constants[9], 1);
-                        }
-                        plan.inflight = every;
                     }
                     list.Close()?;
                     list.cast()
@@ -5182,40 +4700,8 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
-<<<<<<< HEAD
-                down: None,
-            })
-        }
-    }
-
-    /// [`InflightDown`]: a copy queue, its list, a fence and an event.
-    fn make_inflight_down(&self) -> Option<InflightDown> {
-        // SAFETY: plain objects of our own.
-        unsafe {
-            let queue: ID3D12CommandQueue = self
-                .device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    ..Default::default()
-                })
-                .ok()?;
-            name(&queue, || "card fetch in flight: staged pieces come down".into());
-            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-            list.Close().ok()?;
-            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-            let event = CreateEventW(None, false, false, None).ok()?;
-            Some(InflightDown {
-                queue,
-                list: (allocator, list),
-                fence,
-                event,
-                sent: 0,
-                buffer: None,
-=======
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
->>>>>>> nvidia-lowmem
             })
         }
     }
@@ -5229,49 +4715,16 @@ impl Host {
     /// fetched under all ([`flagged_pieces`]); the fetch runs behind
     /// whatever was sent meanwhile, so it may bring a later flight's
     /// bytes, which that flight's landing then finds merged already; and
-<<<<<<< HEAD
-    /// nothing is sent back up.
-    ///
-    /// With [`inflight_fetch`] the pieces are first taken from where the
-    /// flights' own compare lists staged them ([`Host::relay_card_inflight`]);
-    /// only those that are not there are fetched, as here, and merged after.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
-        let staged = if inflight_fetch() { self.relay_card_inflight(plans, fetch) } else { None };
-        if inflight_fetch() {
-            inflight_regions_landed(plans);
-        }
-        let pieces = match staged {
-            Some(left) => left,
-            None => self.relay_flagged(plans),
-        };
-        self.relay_fetch_pieces(plans, pieces, fetch);
-    }
-
-    /// For [`Host::relay_card_back`]: the pieces (copy, offsets) these plans'
-    /// compares flagged, each once, a piece flagged under one range of a
-    /// plan under all ([`flagged_pieces`]); every piece of a range not
-    /// compared.
-    fn relay_flagged(&self, plans: &[&CardPlan]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-=======
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
->>>>>>> nvidia-lowmem
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
-<<<<<<< HEAD
-        let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        if let Some((differs, dwords)) = differs {
-            // SAFETY: the mapping of the results. The compares of these
-            // plans have run, and their dwords are given to no other plan
-            // before these are done with (`card_done`).
-            let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-=======
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
@@ -5284,7 +4737,6 @@ impl Host {
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
->>>>>>> nvidia-lowmem
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
@@ -5311,10 +4763,10 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-<<<<<<< HEAD
-                        if lo < hi && seen.insert((copy, lo, hi)) {
-                            pieces.push((r.shadow.clone(), lo, hi));
-=======
+                        // `VICTORY_LAND_NOT` (unset): copies only shaders use.
+                        if lo < hi && crate::landnot::left_on_card(r.shadow.span(), lo, hi - lo) {
+                            continue;
+                        }
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
@@ -5330,67 +4782,12 @@ impl Host {
                             seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
->>>>>>> nvidia-lowmem
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
         }
-<<<<<<< HEAD
-        pieces
-    }
-
-    /// For [`Host::relay_card_back`]: `pieces` (copy, offsets) of these
-    /// plans fetched from the copies with a list and a wait of this thread's
-    /// own on the host's queue, and merged, after whatever came from slots.
-    fn relay_fetch_pieces(
-        &self,
-        plans: &[&CardPlan],
-        pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-        fetch: &mut Option<RelayFetch>,
-    ) {
-        if pieces.is_empty() {
-            if inflight_fetch() {
-                // The next merge may be of a flight in the air now, with
-                // bytes from when it ran: only sends up to these plans' are
-                // older than it.
-                if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
-                    crate::shadow::relay_fetched(last);
-                }
-                return;
-            }
-            // Nothing to fetch: every send so far is older than the next fetch.
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-            return;
-        }
-        if inflight_fetch() {
-            INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
-        }
-        let piece_count = pieces.len() as u64;
-        let mut raw_pieces = pieces;
-        // Sort by (shadow, offset) and coalesce adjacent dirty pieces (up to
-        // 1 MiB per run) to cut CopyBufferRegion, ReadProcessMemory, guard
-        // open, and NtWriteVirtualMemory calls per frame.
-        raw_pieces.sort_unstable_by_key(|(s, lo, _)| (std::sync::Arc::as_ptr(s) as usize, *lo));
-        const MAX_RUN: usize = 1 << 20;
-        let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> =
-            Vec::with_capacity(raw_pieces.len());
-        let mut total = 0u64;
-        for (shadow, lo, hi) in raw_pieces {
-            if let Some((last_s, last_lo, last_hi, _)) = pieces.last_mut()
-                && std::sync::Arc::ptr_eq(last_s, &shadow)
-                && *last_hi == lo
-                && hi - *last_lo <= MAX_RUN
-            {
-                *last_hi = hi;
-                total += (hi - lo) as u64;
-            } else {
-                pieces.push((shadow, lo, hi, total));
-                total += (hi - lo) as u64;
-            }
-        }
-=======
         if land::on() {
             // In the order they are landed, each byte of a copy once.
             let keys: Vec<land::Piece> =
@@ -5408,7 +4805,6 @@ impl Host {
                 .collect();
         }
         land::spent(land::stat::GATHER, gathering);
->>>>>>> nvidia-lowmem
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }
@@ -5440,11 +4836,26 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            // The old one, too small, is let go first: its memory may be
+            // what the new one needs (the last fetch on it was waited for).
+            f.buffer = None;
+            f.buffer = self.fetch_buffer(total);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            if !crate::fetchmem::on() {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            }
+            // Not fatal (trustno1-coder/VIctory-NVIDIA #1624): the pieces stay
+            // as they were in title memory until a later fetch of them, and the
+            // sends so far are older than that fetch, as when there is nothing
+            // to fetch.
+            crate::fetchmem::skipped("relay", total, pieces.len());
+            let after = match f.queue.is_some() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
+            return;
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -5499,84 +4910,15 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
-        // This fetch may bring bytes of flights in the air now: their own
-        // slots are older than what it puts in the CPU's side there
-        // (`relay_card_inflight`). Sends up to `after` are numbered, and the
-        // submission numbered `after` may not have its lists on the queue
-        // yet; every one before it has (the submission lock).
-        if inflight_fetch()
-            && after > 1
-            && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
-        {
-            inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
-        }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(piece_count, Ordering::Relaxed);
+            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-<<<<<<< HEAD
-        let written = if wide_merge() && pieces.len() >= 4 {
-            // Partition coalesced runs across workers without splitting a
-            // shadow across threads when possible, avoiding `before` lock
-            // contention between workers.
-            let mut groups: Vec<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>> = Vec::new();
-            for item in pieces {
-                match groups.last_mut() {
-                    Some(g) if std::sync::Arc::ptr_eq(&g[0].0, &item.0) => g.push(item),
-                    _ => groups.push(vec![item]),
-                }
-            }
-            let buckets = groups.len().min(8);
-            let mut shards: Vec<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>> =
-                (0..buckets).map(|_| Vec::new()).collect();
-            let mut shard_bytes = vec![0usize; buckets];
-            groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.iter().map(|x| x.2 - x.1).sum::<usize>()));
-            for group in groups {
-                let bytes: usize = group.iter().map(|x| x.2 - x.1).sum();
-                let idx = shard_bytes
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &b)| b)
-                    .map_or(0, |(i, _)| i);
-                shard_bytes[idx] += bytes;
-                shards[idx].extend(group);
-            }
-            let written_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = shards
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .map(|shard| {
-                    let written_total = written_total.clone();
-                    Box::new(move || {
-                        let mut title = Vec::new();
-                        let mut local = 0usize;
-                        for (shadow, lo, hi, at) in shard {
-                            // SAFETY: the mapping of the fetched bytes, `total`
-                            // of them; the copy into it has run, and `wide_run`
-                            // waits for this job before returning.
-                            let gpu = unsafe {
-                                std::slice::from_raw_parts((data + at as usize) as *const u8, hi - lo)
-                            };
-                            let merged = shadow.card_merge_relay(lo, gpu, after, &mut title);
-                            shadow.walls_merged(gpu.len(), merged);
-                            local += merged;
-                        }
-                        written_total.fetch_add(local, Ordering::Relaxed);
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
-            written_total.load(Ordering::Relaxed)
-        } else {
-            let mut title = Vec::new();
-            let mut written = 0;
-            for (shadow, lo, hi, at) in &pieces {
-=======
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
@@ -5614,247 +4956,11 @@ impl Host {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
                 }
->>>>>>> nvidia-lowmem
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
                 let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
-<<<<<<< HEAD
-                written += merged;
-            }
-            written
-        };
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        // Sends up to `after` are of no use to any later merge; with the
-        // fetch inside flights only those up to these plans' are
-        // (`fallback_fetched_mark`).
-        let landed = plans.iter().map(|p| p.sent_as).max();
-        crate::shadow::relay_fetched(fallback_fetched_mark(inflight_fetch(), after, landed));
-    }
-
-    /// [`Host::relay_card_back`] with [`inflight_fetch`]: the pieces these
-    /// plans' compares flagged that their compare lists staged
-    /// ([`CARD_FETCH`]) come down, one copy per flight of the slots it used,
-    /// all in one list on a copy queue of this thread's own and one wait,
-    /// and are merged plan by plan in the line's order. Returns the pieces
-    /// that were not staged (flagged beyond the flight's region, of a range
-    /// not compared, of a flight with no region), each once, for the old
-    /// fetch, which the caller merges after these; `None` if there is
-    /// nothing to stage with (and the caller fetches every piece the old
-    /// way).
-    ///
-    /// The merge's "fetched after" (`Shadow::card_merge_relay`) is the
-    /// plan's own `sent_as`. `QUEUE_ORDER` is raised only in
-    /// `Host::card_before`, under the submission lock, and that lock is held
-    /// until the submission's lists and its compare's list are on the queue
-    /// behind its sync list: so when the compare's list ran, the card had
-    /// received exactly the sends 1..=`sent_as` of title bytes and no later
-    /// one, which is what the merge's skip of later sends asks. A flight's
-    /// region is written by its own list only and given back only after its
-    /// landing (`inflight_regions_landed`), so what comes down is the card's
-    /// bytes as the flight left them, however late the copy runs. (The old
-    /// fetch, by contrast, reads the copies when it reaches the queue, and
-    /// takes the count at its own ExecuteCommandLists.)
-    ///
-    /// Order of the merges: every slot of the landing first, then the old
-    /// fetch of what was left. A fetch the old way brings the card's bytes
-    /// as they are now, newer than the slots of every flight in the air then;
-    /// merged last it is the newest thing merged into any byte. For the same
-    /// reason the bytes such a fetch brought (`CardInflight::brought`) are
-    /// left out of the slots of flights whose lists were on the queue ahead
-    /// of it, in later landings: the CPU's side holds what the card held
-    /// after them there. The rest of their slots is merged, newer than
-    /// anything merged there before. Plans land in the line's order, each
-    /// plan's slot as it was right behind its own lists, so every merge is
-    /// of bytes at least as new as the CPU's side holds. The notes of sends
-    /// the merges need are kept by `fallback_fetched_mark`.
-    fn relay_card_inflight(
-        &self,
-        plans: &[&CardPlan],
-        fetch: &mut Option<RelayFetch>,
-    ) -> Option<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>> {
-        use std::sync::Arc;
-        // A stretch of a staged piece to merge: copy, offsets, the slot's
-        // region, where in the region the stretch is, the plan's send.
-        type Staged = (Arc<crate::shadow::Shadow>, usize, usize, u32, usize, u64);
-        let mut staged: Vec<Staged> = Vec::new();
-        let mut left: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        // Regions to bring down: first slot, slots used.
-        let mut down: Vec<(u32, u32)> = Vec::new();
-        let staging = {
-            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            let work = work.as_ref()?;
-            let inflight = work.inflight.as_ref()?;
-            let dwords = (work.differs.2 / 4) as usize;
-            // SAFETY: the mappings of the results, the counters and the
-            // entries. The compares and fetches of these plans have run, and
-            // their dwords and regions are given to no other plan before
-            // these are done with (`card_done`, `inflight_regions_landed`).
-            let (differs, counters, entries) = unsafe {
-                (
-                    std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
-                    std::slice::from_raw_parts(inflight.table.1 as *const u32, inflight.slots as usize),
-                    std::slice::from_raw_parts((inflight.table.1 as *const u32).add(inflight.slots as usize), dwords),
-                )
-            };
-            let mut seen_left = std::collections::HashSet::new();
-            for plan in plans {
-                let region = plan.region.filter(|_| plan.inflight);
-                if let Some((base, count)) = region {
-                    let used = counters.get(base as usize).copied().unwrap_or(0).min(count);
-                    if used > 0 {
-                        down.push((base, used));
-                    }
-                }
-                // Pieces (copy, number) flagged, with their slot where staged.
-                let mut slots: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
-                for r in &plan.ranges {
-                    let copy = Arc::as_ptr(&r.shadow) as usize;
-                    for p in 0..r.span.pieces {
-                        let at = (r.at + p) as usize;
-                        let flagged = !r.compared || differs.get(at).is_none_or(|&d| d != 0);
-                        if flagged
-                            && r.compared
-                            && let Some((_, count)) = region
-                            && let Some(&k) = entries.get(at)
-                            && k != INFLIGHT_NONE
-                            && k < count
-                        {
-                            slots.insert((copy, r.span.first + p), k);
-                        }
-                        flags.push((copy, r.span.first + p, flagged));
-                    }
-                    crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
-                }
-                let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
-                for r in &plan.ranges {
-                    let copy = Arc::as_ptr(&r.shadow) as usize;
-                    for p in 0..r.span.pieces {
-                        let piece = r.span.first + p;
-                        if !fetched.contains(&(copy, piece)) {
-                            continue;
-                        }
-                        let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo >= hi || !seen.insert((copy, lo, hi)) {
-                            continue;
-                        }
-                        let from = inflight_piece_from(&r.span, p);
-                        let slot = slots.get(&(copy, piece)).copied().filter(|_| lo >= from && (hi - from) as u64 <= INFLIGHT_SLOT);
-                        let (Some(k), Some((base, _))) = (slot, region) else {
-                            INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
-                            if seen_left.insert((copy, lo, hi)) {
-                                left.push((r.shadow.clone(), lo, hi));
-                            }
-                            continue;
-                        };
-                        // Bytes a fetch the old way brought after this flight ran.
-                        let newer: Vec<(usize, usize)> = inflight
-                            .brought
-                            .iter()
-                            .filter(|b| b.3 >= plan.sent_as && Arc::ptr_eq(&b.0, &r.shadow) && b.1 < hi && b.2 > lo)
-                            .map(|b| (b.1, b.2))
-                            .collect();
-                        let into = k as usize * INFLIGHT_SLOT as usize;
-                        for (a, b) in crate::shadow::outside(lo, hi, newer) {
-                            staged.push((r.shadow.clone(), a, b, base, into + (a - from), plan.sent_as));
-                        }
-                    }
-                }
-            }
-            inflight.staging.clone()
-        };
-        if staged.is_empty() {
-            return Some(left);
-        }
-        // The regions, one after the other, in the PC's memory.
-        let mut into = std::collections::HashMap::new();
-        let mut total = 0u64;
-        for &(base, used) in &down {
-            into.insert(base, total);
-            total += u64::from(used) * INFLIGHT_SLOT;
-        }
-        if fetch.is_none() {
-            *fetch = self.make_relay_fetch();
-        }
-        let Some(f) = fetch.as_mut() else {
-            fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
-        };
-        if f.down.is_none() {
-            f.down = self.make_inflight_down();
-        }
-        // Said once: a landing without a copy queue or memory to bring the
-        // staged pieces into comes down the old way (its regions are given
-        // back all the same, `inflight_regions_landed`).
-        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let Some(d) = f.down.as_mut() else {
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!("no copy queue for the staged pieces (VICTORY_CARD_FETCH_INFLIGHT=1): fetched the old way");
-            }
-            return None;
-        };
-        if d.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            d.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-        }
-        let Some((buffer, data, _)) = d.buffer.clone() else {
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(total, "no memory to bring the staged pieces down (VICTORY_CARD_FETCH_INFLIGHT=1): fetched the old way");
-            }
-            return None;
-        };
-        d.sent += 1;
-        let ((allocator, list), queue, fence, event, sent) = (d.list.clone(), d.queue.clone(), d.fence.clone(), d.event, d.sent);
-        let waiting = std::time::Instant::now();
-        // SAFETY: the list's last run was waited for by this thread; live
-        // buffers; the queue, fence and event are this thread's. The regions
-        // are these flights' own and the card has run them; buffers are in
-        // the common state between submissions, and a copy queue takes them
-        // from there.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                allocator.Reset()?;
-                list.Reset(&allocator, None)?;
-                for &(base, used) in &down {
-                    let to = into[&base];
-                    list.CopyBufferRegion(&buffer, to, &staging, u64::from(base) * INFLIGHT_SLOT, u64::from(used) * INFLIGHT_SLOT);
-                }
-                list.Close()?;
-                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                queue.Signal(&fence, sent)?;
-                if fence.GetCompletedValue() < sent {
-                    fence.SetEventOnCompletion(sent, event)?;
-                    WaitForSingleObject(event, INFINITE);
-                }
-                Ok(())
-            })()
-        };
-        if let Err(e) = ran {
-            fail(format_args!("the staged pieces could not be brought down ({e}, VICTORY_CARD_FETCH_INFLIGHT=1)"));
-        }
-        INFLIGHT_STATS[4].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[5].fetch_add(total, Ordering::Relaxed);
-        let mut title = Vec::new();
-        let (mut written, mut bytes) = (0, 0u64);
-        for (shadow, lo, hi, base, at, after) in &staged {
-            let Some(&region) = into.get(base) else {
-                continue;
-            };
-            // SAFETY: inside what came down: the slot is below the region's
-            // slots used, and the stretch within the slot (checked above).
-            let gpu = unsafe { std::slice::from_raw_parts((data + region as usize + at) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
-            shadow.walls_merged(gpu.len(), merged);
-            written += merged;
-            bytes += (hi - lo) as u64;
-        }
-        COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[0].fetch_add(staged.len() as u64, Ordering::Relaxed);
-        INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
-        Some(left)
-=======
                 written += merged as u64;
             }
         }
@@ -5871,7 +4977,6 @@ impl Host {
         }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
->>>>>>> nvidia-lowmem
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -6054,6 +5159,10 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                // `VICTORY_LAND_NOT` (unset), as in the landing above.
+                if lo < hi && crate::landnot::left_on_card(r.shadow.span(), lo, hi - lo) {
+                    continue;
+                }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
@@ -6064,11 +5173,17 @@ impl Host {
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = None;
+                work.fetched = self.fetch_buffer(total);
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                if !crate::fetchmem::on() {
+                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                }
+                // Not fatal: nothing is merged, and the pieces stay as they
+                // were in title memory until a later fetch of them.
+                crate::fetchmem::skipped("card back", total, pieces.len());
+                return;
             };
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
@@ -6516,6 +5631,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Upscalings these lists recorded, in submission order: the next
+        // present tags the latest (frame generation).
+        for run in runs {
+            let id = run.take_upscale();
+            if id != 0 {
+                crate::streamline::submitted(id);
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7351,6 +6474,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        self.resource_gens.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -7391,6 +6515,49 @@ impl HostList {
     /// refreshed.
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+        self.other_gen.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// [`HostList::changed_something`] that is one title resource's alone (its
+    /// state or its twin): the list's epoch moves as before, and only that
+    /// resource's number among [`HostList::resources_unchanged`]'s. A draw's
+    /// tables then stay as it left them while the resources they show do,
+    /// whatever other textures of the list change meanwhile (`crate::draw`,
+    /// `State::ordinary_tables`).
+    pub(crate) fn changed_resource(&self, resource: crate::object::This) {
+        self.epoch.store(next_epoch(), Ordering::Relaxed);
+        self.resource_gens.lock().unwrap_or_else(|e| e.into_inner()).insert(resource as usize, next_epoch());
+    }
+
+    /// This list recorded DLSS upscaling `id` (`crate::streamline::note`).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
+    /// The upscaling this list recorded, once (0: none).
+    pub(crate) fn take_upscale(&self) -> u64 {
+        self.upscale.swap(0, Ordering::Relaxed)
+    }
+
+    /// What [`HostList::changed_something`] last made the list's number for
+    /// changes that are no one resource's.
+    pub(crate) fn other_generation(&self) -> u64 {
+        self.other_gen.load(Ordering::Relaxed)
+    }
+
+    /// The numbers of title resources `resources` now (0: never changed in
+    /// this list), into `out`.
+    pub(crate) fn resource_generations(&self, resources: &[usize], out: &mut Vec<u64>) {
+        let gens = self.resource_gens.lock().unwrap_or_else(|e| e.into_inner());
+        out.clear();
+        out.extend(resources.iter().map(|r| gens.get(r).copied().unwrap_or(0)));
+    }
+
+    /// Whether each of `resources` (title resource, its number then) has the
+    /// same number now.
+    pub(crate) fn resources_unchanged(&self, resources: &[(usize, u64)]) -> bool {
+        let gens = self.resource_gens.lock().unwrap_or_else(|e| e.into_inner());
+        resources.iter().all(|&(r, g)| gens.get(&r).copied().unwrap_or(0) == g)
     }
 
     /// See [`HostList::changed_something`].
@@ -7423,13 +6590,13 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
-                self.changed_something();
+                self.changed_resource(resource);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
-                    self.changed_something();
+                    self.changed_resource(resource);
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -7524,7 +6691,7 @@ impl HostList {
             (false, _) => {}
         }
         if was != (u.needs, u.behind, u.writing) || copy || colour {
-            self.changed_something();
+            self.changed_resource(resource);
         }
         // shortcut: the depth plane's twin is not drawn into the plane
         // here: the pass sets a pipeline and a target of ours, which a list
@@ -7778,15 +6945,9 @@ impl HostList {
         self.note(what, Some(range));
     }
 
-    ///
-    /// With `VICTORY_GPU_TIMING` the texts are kept and a timestamp goes
-    /// before each command, device-removed data on or not: the table of the
-    /// card's time by pipeline is made of them. It was empty in timing runs
-    /// without `VICTORY_D3D12_DRED` (the texts were kept only with it),
-    /// which left only the sums by submission.
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() && !timing() {
+        if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -7799,14 +6960,12 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            if dred_on() {
-                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-                const UNICODE: u32 = 0;
-                // SAFETY: an open list; the marker is copied when recorded.
-                unsafe {
-                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-                };
-            }
+            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+            const UNICODE: u32 = 0;
+            // SAFETY: an open list; the marker is copied when recorded.
+            unsafe {
+                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+            };
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -7892,13 +7051,8 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-<<<<<<< HEAD
-        deferred.refreshed.clear();
-        deferred.memory_read = 0;
-=======
         deferred.title_written();
         self.changed_something();
->>>>>>> nvidia-lowmem
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -7994,7 +7148,7 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer_as(size, crate::uma::Purpose::ListUpload)? } else { host.upload_buffer_as(size, crate::uma::Purpose::ListUpload)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8024,7 +7178,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = host.upload_buffer_as(len, crate::uma::Purpose::ListScratch)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -8040,7 +7194,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8305,19 +7459,9 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-<<<<<<< HEAD
-        deferred.refreshed.clear();
-        deferred.memory_read = 0;
-    }
-
-    /// See `Deferred::memory_range`.
-    pub(crate) fn memory_range(&self, numbered: usize, writes: bool) -> (usize, usize) {
-        self.deferred().memory_range(numbered, writes)
-=======
         deferred.title_written();
         drop(deferred);
         self.changed_something();
->>>>>>> nvidia-lowmem
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -8345,7 +7489,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let (chunk, size) = take_chunk(host()?, size)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
@@ -8465,16 +7609,9 @@ impl HostList {
                 }
                 Step::Texture(staging) => {
                     if batch.texture_due(staging) {
-<<<<<<< HEAD
-                        if wide_textures() {
-                            batch.textures_due.push(staging.clone());
-                        } else {
-                            staging.refresh();
-=======
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
->>>>>>> nvidia-lowmem
                         }
                     }
                     continue;
@@ -8503,20 +7640,6 @@ impl HostList {
     }
 }
 
-<<<<<<< HEAD
-/// Text put after the frame figures in the window's caption (empty unless a
-/// debugging aid sets it: the title's own state, say), e.g.
-/// " | RAGE stream 722 tileheap 3881/3977 MB".
-static CAPTION_EXTRA: Mutex<String> = Mutex::new(String::new());
-
-/// Sets [`CAPTION_EXTRA`]; it shows from the next caption update on.
-pub fn set_caption_extra(text: String) {
-    *CAPTION_EXTRA.lock().unwrap_or_else(|e| e.into_inner()) = text;
-}
-
-fn caption_extra() -> String {
-    CAPTION_EXTRA.lock().unwrap_or_else(|e| e.into_inner()).clone()
-=======
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -8666,7 +7789,6 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
->>>>>>> nvidia-lowmem
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -8734,18 +7856,6 @@ struct Batch {
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize>,
-<<<<<<< HEAD
-    /// With `VICTORY_STALE_CHECK=1`, on a listed frame: the ranges asked
-    /// for, each as asked (`refreshes` holds one span per copy, which
-    /// covers memory nothing asked for too), compared with title memory
-    /// once their copy is up to date (`crate::capture::stale_check`).
-    #[cfg(feature = "diagnostics")]
-    asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
-    /// With [`wide_textures`]: textures due, refreshed together at the next
-    /// flush (before a step that writes title memory, and before the lists
-    /// run), several at a time.
-    textures_due: Vec<std::sync::Arc<crate::texture::Staging>>,
-=======
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8977,16 +8087,11 @@ fn wide_fills() -> bool {
 fn wide_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
->>>>>>> nvidia-lowmem
 }
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::stale_check_now() {
-            self.asked.push((shadow.clone(), address, end));
-        }
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
@@ -9019,17 +8124,6 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
-<<<<<<< HEAD
-        Self::update(&shadow, from, to);
-        #[cfg(feature = "diagnostics")]
-        {
-            let of = std::sync::Arc::as_ptr(&shadow);
-            let (same, rest) = std::mem::take(&mut self.asked)
-                .into_iter()
-                .partition(|a| std::sync::Arc::as_ptr(&a.0) == of);
-            self.asked = rest;
-            crate::capture::stale_check(same);
-=======
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
@@ -9041,7 +8135,6 @@ impl Batch {
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
             SPLIT[10].fetch_add(1, Ordering::Relaxed);
->>>>>>> nvidia-lowmem
         }
     }
 
@@ -9258,14 +8351,6 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
-<<<<<<< HEAD
-        // Copies of one title buffer that lie close together become one:
-        // the refresh moves 460 to 1,370 MB a frame in 25,000 to 90,000
-        // calls of 11 to 21 KB each, and the bytes between two such ranges
-        // are title memory as well (the copy takes its bytes from there).
-        // `Shadow::update` still cuts them where shaders write.
-        coalesce(&mut self.refreshes);
-=======
         if self.refreshes.is_empty() {
             return;
         }
@@ -9297,7 +8382,6 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
->>>>>>> nvidia-lowmem
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
@@ -9350,57 +8434,7 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
-        #[cfg(feature = "diagnostics")]
-        crate::capture::stale_check(std::mem::take(&mut self.asked));
-        self.refresh_textures();
     }
-
-    /// The textures queued by [`wide_textures`], several at a time. Each
-    /// refresh reads its texture's title memory and writes its own staging
-    /// buffer and notes (under its own lock); a texture is queued once per
-    /// batch ([`Batch::texture_due`]). The time counted is the time it
-    /// took, not the threads' sum.
-    fn refresh_textures(&mut self) {
-        match self.textures_due.len() {
-            0 => {}
-            1 => {
-                if let Some(staging) = self.textures_due.pop() {
-                    staging.refresh();
-                }
-            }
-            _ => {
-                let started = std::time::Instant::now();
-                let before = PREPARING[2].load(Ordering::Relaxed);
-                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                    .textures_due
-                    .drain(..)
-                    .map(|staging| Box::new(move || staging.refresh()) as Box<dyn FnOnce() + Send>)
-                    .collect();
-                crate::shadow::wide_run(jobs);
-                let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
-                PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-/// Whether a submission's texture checks run several at a time
-/// (`VICTORY_WIDE_TEXTURES=1`; off by default).
-///
-/// While the world streams in, a submission checks hundreds of textures,
-/// one after another on the submitting thread: each is read, hashed whole
-/// and, when it changed, detiled into its staging buffer. On an RTX 3090 Ti
-/// machine that was the frame line's "textures", 100-1,400 ms and 250-930
-/// MB a frame for the first two minutes of the world (the opening
-/// cutscene at 0.3-2 fps, some of its frames white), against about 5 ms
-/// later. The textures have nothing to do with one another, so with the
-/// switch the checks due in a batch are queued and run at its next flush
-/// (before a step that writes title memory, and before the lists run: the
-/// order against those steps is as before) on the threads kept for the
-/// snapshots (`crate::shadow::wide`).
-fn wide_textures() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_some_and(|v| v == "1"))
 }
 
 /// Copies title memory at submission. The ranges were checked against their
@@ -9412,25 +8446,6 @@ fn wide_textures() -> bool {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
-/// `VICTORY_COPY_FAST=1`: a copy of title memory into a host copy of ours
-/// is a plain `memcpy` when the kernel says every page of the source can be
-/// read, instead of a `ReadProcessMemory` of the whole range.
-///
-/// Why: the kernel's copy runs at about 600 MB/s on this title's buffers
-/// (measured in gameplay: 182 MB in 260 ms, 380 MB in 581 ms), while the
-/// CPU moves the same bytes at several GB/s. The copies are the frame's
-/// largest bucket, so the call's own cost is most of the frame.
-///
-/// Off by default while the race below is not settled: the title may unmap
-/// a page between the question and the copy (a page pool's pages move when
-/// streaming replaces them), and a fault there kills the process, where the
-/// kernel's call reports the page instead. Pages of the buffers a list
-/// declares are not shown to move in the runs so far.
-fn fast_reads() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_FAST").is_some_and(|v| v == "1"))
-}
-
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -9444,16 +8459,6 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if len == 0 {
         return;
-    }
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        if title_dst {
-            COPY_MOVED[2].fetch_add(len as u64, Relaxed);
-            COPY_MOVED[3].fetch_add(1, Relaxed);
-        } else {
-            COPY_MOVED[0].fetch_add(len as u64, Relaxed);
-            COPY_MOVED[1].fetch_add(1, Relaxed);
-        }
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -9472,14 +8477,6 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
     }
-    // `VICTORY_COPY_FAST=1`: the source is all there, so move it with the
-    // CPU ([`fast_reads`] has why this is off by default).
-    if !title_dst && len >= 64 << 10 && fast_reads() && crate::texture::committed(src, len) {
-        // SAFETY: the question above found every page of the range readable,
-        // and a host destination is our own copy of `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-        return;
-    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let since = crate::watch::changes();
@@ -9489,12 +8486,6 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        // A title destination the kernel wrote: its pages' dirty bits are
-        // the layer's own write. Left set, the next refresh reports them as
-        // the title's and copies the same bytes up again, every frame.
-        if title_dst {
-            crate::watch::forgot(dst as usize, len);
-        }
         return;
     }
     // The copy failed: a source page is not there, or the destination is
@@ -9530,9 +8521,6 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `at` is an address in the title's space, mapped or not; the
-        // query reports a stale or unmapped region instead of touching it, and
-        // writes at most `size_of_val(&info)` bytes into the local it is given.
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
@@ -9837,17 +8825,28 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
+        let create = |buffer: &mut Option<ID3D12Resource>| {
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    buffer,
+                )
+            }
         };
+        let mut made = create(&mut buffer);
+        if made.is_err() && crate::fetchmem::on() {
+            // A small buffer must not cost the title its life: one more try
+            // after a moment, while the card retires what it holds; the
+            // caller goes on without a read back (trustno1-coder/VIctory-NVIDIA #1624).
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            buffer = None;
+            made = create(&mut buffer);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -9857,7 +8856,30 @@ impl Host {
         }
     }
 
+    /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
+    /// while the PC has room, smaller ones when host memory pressure is on
+    /// or the system turns it down, and one more try of the least after a
+    /// moment (`crate::fetchmem`). `None` only when not even the least fits:
+    /// the caller skips the fetch. The buffer, its mapping and its size.
+    fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+        crate::fetchmem::buffer(
+            total,
+            crate::residency::pressured(),
+            |size| self.shared_buffer_as(size, crate::uma::Purpose::Fetch),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .map(|((buffer, data), size)| (buffer, data as usize, size))
+    }
+
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::upload_buffer`] for `purpose`: counted as such
+    /// (`crate::uma::ledger`), and not waited for if it is private memory
+    /// (`crate::host::residency_for`).
+    pub(crate) fn upload_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<(ID3D12Resource, *mut u8)> {
+        let (flags, wait) = residency_for(purpose);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9884,7 +8906,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -9892,7 +8914,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if wait {
+                        resident_as(&self.device, b, purpose)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9903,7 +8927,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, purpose, crate::uma::Place::Pc, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9942,6 +8970,41 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
+    /// ResizeBuffers, which may not change them.
+    tearing: bool,
+    /// Presents ask for that; off for the rest of the run once one such present is refused.
+    presents_tearing: bool,
+    /// A refused present was logged.
+    present_refused: bool,
+}
+
+/// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
+/// next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`; `VICTORY_TEARING=0`: not). Without it a
+/// window in front ("independent flip") had each frame wait for a refresh with two buffers:
+/// frame times rounded up to whole refreshes. On a G-SYNC or FreeSync screen nothing tears; on
+/// others a frame may. From Draesia/victory-drae 2f4882a (after trustno1-coder/VIctory-NVIDIA
+/// 8fc2254).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    if std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "0") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// Debugging aid: `VICTORY_FRAME_TIMES=<file>` writes a line per presented
@@ -9983,8 +9046,6 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
 }
 
 impl Meter {
@@ -9997,7 +9058,6 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
-            caption: None,
         }
     }
 
@@ -10042,6 +9102,10 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        crate::draw::bind_same_line(frames);
+        crate::draw::table_once_line(frames);
+        crate::draw::bind_line(frames);
+        crate::streamline::line(frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -10073,24 +9137,11 @@ impl Meter {
         {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-            let [turns, busy, detiled, detiling] =
-                [0, 1, 2, 3].map(|i| crate::texture::LOCK_TURNS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            let [remaps, remap_wait, remap_held, remap_longest] =
-                [0, 1, 2, 3].map(|i| crate::watch::REMAPS[i].swap(0, Ordering::Relaxed) as f64);
             if all >= 1.0 {
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it; {busy:.0} of {turns:.0} reads in place waited), {:.1} ms detiling \
-                     {detiled:.0} textures; the rest is reading and hashing. The runtime changed the mapping {:.0} times a frame, \
-                     waiting {:.1} ms for reads in place to end and holding it {:.1} ms, the longest {:.1} ms; each holds {} \
-                     (VICTORY_MAPPING_RANGES=0: all of title memory)",
-                    detiling / 1000.0,
-                    remaps / frames,
-                    remap_wait / 1000.0 / frames,
-                    remap_held / 1000.0 / frames,
-                    remap_longest / 1000.0,
-                    if crate::watch::by_range() { "the bytes it changes" } else { "all of title memory" }
+                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
             let [through, left, filled, short] =
@@ -10137,22 +9188,6 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
-            {
-                let [hb, hc, tb, tc] =
-                    [0, 1, 2, 3].map(|i| COPY_MOVED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                if hc + tc > 0.0 {
-                    tracing::info!(
-                        "copies moved per frame: {:.1} MB into host copies in {:.0} calls ({:.0} KB a call), \
-                         {:.1} MB into title memory in {:.0} calls ({:.0} KB a call)",
-                        hb / 1e6,
-                        hc,
-                        if hc > 0.0 { hb / hc / 1e3 } else { 0.0 },
-                        tb / 1e6,
-                        tc,
-                        if tc > 0.0 { tb / tc / 1e3 } else { 0.0 }
-                    );
-                }
-            }
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -10235,6 +9270,12 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            {
+                let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+                tracing::info!(
+                    "raw buffer views kept inside their buffer (VICTORY_RAW_VIEW_CLAMP), since the start (past end, shortened, sub-dword, unaligned): SRV {raw_srv:?}, UAV {raw_uav:?}"
+                );
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -10284,18 +9325,13 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let extra = caption_extra();
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame{extra}");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        // The caption: frames rendered and frames on screen (frame
+        // generation's included).
+        let shown = crate::streamline::caption_shown().map_or(fps, |n| n as f64 / elapsed.as_secs_f64());
+        let text = format!(
+            "AMERIMA-VI | Real {fps:.0} FPS | Shown {shown:.0} FPS"
+        );
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -10399,10 +9435,12 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Frame generation off while the buffers are made again.
+            crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -10618,7 +9656,18 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Frame generation's markers, tags and switch (`crate::streamline`).
+            let presenting = crate::streamline::present_begins(crate::frame::current(), [p.width, p.height]);
+            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if shown.is_err() && p.presents_tearing {
+                tracing::warn!(code = %shown, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            } else if shown.is_err() && !p.present_refused {
+                p.present_refused = true;
+                tracing::warn!(code = %shown, "a present was refused (logged once)");
+            }
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -10645,6 +9694,8 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = tearing(&factory);
+            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10656,11 +9707,27 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // With frame generation (`crate::streamline`): through Streamline's
+            // factory proxy, on its queue proxy; as before if that fails.
+            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                match proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>()) {
+                    Ok(swap_chain) => {
+                        crate::streamline::swap_chain_made(true, None);
+                        Some(swap_chain)
+                    }
+                    Err(e) => {
+                        crate::streamline::swap_chain_made(false, Some(&e));
+                        None
+                    }
+                }
+            });
+            let swap_chain = match proxied.flatten() {
+                Some(swap_chain) => swap_chain,
+                None => factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -10677,6 +9744,9 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                tearing,
+                presents_tearing: tearing,
+                present_refused: false,
             })
         }
     }
@@ -10817,6 +9887,12 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.shared_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::shared_buffer`] for `purpose` (see [`Self::upload_buffer_as`]).
+    pub(crate) fn shared_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<(ID3D12Resource, *mut u8)> {
+        let (flags, wait) = residency_for(purpose);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10846,7 +9922,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10854,8 +9930,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait {
+                        resident_as(&self.device, b, purpose)?;
+                        mapped_as(&self.device, purpose)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10866,7 +9944,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, purpose, crate::uma::Place::Pc, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -10935,7 +10017,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if wait_resident_buffers() { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10943,13 +10025,19 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    if wait_resident_buffers() {
+                        resident(&self.device, b)?;
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::uma::ledger::track(&buffer, crate::uma::Purpose::Other, crate::uma::Place::Card, size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -10960,6 +10048,12 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_as(size, crate::uma::Purpose::Other)
+    }
+
+    /// [`Self::uav_buffer`] for `purpose` (see [`Self::upload_buffer_as`]).
+    pub(crate) fn uav_buffer_as(&self, size: u64, purpose: crate::uma::Purpose) -> Option<ID3D12Resource> {
+        let (flags, wait) = residency_for(purpose);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10985,7 +10079,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                flags,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -10996,9 +10090,19 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = if wait {
+            made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_as(&self.device, b, purpose)))
+                .and_then(|()| mapped_as(&self.device, purpose))
+        } else {
+            made
+        };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::uma::ledger::track(b, purpose, crate::uma::Place::Card, size.max(1));
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
@@ -11107,6 +10211,111 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
+/// Records the card's own copies from the title's pages (`crate::uma::dma`)
+/// into a list that brings card copies up to date, ahead of everything else
+/// in it: the title's bytes go to the card side, or (`via_cpu_side`, copies
+/// shaders write) to the CPU side and from there to the card side, so that
+/// both hold the same bytes for the copy-back's compare. Every buffer
+/// touched is left in the common state, as at the list's start, so that the
+/// copies and passes recorded behind find them as before.
+///
+/// # Safety
+/// An open list of ours; live buffers, and the ranges lie in them.
+unsafe fn record_dma(
+    list: &ID3D12GraphicsCommandList,
+    dma: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<crate::uma::dma::CardCopy>)],
+) {
+    if dma.is_empty() {
+        return;
+    }
+    // (Each buffer once in a barrier call.)
+    let mut sides: Vec<ID3D12Resource> = Vec::new();
+    let mut cards: Vec<ID3D12Resource> = Vec::new();
+    let note = |all: &mut Vec<ID3D12Resource>, b: &ID3D12Resource| {
+        if !all.iter().any(|a| a.as_raw() == b.as_raw()) {
+            all.push(b.clone());
+        }
+    };
+    // SAFETY: the caller's.
+    unsafe {
+        for (shadow, copies) in dma {
+            let side = shadow.card_sides().map(|(staging, _, _)| staging.clone());
+            for c in copies {
+                match (&side, c.via_cpu_side) {
+                    (Some(side), true) => {
+                        list.CopyBufferRegion(side, c.to as u64, &c.src, c.src_offset, c.len as u64);
+                        note(&mut sides, side);
+                    }
+                    _ => {
+                        list.CopyBufferRegion(&shadow.buffer, c.to as u64, &c.src, c.src_offset, c.len as u64);
+                        note(&mut cards, &shadow.buffer);
+                    }
+                }
+            }
+        }
+        if !sides.is_empty() {
+            let ready: Vec<_> = sides
+                .iter()
+                .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                .collect();
+            list.ResourceBarrier(&ready);
+            for (shadow, copies) in dma {
+                let Some((side, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                for c in copies.iter().filter(|c| c.via_cpu_side) {
+                    list.CopyBufferRegion(&shadow.buffer, c.to as u64, side, c.to as u64, c.len as u64);
+                    note(&mut cards, &shadow.buffer);
+                }
+            }
+        }
+        let mut back: Vec<_> = sides
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        back.extend(cards.iter().map(|b| transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)));
+        if !back.is_empty() {
+            list.ResourceBarrier(&back);
+        }
+    }
+    let bytes: usize = dma.iter().flat_map(|(_, c)| c.iter().map(|c| c.len)).sum();
+    crate::shadow::CARD_STATS[0].fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
+/// The ranges of each card copy its pieces' hashes are made again for in a
+/// list that brings copies up to date: those sent from the CPU sides
+/// (`dirty`), and those the card copied through a CPU side (`dma`, copies
+/// shaders write: their pieces changed, and only those of copies with a
+/// "before" are hashed).
+fn hashed_ranges(
+    dirty: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    dma: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<crate::uma::dma::CardCopy>)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> {
+    let mut out = dirty.to_vec();
+    for (shadow, copies) in dma {
+        let ranges: Vec<(usize, usize)> = copies.iter().filter(|c| c.via_cpu_side).map(|c| (c.to, c.to + c.len)).collect();
+        if ranges.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+            Some((_, all)) => {
+                all.extend(ranges);
+                all.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+                for &(from, to) in all.iter() {
+                    match joined.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => joined.push((from, to)),
+                    }
+                }
+                *all = joined;
+            }
+            None => out.push((shadow.clone(), ranges)),
+        }
+    }
+    out
+}
+
 pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -11181,7 +10390,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("AMERIMA-VI"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -112,6 +112,19 @@ fn air() -> f32 {
     })
 }
 
+/// How much of its colour the estimate keeps (`VICTORY_AMBIENT_SATURATION`,
+/// 0 to 1; 1 by default, as before): the rest goes to its grey, of the same
+/// luminance. The estimate is the mean of what the screen sends out, and
+/// at night that is neon signs and coloured lamps: foliage, lit by it where
+/// no lamp reaches, turned magenta (the owner's screenshot, 2026-11-28).
+fn saturation() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_SATURATION").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite()).map_or(1.0, |v: f32| v.clamp(0.0, 1.0))
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -137,7 +150,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float saturation;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -319,8 +332,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
+    // Its colour toward its grey (`VICTORY_AMBIENT_SATURATION`): neon signs
+    // and coloured lamps tint the screen's mean, and foliage lit by it alone
+    // turned magenta at night.
+    found = lerp(dot(found, LUMA).xxx, found, saturation);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Magenta and violet the probes' memory held are not light (green far
+    // under red and blue; or blue over 2.5x green and over red): dropped,
+    // as Belobug 81ebb7bd and victory-nvidia 826ba150 (Ahyildiz) do. The
+    // sky's light keeps green above 0.4x blue and sunsets keep blue low.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -461,6 +484,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
+    words[11] = saturation().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

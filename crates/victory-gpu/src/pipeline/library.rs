@@ -582,29 +582,25 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    let Some(_one_save) = one_save(now) else { return };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = tmp_beside(&dir.join(LIBRARY_FILE));
+    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    // The pipelines in it are taken off `added` once it is renamed in place:
-    // a save that fails leaves them for the next one.
-    let used_changed = USED_CHANGED.swap(false, Ordering::Relaxed);
-    let (bytes, added) = {
+    let bytes = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !used_changed && added == 0 {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
         if added == 0 {
-            (0, 0)
+            0
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
@@ -612,11 +608,11 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
-                USED_CHANGED.fetch_or(used_changed, Ordering::Relaxed);
                 return;
             }
+            library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
-            (size, added)
+            size
         }
     };
     // Through `used`: a process that asked for none yet (`victory shaders`)
@@ -624,7 +620,6 @@ pub(crate) fn save(now: bool) {
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
-        library.added.fetch_sub(added, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -638,21 +633,10 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-<<<<<<< HEAD
-    // The early list only when it changed: a pipeline made again from the
-    // library leaves it as it was.
-    let written = library_written.and_then(|()| {
-        if used_changed { write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()) } else { Ok(()) }
-    });
-    if written.is_err() {
-        USED_CHANGED.fetch_or(used_changed, Ordering::Relaxed);
-    }
-=======
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
->>>>>>> nvidia-lowmem
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -663,27 +647,6 @@ pub(crate) fn save(now: bool) {
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
-    }
-}
-
-/// Held for a whole save: saves share the `.tmp` files beside the library
-/// and the early list, so a second one would truncate the file the first
-/// is about to rename over the library (the end-of-run save against a
-/// worker's periodic one; upstream Marvisak/VIctory#1660). A periodic save
-/// (`now` false) that finds one running is skipped; `now` waits for it.
-fn one_save(now: bool) -> Option<MutexGuard<'static, ()>> {
-    static SAVING: Mutex<()> = Mutex::new(());
-    alone(&SAVING, now)
-}
-
-fn alone(lock: &Mutex<()>, wait: bool) -> Option<MutexGuard<'_, ()>> {
-    match lock.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) if wait => {
-            Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
-        }
-        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -711,39 +674,15 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start. Subsequent
-/// saves also replace that pending file until startup promotes it, so an
-/// older pending file cannot overwrite a newer in-place save on restart.
+/// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    let next = dir.join(NEXT_FILE);
-    if !next.exists() && std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
-        return Ok(());
-    }
-    std::fs::rename(tmp, next).inspect_err(|_| {
-        let _ = std::fs::remove_file(tmp);
-    })
+    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-<<<<<<< HEAD
-    let tmp = tmp_beside(path);
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-}
-
-/// The temporary file a save writes before renaming it over `path`.
-/// [`one_save`] keeps this run's saves apart; one name for every run (each
-/// parallel session has a cache folder of its own) so that a run that dies
-/// in a save leaves no 1.3 GB file the next one does not overwrite.
-fn tmp_beside(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension("tmp")
-=======
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -799,7 +738,6 @@ pub(crate) fn note_time(key: &str, ms: u64) {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
->>>>>>> nvidia-lowmem
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
@@ -859,45 +797,6 @@ mod tests {
     }
 
     #[test]
-    fn a_periodic_save_skips_a_running_one_and_an_end_of_run_save_waits() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let held = alone(&LOCK, false).expect("free");
-        assert!(alone(&LOCK, false).is_none());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let _g = alone(&LOCK, true).expect("waits");
-            tx.send(()).unwrap();
-        });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err());
-        drop(held);
-        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("ran after release");
-        waiter.join().unwrap();
-        assert!(alone(&LOCK, false).is_some());
-    }
-
-    #[test]
-    fn a_save_leaves_a_whole_file_and_no_temporary_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(EARLY_FILE);
-        let tmp = tmp_beside(&path);
-        assert_ne!(tmp, path);
-        assert!(tmp.to_string_lossy().ends_with(".tmp"));
-        write_atomically(&path, b"first").unwrap();
-        write_atomically(&path, b"second").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        // A rename that cannot land (a folder in the way) leaves no tmp.
-        let blocked = dir.path().join("blocked");
-        std::fs::create_dir(&blocked).unwrap();
-        std::fs::write(blocked.join("x"), b"").unwrap();
-        assert!(write_atomically(&blocked, b"bytes").is_err());
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
-    }
-
-    #[test]
     fn a_rejected_blob_gives_an_empty_library() {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
@@ -941,55 +840,9 @@ mod tests {
         assert!(!dir.path().join(NEXT_FILE).exists());
     }
 
-    #[test]
-    fn restart_reads_the_latest_save_after_using_the_fallback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        let next = dir.path().join(NEXT_FILE);
-        let tmp = path.with_extension("tmp");
-
-        // A directory at the library path makes the first rename fail.
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(&tmp, b"first save").unwrap();
-        replace_library(dir.path(), &tmp).unwrap();
-        assert_eq!(std::fs::read(&next).unwrap(), b"first save");
-
-        // In-place replacement is possible again by the second save.
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, b"previous library").unwrap();
-        std::fs::write(&tmp, b"second save").unwrap();
-        replace_library(dir.path(), &tmp).unwrap();
-
-        assert_eq!(Blob::of(dir.path()).bytes(), b"second save");
-        assert!(!next.exists());
-        assert_eq!(std::fs::read(path).unwrap(), b"second save");
-    }
-
-    #[test]
-    fn restart_reads_the_latest_save_while_replacement_is_blocked() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        let next = dir.path().join(NEXT_FILE);
-        let tmp = path.with_extension("tmp");
-
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(&tmp, b"first save").unwrap();
-        replace_library(dir.path(), &tmp).unwrap();
-        assert_eq!(std::fs::read(&next).unwrap(), b"first save");
-
-        std::fs::write(&tmp, b"second save").unwrap();
-        replace_library(dir.path(), &tmp).unwrap();
-        assert_eq!(std::fs::read(&next).unwrap(), b"second save");
-
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path, b"previous library").unwrap();
-        assert_eq!(Blob::of(dir.path()).bytes(), b"second save");
-        assert!(!next.exists());
-    }
-
     /// The bytes at `at` of the pattern the test below writes.
     fn pattern(at: usize, out: &mut [u8]) {
-        for (i, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        for (i, word) in out.chunks_exact_mut(4).enumerate() {
             let v = ((at / 4 + i) as u32).wrapping_mul(2_654_435_761).wrapping_add(1);
             word.copy_from_slice(&v.to_le_bytes());
         }

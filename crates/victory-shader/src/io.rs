@@ -463,9 +463,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
         }
     }
-<<<<<<< HEAD
-    read_first_halves(p, &mut io);
-=======
     if first_halves.is_empty() {
         return Ok(io);
     }
@@ -512,62 +509,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
->>>>>>> nvidia-lowmem
     Ok(io)
-}
-
-/// First halves of interpolations that the program also reads as numbers: the console
-/// compiler reuses `v_interp_p1ll_f16`'s f32 result (P0 + i P10 of the channel) in other
-/// arithmetic (the title's pixel programs that weigh a channel against its partial
-/// interpolation). The pair still interpolates as one, but such a half gets a value of its
-/// own: it evaluates as a half of an interpolation with computed barycentrics does
-/// (`Interp::Weighted`), from the attribute's vertex values, so the attribute's row is read
-/// per vertex. A read only as the old value of a register an instruction overwrites whole
-/// is not one; a write of half a register keeps the other half, and is.
-fn read_first_halves(p: &Program, io: &mut Io) {
-    let mut firsts: Vec<(Site, Attribute)> = Vec::new();
-    for (_, i) in &io.interps {
-        if let Interp::Interpolated {
-            attribute, first, ..
-        } = i
-        {
-            firsts.extend(first.iter().map(|&f| (f, *attribute)));
-        }
-    }
-    firsts.retain(|(f, _)| !io.interps.iter().any(|(s, _)| s == f));
-    if firsts.is_empty() {
-        return;
-    }
-    // Whether `u` reads `w` (held in register `r`) as data.
-    let reads_as_data = |u: &Inst, r: Reg, w: Value| -> bool {
-        if !u.reads.iter().any(|q| q.1 == w) || u.name().starts_with("v_interp_") {
-            return false;
-        }
-        let Fields::Valu(v) = &u.fields else {
-            return true;
-        };
-        let names = |op: &Operand| match (*op, r) {
-            (Operand::Vector { reg, dwords }, Reg::V(n)) => {
-                (reg..reg.saturating_add(dwords)).contains(&n)
-            }
-            _ => false,
-        };
-        let half_write = u.name().contains("mixlo")
-            || u.name().contains("mixhi")
-            || u.name().ends_with("16")
-            || v.sdwa.is_some()
-            || v.opsel != 0;
-        v.src.iter().any(names) || half_write
-    };
-    for (f, attribute) in firsts {
-        let inst = &p.blocks[f.0].insts[f.1];
-        let read = inst.writes.iter().any(|&(r, w)| {
-            p.blocks.iter().flat_map(|b| &b.insts).any(|u| reads_as_data(u, r, w))
-        });
-        if read {
-            io.interps.push((f, Interp::Weighted { attribute }));
-        }
-    }
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.

@@ -149,7 +149,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
-fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -751,7 +751,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             first: if b.first.is_null() {
                 b.first
             } else {
-                host(b.first)?
+                // A depth texture's unordered access is its colour twin's
+                // (the host gives the depth texture none): the barrier is
+                // on the texture shaders write.
+                match crate::resource::twin_resource(b.first) {
+                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    None => host(b.first)?,
+                }
             },
             ..*b
         }),
@@ -769,34 +775,6 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-#[cfg(windows)]
-fn host_barriers(list: &crate::host::HostList, barriers: &[Barrier]) -> Vec<Barrier> {
-    use windows::core::Interface;
-
-    let mut mapped = Vec::with_capacity(barriers.len());
-    for b in barriers {
-        if b.kind == UAV_BARRIER.kind
-            && let Some(twin) = crate::resource::twin(b.first)
-        {
-            // One title depth-stencil resource can have a separate host UAV
-            // texture for each plane. Both need the title's resource barrier.
-            mapped.push(Barrier {
-                first: twin.colour.texture.as_raw().cast_const().cast(),
-                ..*b
-            });
-            if let Some(plane) = &twin.plane {
-                mapped.push(Barrier {
-                    first: plane.texture.as_raw().cast_const().cast(),
-                    ..*b
-                });
-            }
-        } else {
-            mapped.extend(host_barrier(list, b));
-        }
-    }
-    mapped
-}
-
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -808,7 +786,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host = host_barriers(list, barriers);
+        let mut host: Vec<Barrier> = barriers
+            .iter()
+            .filter_map(|b| host_barrier(list, b))
+            .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -904,18 +885,7 @@ extern "system" fn copy_buffer_region(
 /// other is not ([`crate::resource::target_format`]): their texels differ
 /// in size, so the host cannot copy between them (logged once).
 #[cfg(windows)]
-fn unlike(dst: This, src: This, from_buffer: bool) -> bool {
-    // A host copy without its largest levels has other subresources and
-    // sizes than the title's texture (`crate::resource::drop_levels`): a
-    // copy from a buffer into it goes to the level it has
-    // (`crate::resource::host_subresource`), any other is skipped.
-    if crate::resource::dropped(src) > 0 || (!from_buffer && crate::resource::dropped(dst) > 0) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy with a texture whose host copy leaves out levels skipped")
-        });
-        return true;
-    }
+fn unlike(dst: This, src: This) -> bool {
     let unlike = crate::resource::stands_in(dst) != crate::resource::stands_in(src);
     if unlike {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -941,7 +911,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
-            if unlike(dst, src, false) {
+            if unlike(dst, src) {
                 return;
             }
             // Two title textures over the same memory have one host
@@ -1069,17 +1039,8 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        if unlike(dst.resource, src.resource, src.kind == FOOTPRINT) {
+        if unlike(dst.resource, src.resource) {
             return;
-        }
-        // Into a host copy without its largest levels: the level it has,
-        // or nothing (`crate::resource::drop_levels`).
-        let mut dst = dst;
-        if dst.kind != FOOTPRINT && crate::resource::dropped(dst.resource) > 0 {
-            match crate::resource::host_subresource(dst.resource, dst.footprint.offset as u32) {
-                Some(index) => dst.footprint.offset = u64::from(index),
-                None => return,
-            }
         }
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
@@ -1259,9 +1220,6 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    if crate::resource::dropped(src.resource) > 0 {
-        return Err("a texture whose host copy leaves out levels");
-    }
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
@@ -1332,7 +1290,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src, false) {
+        if unlike(dst, src) {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
@@ -1523,18 +1481,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
 /// resolved.
-extern "system" fn query_mark(this: This, heap: This, kind: u32, index: u32) {
-    // Listed (diagnostics): which draws a title measures, should what it
-    // sees ever depend on a count we make up.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!("QUERY begins or ends: heap {heap:?} kind {kind} index {index}")
-        });
-    }
-    #[cfg(not(all(windows, feature = "diagnostics")))]
-    let _ = (this, heap, kind, index);
-}
+extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1559,12 +1506,6 @@ extern "system" fn resolve_queries(
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(host) = host_list(this) {
-        crate::capture::op(std::ptr::from_ref(host) as usize, || {
-            format!("QUERIES RESOLVED: kind {kind} first {_first} count {count} into {:#x}", data as u64 + offset)
-        });
-    }
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -2442,157 +2383,6 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    #[cfg(windows)]
-    #[test]
-    fn a_depth_stencil_uav_barrier_names_both_twins() {
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_R32_UINT,
-            DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_SAMPLE_DESC,
-        };
-        use windows::core::Interface;
-
-        if crate::host::host().is_none() {
-            return; // no host GPU here
-        }
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            CreationNodeMask: 1,
-            VisibleNodeMask: 1,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 4,
-            Height: 4,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let null = std::ptr::null();
-        let iid = ID3D12Resource::IID;
-        let make_resource = |desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| {
-            let mut resource = null;
-            assert_eq!(
-                crate::resource::create_committed(
-                    null,
-                    std::ptr::from_ref(&heap).cast(),
-                    0,
-                    std::ptr::from_ref(desc).cast(),
-                    state.0 as u32,
-                    null.cast(),
-                    std::ptr::from_ref(&iid).cast(),
-                    &mut resource,
-                ),
-                S_OK
-            );
-            resource
-        };
-        let release = |resource| slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
-        let depth = make_resource(&desc, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        let Some(twin) = crate::resource::twin(depth) else {
-            release(depth);
-            return; // depth twins are turned off or the host cannot make one
-        };
-        let Some(plane) = &twin.plane else {
-            release(depth);
-            return; // depth-plane twins are turned off or unavailable
-        };
-        let colour = make_resource(
-            &D3D12_RESOURCE_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..desc
-            },
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        );
-        let views = crate::descriptor::host::HostHeap::new(false, 2).unwrap();
-        for (index, format, plane_slice) in [
-            (0, DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1),
-            (1, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0),
-        ] {
-            let mut words = [0; 10];
-            words[..4].copy_from_slice(&[
-                format.0 as u32,
-                D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32,
-                0,
-                plane_slice,
-            ]);
-            let mut descriptor = [0u32; 8];
-            let handle = descriptor.as_mut_ptr() as u64;
-            crate::descriptor::create_uav(null, depth, null, &words, handle);
-            views.mirror(index, handle, false).unwrap();
-        }
-        let stencil_view = views.kept_texture(0).unwrap();
-        let depth_view = views.kept_texture(1).unwrap();
-        assert_eq!(stencil_view, twin.colour.texture);
-        assert_eq!(depth_view, plane.texture);
-
-        let mut allocator = null;
-        assert_eq!(
-            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
-            S_OK
-        );
-        let mut command_list = null;
-        assert_eq!(
-            create_list(
-                null,
-                0,
-                0,
-                allocator,
-                null,
-                &LIST_IIDS[1],
-                &mut command_list
-            ),
-            S_OK
-        );
-        let list = host_list(command_list).unwrap();
-        let resource_barrier = |resource| Barrier {
-            first: resource,
-            ..UAV_BARRIER
-        };
-        let requested = [
-            UAV_BARRIER,
-            resource_barrier(colour),
-            resource_barrier(depth),
-        ];
-        let barriers = host_barriers(list, &requested);
-        let targets: Vec<_> = barriers.iter().map(|b| (b.kind, b.first.cast())).collect();
-        assert_eq!(
-            targets,
-            [
-                (UAV_BARRIER.kind, null.cast()),
-                (
-                    UAV_BARRIER.kind,
-                    crate::resource::host_resource(colour)
-                        .unwrap()
-                        .as_raw()
-                        .cast_const()
-                ),
-                (UAV_BARRIER.kind, stencil_view.as_raw().cast_const()),
-                (UAV_BARRIER.kind, depth_view.as_raw().cast_const()),
-            ]
-        );
-        let resource_barriers =
-            slot::<extern "system" fn(This, u32, *const Barrier) -> u32>(command_list, 0xd0);
-        assert_eq!(
-            resource_barriers(command_list, requested.len() as u32, requested.as_ptr()),
-            0
-        );
-        assert_eq!(close(command_list), S_OK);
-        assert_eq!(release(command_list), 0);
-        assert_eq!(release(allocator), 0);
-        eprintln!("verified global, ordinary and both depth-stencil UAV barrier targets");
-        assert_eq!(release(colour), 0);
-        assert_eq!(release(depth), 0);
-    }
-
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -2658,4 +2448,37 @@ mod tests {
             assert_eq!(release(object), 0);
         }
     }
+}
+
+/// The colour of `src` into the top-left corner of `dst` through
+/// [`copy_texture_region`], as the title's own copy would be recorded
+/// (`VICTORY_FFX_SCALE=copy`, `crate::upscale`'s test).
+#[cfg(windows)]
+pub(crate) fn copy_corner(this: This, dst: This, src: This) {
+    // SAFETY: plain data; kind 0 with a zero footprint is subresource 0.
+    let mut to: CopyLocation = unsafe { std::mem::zeroed() };
+    let mut from = to;
+    to.resource = dst;
+    from.resource = src;
+    copy_texture_region(this, &raw const to, 0, 0, 0, &raw const from, std::ptr::null());
+}
+
+/// Host work in place of a console call of the title's list `this`
+/// (`crate::upscale`): with `VICTORY_THIN=1` written into the list's stream
+/// and run where it is translated, in order, on the list it is translated
+/// onto; at once on `this` otherwise. Before, the upscaling was recorded
+/// into the title list's own host list, which thin lists never submit: the
+/// picture stayed black (read backs of 2026-11-28: all zeros). As
+/// trustno1-coder/VIctory-NVIDIA's `list::external`.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: thin::External) {
+    let work = if thin::on() {
+        match thin::external(this, work) {
+            Ok(()) => return,
+            Err(work) => work,
+        }
+    } else {
+        work
+    };
+    work(this);
 }

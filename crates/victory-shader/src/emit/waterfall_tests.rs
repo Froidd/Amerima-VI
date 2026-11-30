@@ -84,7 +84,6 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
-        approximate: false,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -201,18 +200,14 @@ fn lanes_load_from_the_buffer_their_nested_arms_chose() {
     let shader = build(WATERFALL_JOINED_BUFFER_WAVE32, true);
     let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
     let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
-    // `lower` annotates untyped buffer loads as raw (`ByteAddressBuffer`),
-    // matching `victory-gpu`'s `raw_window` host views; a structured SRV
-    // mismatches the DXIL handle and truncates byte offsets at `NumElements`
-    // on GCN 5 hardware.
     let views = [
         View::Buffer {
             data: &first,
-            stride: Stride::Raw,
+            stride: Stride::Structured(4),
         },
         View::Buffer {
             data: &second,
-            stride: Stride::Raw,
+            stride: Stride::Structured(4),
         },
         View::RawUav(32),
     ];

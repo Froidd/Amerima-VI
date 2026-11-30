@@ -1390,9 +1390,16 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        COPIES_REPLACED.fetch_add(1, Relaxed);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
+
+/// Host copies of title textures let go or replaced since the start (`want_level`,
+/// `let_go_idle`): a draw's descriptor tables kept as an earlier draw left them
+/// (`crate::draw`, `VICTORY_TABLE_ONCE`) are done again after one.
+#[cfg(windows)]
+pub(crate) static COPIES_REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
@@ -1523,78 +1530,6 @@ fn lazy() -> bool {
 fn fills(desc: &ResourceDesc) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
-}
-
-/// How many of its largest levels the host copy of a texture described by
-/// `desc` leaves out (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the
-/// default, leaves out none). Each level left out divides the
-/// texture's bytes by about four: on an 8 GB card the textures picked by index
-/// stop at the memory budget with about 15,000 more due, and the GPU time
-/// per frame triples (RTX 4060 Ti, first room). Only 2D textures the
-/// title fills ([`fills`]), arrays and cubes included, at least 512 texels
-/// on their shorter side, whose sides the levels left out halve exactly
-/// into whole 4-texel blocks: host level `m` is then title level `m + N`
-/// texel for texel. Shaders see the texture at half the size per level
-/// left out: views shift their levels ([`shift_levels`]), and copies
-/// between such a texture and another are skipped (`list.rs` `unlike`).
-#[cfg(windows)]
-pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
-    const TEXTURE_2D: u32 = 3;
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(4)
-    });
-    if n == 0 || !fills(desc) || desc.dimension != TEXTURE_2D || desc.sample_count > 1 {
-        return 0;
-    }
-    let n = n.min(u32::from(desc.mip_levels).saturating_sub(1));
-    let (w, h) = (desc.width, u64::from(desc.height));
-    let whole = |side: u64| side % (4 << n) == 0;
-    if n == 0 || w.min(h) < 512 || !whole(w) || !whole(h) {
-        return 0;
-    }
-    n
-}
-
-/// [`drop_levels`] of title resource `this`; 0 for buffers and null.
-#[cfg(windows)]
-pub(crate) fn dropped(this: This) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    drop_levels(&resource(this).desc)
-}
-
-/// The host copy's subresource for subresource `index` of title texture
-/// `this`, whose host copy leaves out [`dropped`] levels: `None` for a
-/// level it leaves out.
-#[cfg(windows)]
-pub(crate) fn host_subresource(this: This, index: u32) -> Option<u32> {
-    let drop = dropped(this);
-    let mips = u32::from(resource(this).desc.mip_levels).max(1);
-    let (mip, slice) = (index % mips, index / mips);
-    (mip >= drop).then(|| mip - drop + slice * (mips - drop))
-}
-
-/// A shader view's first level, level count and smallest-level clamp
-/// (`first`, `levels`, `clamp`) on a host texture that leaves out `drop`
-/// title levels: the same texels where they are there, else the host's
-/// largest level. A level count of `u32::MAX` (all of them) stays.
-pub(crate) fn shift_levels(drop: u32, first: &mut u32, levels: &mut u32, clamp: &mut f32) {
-    if drop == 0 {
-        return;
-    }
-    if *levels != u32::MAX {
-        // Levels the view names that the host texture has: at least one.
-        let end = first.saturating_add(*levels);
-        *levels = end.saturating_sub(drop.max(*first)).max(1);
-    }
-    *first = first.saturating_sub(drop);
-    *clamp = (*clamp - drop as f32).max(0.0);
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
@@ -1786,7 +1721,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(windows)]
 fn ram_room() -> bool {
     let [held, most] = crate::pool::ram_held();
-    crate::pool::ram_textures() && held < most && crate::residency::headroom().is_some_and(|free| free > 4 << 30)
+    // With `VICTORY_UMA=1`, while 2 GiB stay free: run H (2026-11-27 18:57)
+    // had 2.9 GB free for most of its eight minutes, and 2,953 texture slots
+    // waited for memory while this asked for 4 (the PC's blocks themselves
+    // keep 1 GiB free, `crate::pool::block_allowed`).
+    let free = if crate::uma::on() { 2u64 << 30 } else { 4 << 30 };
+    crate::pool::ram_textures() && held < most && crate::residency::headroom().is_some_and(|f| f > free)
 }
 
 /// [`room`] in the card's memory alone: where a new texture is made
@@ -1809,6 +1749,19 @@ pub(crate) fn card_room(memory: Option<[u64; 4]>) -> bool {
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
+    }
+    // With `VICTORY_UMA=1`, none past the memory manager's target
+    // (`crate::uma::budget::admits`): the rule below counts room kept for
+    // other copies, but not the budget falling under what is made.
+    if crate::uma::budget::admits(memory, 0) == Some(false) {
+        return false;
+    }
+    // And the blocks of textures held to what the targets, card copies and
+    // the driver leave of the target (`crate::uma::budget::texture_card_cap`).
+    if let Some(cap) = crate::uma::budget::texture_card_cap(memory)
+        && !crate::pool::card_textures_fit(cap)
+    {
+        return false;
     }
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -2203,6 +2156,30 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // With `VICTORY_UMA=1` the card takes no new texture past the memory
+    // manager's texture cap (`card_room`), which comes before the 88 % of
+    // the budget at which the rule above lets idle ones go: textures stayed
+    // for ten minutes while new ones waited (run of 2026-11-28: "the card
+    // has no room for more; they wait", the owner's friend's "it will not
+    // load new textures"). Past the cap, the longest idle go (3 s idle)
+    // until two blocks are free in the card's blocks.
+    let (idle_ms, most) = match crate::uma::budget::texture_card_cap(memory) {
+        Some(cap) if crate::uma::on() => match crate::pool::card_textures_over(cap) {
+            0 => (idle_ms, most),
+            over => {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) % 30 == 0 {
+                    tracing::warn!(
+                        cap_mib = cap >> 20,
+                        over_mib = over >> 20,
+                        "textures at the memory manager's cap: the longest idle let go for new ones"
+                    );
+                }
+                (idle_ms.min(3_000), if most == u64::MAX { over } else { most.max(over) })
+            }
+        },
+        _ => (idle_ms, most),
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2265,6 +2242,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                COPIES_REPLACED.fetch_add(1, Relaxed);
                 made.take()
             } else {
                 None
@@ -2372,14 +2350,11 @@ pub(crate) fn targets_census() -> [u64; 12] {
 /// of those a descriptor slot still shows (the card holds a texture the
 /// title has given up for as long as a slot shows it). The last two are
 /// estimates from every 16th such texture: asking Windows about the memory
-/// of all 16,000 takes too long. Last, the bytes of title memory the
-/// textures the host renders to or writes cover, overlaps counted once:
-/// what the host would need if it placed them where the title does.
+/// of all 16,000 takes too long.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn census() -> [u64; 11] {
+pub(crate) fn census() -> [u64; 10] {
     const EVERY: u64 = 16;
-    let mut count = [0u64; 11];
-    let mut targets = Vec::new();
+    let mut count = [0u64; 10];
     let mut placed_filled = 0u64;
     let all = textures();
     for &at in all.iter() {
@@ -2389,10 +2364,6 @@ pub(crate) fn census() -> [u64; 11] {
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
-                if !host.filled {
-                    let start = r.data() as u64;
-                    targets.push((start, start + footprint(&r.desc).map_or(0, |f| f.size)));
-                }
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -2417,12 +2388,6 @@ pub(crate) fn census() -> [u64; 11] {
                 count[3] += footprint(&r.desc).map_or(0, |f| f.size);
             }
         }
-    }
-    targets.sort_unstable();
-    let mut end = 0;
-    for (start, stop) in targets {
-        count[10] += stop.saturating_sub(start.max(end));
-        end = end.max(stop);
     }
     count
 }
@@ -2607,12 +2572,6 @@ fn host_texture_as(
     d.layout = 0;
     d.alignment = 0;
     d.flags &= PC_FLAGS;
-    let drop = drop_levels(desc);
-    if drop > 0 {
-        d.width >>= drop;
-        d.height >>= drop;
-        d.mip_levels -= drop as u16;
-    }
     // PC refuses depth targets that are also unordered-access (the console
     // allows both; the title's shadow maps ask for it).
     // The host copy loses the unordered access: shaders write a colour
@@ -2714,10 +2673,14 @@ fn host_texture_as(
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
+    // Render targets, depth and unordered access (flags 0x1, 0x2, 0x4) are
+    // the host's own writes; the rest the title fills.
+    let purpose = if d.flags & 0x7 != 0 { crate::uma::Purpose::Target } else { crate::uma::Purpose::Texture };
     if !reserved
         && made.is_ok()
         && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err(e) =
+            crate::host::resident_as(&host.device, t, purpose).and_then(|()| crate::host::mapped_as(&host.device, purpose))
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
@@ -2726,6 +2689,13 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        if !reserved {
+            // SAFETY: a plain query of a live resource's description.
+            let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]).SizeInBytes };
+            if bytes != u64::MAX {
+                crate::uma::ledger::track(t, purpose, crate::uma::Place::Card, bytes);
+            }
+        }
     }
     texture
 }
@@ -2830,29 +2800,6 @@ impl Resource {
             Backing::Address(at) => at,
         }
     }
-}
-
-/// The view dimension of a view of texture `this` made without a description, as D3D12
-/// makes it: the texture's dimension, an array when it has more than one slice,
-/// multisampled when it has more than one sample; `None` for a buffer. (Shader and
-/// unordered access views number dimensions alike up to 2D multisampled arrays, and 3D is
-/// 8 in both.)
-#[cfg(windows)]
-pub(crate) fn default_view_dimension(this: This) -> Option<u32> {
-    let d = resource(this).desc;
-    let array = d.depth_or_array_size > 1;
-    let ms = d.sample_count > 1;
-    Some(match d.dimension {
-        2 => if array { 3 } else { 2 },
-        3 => match (ms, array) {
-            (false, false) => 4,
-            (false, true) => 5,
-            (true, false) => 6,
-            (true, true) => 7,
-        },
-        TEXTURE_3D => 8,
-        _ => return None,
-    })
 }
 
 fn resource<'a>(this: This) -> &'a Resource {
@@ -3503,24 +3450,6 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-<<<<<<< HEAD
-    /// Views of a host copy without its largest level keep their texels:
-    /// a view of title level 0 alone shows host level 0 (title level 1),
-    /// one of levels 3 and 4 shows host levels 2 and 3, all levels stay all.
-    #[test]
-    fn views_shift_down_by_the_levels_left_out() {
-        let shifted = |drop, first, levels, clamp| {
-            let (mut f, mut l, mut c) = (first, levels, clamp);
-            shift_levels(drop, &mut f, &mut l, &mut c);
-            (f, l, c)
-        };
-        assert_eq!(shifted(1, 0, u32::MAX, 0.0), (0, u32::MAX, 0.0));
-        assert_eq!(shifted(1, 0, 1, 0.0), (0, 1, 0.0));
-        assert_eq!(shifted(1, 0, 10, 0.0), (0, 9, 0.0));
-        assert_eq!(shifted(1, 3, 2, 2.5), (2, 2, 1.5));
-        assert_eq!(shifted(2, 1, 1, 0.0), (0, 1, 0.0));
-        assert_eq!(shifted(0, 3, 2, 1.0), (3, 2, 1.0));
-=======
     #[test]
     fn drop_mips_leaves_out_only_levels_over_the_floor() {
         let desc = |width: u64, height: u32| ResourceDesc {
@@ -3557,7 +3486,6 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
->>>>>>> nvidia-lowmem
     }
 
     type Release = extern "system" fn(This) -> u32;

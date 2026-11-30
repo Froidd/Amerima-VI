@@ -13,7 +13,6 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -86,9 +85,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads, at least 1 (default: every logical core).
+        /// Worker threads (default: every logical core).
         #[arg(long)]
-        jobs: Option<NonZeroUsize>,
+        jobs: Option<usize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
@@ -148,22 +147,10 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-<<<<<<< HEAD
-    /// Translate the shaders earlier runs asked for into the shader cache,
-    /// so the next run finds them there instead of translating while the
-    /// title waits. Use the same build and translation settings as the runs
-    /// (`VICTORY_SHADER_LOOP_LIMIT`): they are part of the cache key.
-    Precompile {
-        /// Worker threads (default: every logical core but two).
-        #[arg(long)]
-        jobs: Option<usize>,
-    },
-=======
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
->>>>>>> nvidia-lowmem
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -221,7 +208,6 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
-            let jobs = jobs.map(NonZeroUsize::get);
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }
@@ -236,11 +222,6 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
-<<<<<<< HEAD
-            title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
-        Command::Precompile { jobs } => precompile(jobs),
-=======
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
@@ -248,28 +229,8 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
->>>>>>> nvidia-lowmem
         Command::Config => show_config(),
     }
-}
-
-fn precompile(jobs: Option<usize>) -> Result<()> {
-    let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let jobs = jobs.unwrap_or_else(|| {
-        std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(2).max(1))
-    });
-    let started = std::time::Instant::now();
-    let Some((cached, translated, refused)) =
-        victory_hle::modules::d3d12x::precompile_shaders(jobs)
-    else {
-        anyhow::bail!("no shader cache or no host D3D12 device");
-    };
-    println!(
-        "shaders: {cached} already in the cache, {translated} translated now, {refused} known refusals ({jobs} threads, {:.0} s)",
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 fn show_config() -> Result<()> {
@@ -316,25 +277,4 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn jobs(args: &[&str]) -> Result<Option<usize>, clap::Error> {
-        let all = [&["victory", "translate", "shaders"][..], args].concat();
-        match Cli::try_parse_from(all)?.command {
-            Command::Translate { jobs, .. } => Ok(jobs.map(NonZeroUsize::get)),
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn translate_jobs_must_be_at_least_one() {
-        let zero = jobs(&["--jobs", "0"]).expect_err("--jobs 0 is refused");
-        assert_eq!(zero.kind(), clap::error::ErrorKind::ValueValidation);
-        assert_eq!(jobs(&["--jobs", "1"]).unwrap(), Some(1));
-        assert_eq!(jobs(&[]).unwrap(), None);
-    }
 }

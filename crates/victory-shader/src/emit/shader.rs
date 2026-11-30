@@ -40,63 +40,6 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
-/// The root SRV `t<SLOT_KINDS>` in [`ROOT_CBV_SPACE`] of a shader that reads a
-/// descriptor's dwords as numbers where nothing in it uses that descriptor (a
-/// texture picked from the view heap by an index it computes, read for its
-/// size): a raw buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i`
-/// the kind of the texture view at heap slot `i` ([`slot_kind`]; 0: none, or not
-/// a texture). With it the shader takes the view's sizes from a handle of that
-/// kind, as it does for a descriptor whose use tells the kind.
-pub const SLOT_KINDS: u8 = 252;
-/// The root SRV `t<SLOT_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader that takes
-/// the address of a buffer view it picks from the view heap by an index it
-/// computes, to walk the memory there as title memory by address (the title's
-/// trace programs that find their ray-tracing structure this way): a raw buffer of
-/// 2 x [`SLOT_STRIDES_COUNT`] dwords the host keeps, dwords `2i` and `2i + 1` the
-/// low 32 bits and the bits from 32 up of the title address of the buffer view at
-/// heap slot `i` (0: none, or not a buffer).
-pub const SLOT_ADDRESSES: u8 = 251;
-
-/// [`SLOT_KINDS`]: a view that is unordered access.
-pub const SLOT_KIND_UAV: u32 = 0x100;
-
-/// The [`SLOT_KINDS`] dword of a texture view: its DXIL resource kind (1 1D, 2 2D,
-/// 3 2D multisampled, 4 3D, 5 cube, 6 1D array, 7 2D array, 8 2D multisampled
-/// array, 9 cube array) from its D3D12 view dimension (`D3D12_SRV_DIMENSION`, or
-/// `D3D12_UAV_DIMENSION` when `unordered`), with [`SLOT_KIND_UAV`] for unordered
-/// access; 0 for buffers and anything else.
-pub fn slot_kind(dimension: u32, unordered: bool) -> u32 {
-    let kind = if unordered {
-        // D3D12_UAV_DIMENSION: 2 1D, 3 1D array, 4 2D, 5 2D array, 6 2D MS, 7 2D MS array, 8 3D
-        match dimension {
-            2 => 1,
-            3 => 6,
-            4 => 2,
-            5 => 7,
-            6 => 3,
-            7 => 8,
-            8 => 4,
-            _ => 0,
-        }
-    } else {
-        // D3D12_SRV_DIMENSION: 2 1D, 3 1D array, 4 2D, 5 2D array, 6 2D MS, 7 2D MS
-        // array, 8 3D, 9 cube, 10 cube array
-        match dimension {
-            2 => 1,
-            3 => 6,
-            4 => 2,
-            5 => 7,
-            6 => 3,
-            7 => 8,
-            8 => 4,
-            9 => 5,
-            10 => 9,
-            _ => 0,
-        }
-    };
-    if kind != 0 && unordered { kind | SLOT_KIND_UAV } else { kind }
-}
-
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -134,13 +77,6 @@ pub const USER_MEMORY_BASE: u32 = 0x100;
 /// its bits from 32 up. (Console code reads the address out of a buffer
 /// descriptor and uses it as a pointer.)
 pub const USER_VIEW_ADDRESS: u32 = 0x101;
-/// `RootType::Other` code of a user-data dword the host computes: the record
-/// count of the console's descriptor of the buffer view at dword `dword` of
-/// the descriptor table of root parameter `slot` (its dword 2: elements of a
-/// structured or typed view, bytes of a raw one), from the title's view
-/// description. (Console code reads it out of a descriptor nothing uses, to
-/// test whether a buffer is empty.)
-pub const USER_VIEW_RECORDS: u32 = 0x104;
 /// `RootType::Other` code of a user-data dword the host computes: the
 /// bytes (0 to 15) by which the raw view the host binds for the root view
 /// of root parameter `slot` begins before the title's address. A raw view
@@ -163,11 +99,16 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets (`VICTORY_PROBE_RAYS=1`):
+/// nonzero while the title's ray-tracing structures are not built (the
+/// structure builder is off). A node test then answers as for a structure
+/// with nothing in it. From the Fox T fork (ZJOU-VICTORY 402db08).
+pub const USER_BVH_EMPTY: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const DOUBLES: u64 = 1 << 2;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -626,7 +567,6 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
-                (flags::DOUBLES, used.doubles),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -923,8 +863,6 @@ impl Shader {
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
         let ident = self.m.md_str("victory");
-        // whether every thread reaches each group barrier alike, on the code as written
-        super::bitcode::converge::note(&self.m);
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);

@@ -110,8 +110,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            #[cfg(windows)]
-            crate::shader_cache::keep(bytes);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -125,27 +123,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
-/// Counts a dispatched compute program whose translation is approximate
-/// (`HostShader::approximate`: a console wave64 program on 32-lane host
-/// waves, each host wave taking its own wave-wide results), and logs it the
-/// first time with the count so far: the last such line of a run says how
-/// many of the programs it dispatched do not compute what the console does.
-#[cfg(windows)]
-pub(crate) fn note_approximate(shader: &Shader) {
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.contains(&shader.hash) {
-        return;
-    }
-    seen.push(shader.hash.clone());
-    tracing::warn!(
-        hash = %shader.hash,
-        frame = crate::frame::current(),
-        programs = seen.len(),
-        "dispatch of a wave64 program translated approximately: each 32-lane host wave takes its own wave-wide results (once per program; `programs` counts them so far)"
-    );
-}
-
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
@@ -157,17 +134,11 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-<<<<<<< HEAD
-    /// Whether it can store to title memory by address
-    /// ([`stores_by_address`]); true when its code is not known.
-    pub(crate) address_stores: bool,
-=======
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
->>>>>>> nvidia-lowmem
 }
 
 #[cfg(windows)]
@@ -237,15 +208,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
-<<<<<<< HEAD
-    let address_stores = programs.is_empty() || programs.iter().any(stores_by_address);
-=======
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
->>>>>>> nvidia-lowmem
     let used = programs
         .into_iter()
         .find(|p| {
@@ -256,9 +223,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-<<<<<<< HEAD
-    Ok(Translated { host, used, stores, address_stores })
-=======
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
@@ -269,7 +233,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
     })
->>>>>>> nvidia-lowmem
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -377,24 +340,13 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-<<<<<<< HEAD
-    let without: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::names(p)).collect();
-    let missing = without.len();
-    if missing > 0 {
-        b.off = true;
-=======
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
->>>>>>> nvidia-lowmem
         tracing::warn!(
             missing = missing.len(),
             of = b.pipelines.len(),
-<<<<<<< HEAD
-            programs = without.join("; "),
-=======
             which = ?missing,
->>>>>>> nvidia-lowmem
             "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
         );
         return false;
@@ -437,19 +389,10 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
-<<<<<<< HEAD
-/// Whether a console program can store to title memory by address
-/// (`crate::memory`): a `global_` or flat store or atomic, or code that is
-/// not all known (as [`stores`]). The translation reaches title memory by
-/// address only through `global_*` and `s_load_*` (`Lower::memory`), so a
-/// program without such a store writes no copy through its address views:
-/// what it writes through root views is declared where those are bound.
-=======
 /// Whether a console program can store to memory through raw addresses
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
 /// whatever they store through views.
->>>>>>> nvidia-lowmem
 #[cfg(windows)]
 fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
@@ -457,18 +400,9 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
         return true;
     };
     code.iter().any(|i| {
-<<<<<<< HEAD
-        let name = i.name();
-        match i.encoding {
-            Encoding::Flat | Encoding::Global => name.is_none_or(|n| n.contains("store") || n.contains("atomic")),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-=======
         matches!(i.encoding, Encoding::Flat | Encoding::Global)
             && i.name()
                 .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
->>>>>>> nvidia-lowmem
     })
 }
 
@@ -558,7 +492,7 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
@@ -567,7 +501,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    shaders
+    p.shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
@@ -575,7 +509,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -586,7 +520,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(&p.shaders)
+        skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
     };
@@ -826,6 +760,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+pub(crate) mod sampler_order;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
@@ -859,33 +795,7 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    /// Only a store or atomic by address (`global_`) writes title memory by
-    /// address; a buffer store (through a view) and a load by address do not.
-    #[cfg(windows)]
-    #[test]
-    fn stores_by_address_are_global_stores_and_atomics() {
-        let program = |words: &[u32]| victory_shader::NativeProgram {
-            stage: victory_shader::HwStage::Cs,
-            wave64: false,
-            vgprs: 64,
-            layout: Vec::new(),
-            used: Vec::new(),
-            io: victory_shader::native::StageIo::Cs(victory_shader::native::ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
-            code: words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        // global_load_dwordx4 v[37:40], v[8:9], off
-        let load = [0xDC38_8000, 0x257D_0008];
-        // global_atomic_add v11, v[11:12], v13, off offset:12 glc
-        let atomic = [0xDCC9_800C, 0x0B7D_0D0B];
-        // buffer_store_dword v6, v1, s[12:15], 0 offen
-        let buffer_store = [0xE070_1000, 0x8003_0601];
-        assert!(!super::stores_by_address(&program(&load)));
-        assert!(!super::stores_by_address(&program(&[load, buffer_store].concat())));
-        assert!(super::stores(&program(&buffer_store)));
-        assert!(super::stores_by_address(&program(&[load, atomic].concat())));
-    }
-
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());

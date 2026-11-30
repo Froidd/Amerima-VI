@@ -35,7 +35,7 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -263,62 +263,6 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
-/// Addresses of views showing one 64 KiB physical page. Nearly every page is
-/// mapped in only one view, so store a single address inline with zero heap
-/// allocation and promote to a `BTreeSet` only when aliased.
-enum PageSet {
-    One(usize),
-    Many(BTreeSet<usize>),
-}
-
-impl PageSet {
-    fn len(&self) -> usize {
-        match self {
-            Self::One(_) => 1,
-            Self::Many(set) => set.len(),
-        }
-    }
-
-    fn insert(&mut self, addr: usize) {
-        match self {
-            Self::One(only) if *only == addr => {}
-            Self::One(only) => {
-                let mut set = BTreeSet::new();
-                set.insert(*only);
-                set.insert(addr);
-                *self = Self::Many(set);
-            }
-            Self::Many(set) => {
-                set.insert(addr);
-            }
-        }
-    }
-
-    /// Removes `addr`; returns true if the set is now empty.
-    fn remove(&mut self, addr: usize) -> bool {
-        match self {
-            Self::One(only) => *only == addr,
-            Self::Many(set) => {
-                set.remove(&addr);
-                if set.len() == 1 {
-                    let only = *set.iter().next().unwrap();
-                    *self = Self::One(only);
-                    false
-                } else {
-                    set.is_empty()
-                }
-            }
-        }
-    }
-
-    fn to_vec(&self) -> Vec<usize> {
-        match self {
-            Self::One(only) => vec![*only],
-            Self::Many(set) => set.iter().copied().collect(),
-        }
-    }
-}
-
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -326,13 +270,9 @@ struct Views {
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
-<<<<<<< HEAD
-    pages: BTreeMap<(usize, u64), PageSet>,
-=======
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
->>>>>>> nvidia-lowmem
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
     /// Our own view of a whole section, by its handle (0: the host gave
@@ -361,6 +301,9 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    // A handle's number given out again: what was opened of the section
+    // that had it is no source any more (`crate::uma::dma`).
+    crate::uma::dma::section_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -372,6 +315,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    crate::uma::dma::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -385,6 +329,21 @@ pub fn title_memory_section_gone(section: usize) {
     }
 }
 
+/// The bytes of `section` if it was made committed (so it can be opened as a
+/// heap: `OpenExistingHeapFromFileMapping` refuses a reserved one).
+pub(crate) fn section_bytes(section: usize) -> Option<u64> {
+    views().sections.iter().find(|s| s.0 == section && s.2).map(|s| s.1)
+}
+
+/// What shows title address `at` now, if a view of a section does: the
+/// section's handle, the offset of `at` in it, and how many bytes from `at`
+/// on the same view shows (they lie on in the section).
+pub(crate) fn section_page(at: usize) -> Option<(usize, u64, usize)> {
+    let v = views();
+    let (&base, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (at < base + len).then(|| (section, offset + (at - base) as u64, base + len - at))
+}
+
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
@@ -392,21 +351,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
-<<<<<<< HEAD
-            let key = (section, offset + (k * K64) as u64);
-            let addr = at + k * K64;
-            match v.pages.get_mut(&key) {
-                Some(set) => set.insert(addr),
-                None => {
-                    v.pages.insert(key, PageSet::One(addr));
-                }
-            }
-=======
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
->>>>>>> nvidia-lowmem
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -434,14 +382,10 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
                 let page = base + k * K64;
-<<<<<<< HEAD
-                if pages.remove(page) {
-=======
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
                 let after = pages.len();
                 if after == 0 {
->>>>>>> nvidia-lowmem
                     v.pages.remove(&key);
                 }
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
@@ -450,43 +394,6 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
-<<<<<<< HEAD
-/// For every 64 KiB page of a mapped view in `[start, end)` whose physical
-/// page is shown in between 2 and `max_views` views, returns `(page_addr, all_views)`.
-/// Checks `len` before allocating so single-view pages and filler pages
-/// (thousands of views) incur zero heap allocation under a single lock.
-pub(crate) fn aliased_pages_in(start: usize, end: usize, max_views: usize) -> Vec<(usize, Vec<usize>)> {
-    if start >= end {
-        return Vec::new();
-    }
-    let v = views();
-    let mut out = Vec::new();
-    let mut visit = |base: usize, bytes: usize, section: usize, offset: u64| {
-        let first = base.max(start - start % K64);
-        let last = base.saturating_add(bytes).min(end);
-        let mut page = first;
-        while page < last {
-            let within = page - base;
-            if let Some(shown) = v.pages.get(&(section, offset + within as u64))
-                && shown.len() >= 2
-                && shown.len() <= max_views
-            {
-                out.push((page, shown.to_vec()));
-            }
-            match page.checked_add(K64) {
-                Some(next) => page = next,
-                None => break,
-            }
-        }
-    };
-    if let Some((&base, &(bytes, section, offset))) = v.views.range(..=start).next_back()
-        && base + bytes > start
-    {
-        visit(base, bytes, section, offset);
-    }
-    for (&base, &(bytes, section, offset)) in v.views.range(start.saturating_add(1)..end) {
-        visit(base, bytes, section, offset);
-=======
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
@@ -507,7 +414,6 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
             }
         }
->>>>>>> nvidia-lowmem
     }
     out
 }
@@ -523,10 +429,7 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages
-        .get(&(section, offset + within as u64))
-        .map(PageSet::to_vec)
-        .unwrap_or_default()
+    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -544,10 +447,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         if let Some(shown) = v.pages.get(&(section, at))
             && shown.len() <= crate::watch::MANY_VIEWS
         {
-            match shown {
-                PageSet::One(only) => pages.push(*only),
-                PageSet::Many(set) => pages.extend(set.iter().copied()),
-            }
+            pages.extend(shown.iter().copied());
         }
         match at.checked_add(K64 as u64) {
             Some(next) => at = next,
@@ -682,6 +582,27 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         }
     };
     (base != 0).then(|| base + offset as usize)
+}
+
+/// The base address of our own view of the whole of `section` ([`beside`]'s),
+/// mapped the first time; `None` if the host gives none.
+pub(crate) fn whole_view(section: usize) -> Option<usize> {
+    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let mut v = views_mut();
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // SAFETY: the whole of a section the runtime made and has not let go
+    // (it is in `sections`), so its handle is open.
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    (base != 0).then_some(base)
 }
 
 /// Our own address of the 64 KiB page the title sees at `page` ([`beside`]),
@@ -982,8 +903,7 @@ fn describe(heap: &ID3D12Heap) -> String {
 /// (committed, read-write, write-watched): a part of it opened.
 unsafe fn private(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 64 * K64;
-    // SAFETY: the whole function stays inside the allocation made below, and
-    // that allocation is `SIZE` bytes and released at the end of the block.
+    // SAFETY (the whole function): the allocation below, `SIZE` bytes.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if base.is_null() {
@@ -1050,8 +970,8 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 /// pages: reserved (as it is made today) and committed.
 unsafe fn section(p: &mut Probe, rig: &mut Rig) {
     const SIZE: usize = 32 * K64;
-    // SAFETY: the whole function works on the sections, placeholder and views
-    // it makes below, and closes or releases each of them in the block.
+    // SAFETY (the whole function): the sections, placeholder and views
+    // made below.
     unsafe {
         let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -1126,8 +1046,7 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
     let bytes = mb << 20;
     let shared = || memory().map_or(0, |m| m[3] >> 20);
     let ms = |speed: Option<f64>| speed.map_or("?".to_owned(), |ms| format!("{ms:.1}"));
-    // SAFETY: the whole function works on the allocation and the section it
-    // makes below, and frees each of them in the block.
+    // SAFETY (the whole function): the allocation and the section below.
     unsafe {
         let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
         if !base.is_null() {
@@ -1456,35 +1375,6 @@ mod tests {
         assert_eq!(cover(at + 4 * K64, K64), Cover::None);
     }
 
-    /// Pages mapped a second time are found from every address that shows
-    /// them, whatever the views' sizes; a view that is gone shows them no
-    /// more.
-    #[test]
-    fn pages_mapped_twice_are_found_at_every_view() {
-        let (whole, small, other) = (0x7_5000_0000usize, 0x7_6000_0000usize, 0x7_7000_0000usize);
-        // Section 91: 200 pages at `whole`; its pages 150-151 again at
-        // `small`; and section 92 at `other`, which shares nothing.
-        title_memory_view(whole, 200 * K64, 91, 0);
-        title_memory_view(small, 2 * K64, 91, 150 * K64 as u64);
-        title_memory_view(other, 4 * K64, 92, 150 * K64 as u64);
-        let sorted = |mut pages: Vec<usize>| {
-            pages.sort_unstable();
-            pages
-        };
-        assert_eq!(sorted(pages_of(small)), [whole + 150 * K64, small]);
-        assert_eq!(sorted(pages_of(whole + 151 * K64)), [whole + 151 * K64, small + K64]);
-        // Shown once, or not a view at all.
-        assert_eq!(pages_of(whole + 3 * K64), [whole + 3 * K64]);
-        assert_eq!(pages_of(other), [other]);
-        assert!(pages_of(small + 16).is_empty(), "not a page's first byte");
-        // Gone again.
-        views_gone(small, 2 * K64);
-        assert_eq!(pages_of(whole + 150 * K64), [whole + 150 * K64]);
-        views_gone(whole, 200 * K64);
-        views_gone(other, 4 * K64);
-        assert!(pages_of(other).is_empty());
-    }
-
     /// Only private memory committed whole, read-write, is taken for a part.
     #[test]
     fn only_private_memory_committed_whole_is_a_part() {
@@ -1571,18 +1461,6 @@ mod tests {
             rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
             assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
             drop(placed);
-<<<<<<< HEAD
-            // Half of it decommitted: turned down, the host not asked. The
-            // WARP device is one per process, shared with the other tests
-            // running at the same time; while it is busy the runtime lets
-            // the heap go a moment later, and until then Windows refuses
-            // the decommit (error 87). Ask again for a while.
-            let asked = std::time::Instant::now();
-            while mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) == 0 {
-                assert!(asked.elapsed().as_secs() < 5, "the pages stay held after their heap is gone");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-=======
             // Half of it decommitted: turned down, the host not asked.
             // The heap lets go of the pages a moment after its last
             // reference, if the adapter is busy with other tests' work.
@@ -1594,7 +1472,6 @@ mod tests {
                 done
             });
             assert!(gone, "the heap keeps the pages");
->>>>>>> nvidia-lowmem
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }

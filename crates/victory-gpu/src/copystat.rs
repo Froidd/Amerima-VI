@@ -129,12 +129,6 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
-    /// `watch::writes` kernel askings that failed (the range is not
-    /// write-watched: view memory or not watchable).
-    WatchFailed,
-    /// `watch::writes` askings not made because the range's first block is
-    /// already known to be guarded view memory (no kernel call).
-    WatchKnownView,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -241,48 +235,6 @@ fn command_key(op: &str) -> String {
         (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
         _ => head.split(' ').take(2).collect::<Vec<_>>().join(" "),
     }
-}
-
-/// The kind of command a [`command_key`] sums, for the table by pipeline:
-/// a dispatch, an indirect dispatch, a mesh draw (direct or indirect), a
-/// draw, or a copy (uploads, read-backs, resolves); its first word
-/// otherwise. An indirect command's kind is its pipeline's.
-fn command_kind(key: &str) -> &'static str {
-    let word = key.split(' ').next().unwrap_or("");
-    let pipeline = key.find('[').map_or("", |at| &key[at..]);
-    match word {
-        "dispatch" => "dispatch",
-        "indirect" if pipeline.starts_with("[compute") => "indirect dispatch",
-        "indirect" if pipeline.starts_with("[mesh") || pipeline.starts_with("[amplification") => "indirect mesh draw",
-        "indirect" => "indirect draw",
-        "mesh" => "mesh draw",
-        "draw" | "indexed" => "draw",
-        "copy" | "texture" | "read" | "resolve" | "alias" => "copy",
-        _ => "other",
-    }
-}
-
-/// The pipelines' lines of the timing table (`VICTORY_GPU_TIMING`): the
-/// `n` that took longest, ranked, as (kind, ms a frame, share of all the
-/// timed commands' time, commands a frame, the longest one's ms, what was
-/// summed). Copies without a pipeline are one line per kind of copy.
-fn ranked(by: &HashMap<String, (u64, u64, u64)>, frames: f64, n: usize) -> Vec<(&'static str, f64, f64, f64, f64, String)> {
-    let all: u64 = by.values().map(|v| v.1).sum::<u64>().max(1);
-    let mut rows: Vec<_> = by.iter().collect();
-    rows.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(b.0)));
-    rows.into_iter()
-        .take(n)
-        .map(|(key, &(count, us, longest))| {
-            (
-                command_kind(key),
-                us as f64 / 1e3 / frames,
-                us as f64 / all as f64,
-                count as f64 / frames,
-                longest as f64 / 1e3,
-                key.find('[').map_or_else(|| key.clone(), |at| key[at..].to_owned()),
-            )
-        })
-        .collect()
 }
 
 /// The card was waited for `us` for a submission; `what` names it if it is
@@ -494,38 +446,6 @@ mod command_tests {
         );
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
-    }
-
-    /// The table by pipeline names each line's kind (an indirect command by
-    /// its pipeline) and ranks the lines by their time, per frame.
-    #[test]
-    fn pipelines_are_ranked_by_their_time() {
-        use super::{command_key, command_kind, ranked};
-        let kinds = [
-            ("dispatch 4x4x1 [compute 24f989b98dcb03f0] | x", "dispatch"),
-            ("indirect kind 9 max 1 at 0x10 [compute 052a2316a03b9ba1] | x", "indirect dispatch"),
-            ("indirect kind 10 max 1 at 0x10 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t", "indirect mesh draw"),
-            ("mesh 12 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] targets []", "mesh draw"),
-            ("indexed 36x1 [vertex 0602c2384acbb3b2, pixel a78d088fa55aa495] targets []", "draw"),
-            ("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0", "copy"),
-            ("read back of 0x1 sub 0 into buffer 0x2+0x0: 4 rows of 16 bytes", "copy"),
-        ];
-        for (op, kind) in kinds {
-            assert_eq!(command_kind(&command_key(op)), kind, "{op}");
-        }
-        let by: std::collections::HashMap<String, (u64, u64, u64)> = [
-            ("dispatch [compute 1111111111111111]".to_owned(), (10, 20_000, 5_000)),
-            ("indirect [compute 2222222222222222]".to_owned(), (4, 60_000, 30_000)),
-            ("texture upload".to_owned(), (100, 20_000, 1_000)),
-        ]
-        .into();
-        let rows = ranked(&by, 2.0, 2);
-        assert_eq!(rows.len(), 2);
-        let (kind, ms, share, count, longest, what) = &rows[0];
-        assert_eq!((*kind, what.as_str()), ("indirect dispatch", "[compute 2222222222222222]"));
-        assert_eq!((*ms, *share, *count, *longest), (30.0, 0.6, 2.0, 30.0));
-        // Equal times rank by name, so the table reads the same every time.
-        assert_eq!(rows[1].5, "[compute 1111111111111111]");
     }
 }
 
@@ -833,16 +753,6 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
-    let pool = crate::texture::pool_stats();
-    tracing::info!(
-        "staging buffers since the start: {} made, {} taken from the pool, {} given back to it, {} released with it full; the pool now: {} buffers {:.0} MB (VICTORY_STAGING_POOL_MB)",
-        pool[0],
-        pool[1],
-        pool[2],
-        pool[3],
-        pool[4],
-        mb(pool[5])
-    );
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
@@ -856,7 +766,7 @@ fn log_memory() {
     );
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
-         host copies the host renders to or writes: {} alive {:.0} MB ({:.0} MB of title memory, overlaps once); host copies the title \
+         host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
          fills: {} alive {:.0} MB ({} of them placed), {} let go {:.0} MB and {} made again \
          {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
          room: {}; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's memory \
@@ -865,7 +775,6 @@ fn log_memory() {
         mb(census[3]),
         census[0],
         mb(census[1]),
-        mb(census[10]),
         census[4],
         mb(census[5]),
         census[6],
@@ -1404,51 +1313,41 @@ pub(crate) fn log(frames: f64) {
             what.chars().take(700).collect::<String>()
         );
     }
-    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-    // All of them together, and by kind: the table below is the heaviest
-    // only, and what the commands do not account for is the layer's own
-    // lists (the card copies' passes, preludes) and the waits themselves.
-    // Each command's time is from the timestamp before it to the one before
-    // the next noted command: barriers between them count to the first.
+    let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut by: Vec<_> = by.into_iter().flatten().collect();
+    by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    // All of them together, and by their first word: the forty lines below
+    // are the heaviest only (100 of 226 ms waited in run 102), and what the
+    // commands do not account for is the layer's own lists (the card
+    // copies' passes, preludes) and the waits themselves.
     if !by.is_empty() {
-        let mut kinds: Vec<(&'static str, u64, u64, usize)> = Vec::new();
+        let mut kinds: Vec<(String, u64, u64)> = Vec::new();
         for (what, (n, us, _)) in &by {
-            let kind = command_kind(what);
-            match kinds.iter_mut().find(|k| k.0 == kind) {
-                Some(k) => (k.1, k.2, k.3) = (k.1 + n, k.2 + us, k.3 + 1),
-                None => kinds.push((kind, *n, *us, 1)),
+            let word = what.split(' ').next().unwrap_or("").to_owned();
+            match kinds.iter_mut().find(|k| k.0 == word) {
+                Some(k) => (k.1, k.2) = (k.1 + n, k.2 + us),
+                None => kinds.push((word, *n, *us)),
             }
         }
         kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
         let all: u64 = kinds.iter().map(|k| k.2).sum();
-        let text: Vec<String> = kinds
-            .iter()
-            .map(|(kind, n, us, lines)| {
-                format!("{kind} {:.1} ms in {:.0} over {lines}", *us as f64 / 1e3 / frames, *n as f64 / frames)
-            })
-            .collect();
+        let text: Vec<String> =
+            kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
         tracing::info!(
-            "  the card's time by pipeline (timing run, {frames:.0} frames): {:.1} ms a frame over {} pipelines and kinds \
-             of copy; by kind (ms a frame in commands a frame over pipelines): {}",
-            all as f64 / 1e3 / frames,
+            "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
             by.len(),
+            all as f64 / 1e3 / frames,
             text.join(", ")
         );
     }
-    for (rank, (kind, ms, share, n, longest, what)) in ranked(&by, frames, 20).into_iter().enumerate() {
+    for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(
-            "  the card's time by pipeline (timing run) #{}: {ms:.2} ms a frame ({:.1} %), {n:.1} commands a frame, the \
-             longest {longest:.2} ms, {kind}: {what}",
-            rank + 1,
-            share * 100.0
+            "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
+            us as f64 / 1e3 / frames,
+            n as f64 / frames,
+            longest as f64 / 1e3
         );
     }
-    tracing::info!(
-        "  write-watch askings per frame that failed in the kernel: {:.0}; not made because the range \
-         is known guarded view memory: {:.0} (VICTORY_VIEW_ASK=1 asks the kernel anyway)",
-        c[C::WatchFailed as usize],
-        c[C::WatchKnownView as usize],
-    );
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \

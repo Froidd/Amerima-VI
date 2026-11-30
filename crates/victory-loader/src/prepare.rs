@@ -23,38 +23,12 @@ pub struct PreparedImage {
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
     /// BLAKE3 of the title-code patches applied ([`PreparedImage::patch`]),
-<<<<<<< HEAD
-    /// if any: part of the copy's file name, so a patched copy and the
-    /// plain one never stand in for each other.
-=======
     /// if any. Part of the copy's file name, so a copy with patches and the
     /// plain one never stand in for each other in the images folder.
->>>>>>> nvidia-lowmem
     pub patched: Option<blake3::Hash>,
 }
 
 impl PreparedImage {
-<<<<<<< HEAD
-    /// File name for the patched copy, unique per original build (and per
-    /// set of title-code patches).
-    pub fn file_name(&self) -> String {
-        match &self.patched {
-            None => format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16]),
-            Some(p) => format!(
-                "victory-image-{}-p{}.dll",
-                &self.original_hash.to_hex()[..16],
-                &p.to_hex()[..8]
-            ),
-        }
-    }
-
-    /// Changes title code: each patch is (RVA, the bytes expected there,
-    /// the bytes to write). Every expected run is checked before anything
-    /// is written, so a patch made for another build of the title changes
-    /// nothing and is an error.
-    pub fn patch(&mut self, patches: &[(u32, Vec<u8>, Vec<u8>)]) -> Result<(), PrepareError> {
-        let mut at = Vec::with_capacity(patches.len());
-=======
     /// File name for the prepared copy, unique per original build and per
     /// set of title-code patches.
     pub fn file_name(&self) -> String {
@@ -74,26 +48,19 @@ impl PreparedImage {
     /// checked against the original bytes).
     pub fn patch(&mut self, patches: &[(u32, Vec<u8>, Vec<u8>)]) -> Result<(), PrepareError> {
         let mut at: Vec<(usize, usize)> = Vec::with_capacity(patches.len());
->>>>>>> nvidia-lowmem
         for (rva, old, new) in patches {
             if old.len() != new.len() || new.is_empty() {
                 return Err(PrepareError::Patch(
                     "a title patch's old and new bytes differ in length",
                 ));
             }
-<<<<<<< HEAD
-=======
             let len = new.len();
->>>>>>> nvidia-lowmem
             let offset = self
                 .info
                 .rva_to_file_offset(*rva)
                 .ok_or(PrepareError::Patch(
                     "a title patch's RVA is not file-backed",
                 ))? as usize;
-<<<<<<< HEAD
-            if self.bytes.get(offset..offset + old.len()) != Some(old.as_slice()) {
-=======
             // The whole run within the file-backed bytes of its section.
             let inside = self.info.sections.iter().any(|s| {
                 let backed = match s.virtual_size {
@@ -109,18 +76,10 @@ impl PreparedImage {
                 ));
             }
             if self.bytes.get(offset..offset + len) != Some(old.as_slice()) {
->>>>>>> nvidia-lowmem
                 return Err(PrepareError::Patch(
                     "a title patch's expected bytes are not there (another build?)",
                 ));
             }
-<<<<<<< HEAD
-            at.push(offset);
-        }
-        let mut id = blake3::Hasher::new();
-        for ((rva, old, new), offset) in patches.iter().zip(at) {
-            self.bytes[offset..offset + new.len()].copy_from_slice(new);
-=======
             if at.iter().any(|&(o, l)| offset < o + l && o < offset + len) {
                 return Err(PrepareError::Patch("two title patches overlap"));
             }
@@ -147,18 +106,13 @@ impl PreparedImage {
         }
         for ((rva, old, new), (offset, len)) in patches.iter().zip(at) {
             self.bytes[offset..offset + len].copy_from_slice(new);
->>>>>>> nvidia-lowmem
             id.update(&rva.to_le_bytes());
             id.update(old);
             id.update(new);
         }
-<<<<<<< HEAD
-        self.patched = Some(id.finalize());
-=======
         if !patches.is_empty() {
             self.patched = Some(id.finalize());
         }
->>>>>>> nvidia-lowmem
         Ok(())
     }
 }
@@ -414,27 +368,13 @@ mod tests {
         assert_eq!(a.file_name(), b.file_name());
     }
 
-<<<<<<< HEAD
-=======
     /// After fxceless/victory-fork#798's test of the same name, with the
     /// checks this tree adds (section ends, overlaps, relocations).
->>>>>>> nvidia-lowmem
     #[test]
     fn title_patches_check_before_they_write() {
         let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let mut prepared = prepare(&original).unwrap();
         let plain = prepared.file_name();
-<<<<<<< HEAD
-        let section = prepared.info.sections[0].clone();
-        let rva = section.rva + 16;
-        let at = prepared.info.rva_to_file_offset(rva).unwrap() as usize;
-        let old = prepared.bytes[at..at + 4].to_vec();
-        let new: Vec<u8> = old.iter().map(|b| !b).collect();
-
-        // Wrong expected bytes (another build): an error, nothing written.
-        let before = prepared.bytes.clone();
-        let wrong = (rva, new.clone(), old.clone());
-=======
         let relocated = dir64_relocations(&prepared.bytes, &prepared.info);
         let free = |rva: u32| !relocated.iter().any(|&(_, t)| t < rva + 4 && rva < t + 8);
         let section = prepared.info.sections[0].clone();
@@ -449,7 +389,6 @@ mod tests {
         // Wrong expected bytes in the second patch (another build): an
         // error, and the first, correct one is not written either.
         let wrong = (rva + 8, new.clone(), old.clone());
->>>>>>> nvidia-lowmem
         assert!(
             prepared
                 .patch(&[(rva, old.clone(), new.clone()), wrong])
@@ -457,9 +396,6 @@ mod tests {
         );
         assert_eq!(prepared.bytes, before);
         assert_eq!(prepared.file_name(), plain);
-<<<<<<< HEAD
-        assert!(prepared.patch(&[(rva, old.clone(), vec![0])]).is_err());
-=======
         // Lengths that differ, an empty patch, two that overlap, one that
         // leaves its section, one over a relocated pointer: all refused.
         assert!(prepared.patch(&[(rva, old.clone(), vec![0])]).is_err());
@@ -488,15 +424,12 @@ mod tests {
         }
         assert_eq!(prepared.bytes, before);
         assert_eq!(prepared.file_name(), plain);
->>>>>>> nvidia-lowmem
 
         prepared.patch(&[(rva, old.clone(), new.clone())]).unwrap();
         assert_eq!(&prepared.bytes[at..at + 4], new.as_slice());
         let patched = prepared.file_name();
         assert_ne!(patched, plain, "a patched copy has a file name of its own");
         assert!(patched.starts_with(plain.trim_end_matches(".dll")));
-<<<<<<< HEAD
-=======
         // The same patches on another copy give the same name; others not.
         let mut again = prepare(&original).unwrap();
         again.patch(&[(rva, old.clone(), new.clone())]).unwrap();
@@ -506,6 +439,5 @@ mod tests {
         other.patch(&[(rva, old, half)]).unwrap();
         assert_ne!(other.file_name(), patched);
         assert_ne!(other.file_name(), plain);
->>>>>>> nvidia-lowmem
     }
 }
