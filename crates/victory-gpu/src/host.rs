@@ -539,6 +539,31 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// [`retire_resource`] for all of `objects` at once (emptied): one look at
+/// the submissions and one lock, not one per object. A fresh descriptor table
+/// retires what each of its slots viewed before (`HostHeap::make_listed`),
+/// about 100,000 a frame on the RTX 4060 from five threads into this one
+/// lock. Read after the objects were let go, `started` is no earlier than
+/// it was for each of them: none is dropped sooner than alone.
+pub(crate) fn retire_resources(objects: &mut Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let n = objects.len() as u64;
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        objects.clear();
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(objects.drain(..).map(|object| (started, Retired::Resource(object))));
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25

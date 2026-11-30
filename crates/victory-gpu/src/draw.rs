@@ -4342,6 +4342,8 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            // What the table's listed slots viewed before: retired at once after them.
+            let mut retired = Vec::new();
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -4356,7 +4358,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut retired)
                 {
                     let kind = group
                         .entry(k)
@@ -4436,6 +4438,7 @@ impl State {
                     }
                 }
             }
+            crate::host::retire_resources(&mut retired);
             made.push((slot, first * 32));
         }
         TABLE_SPLIT[2].fetch_add(fresh_began.elapsed().as_nanos() as u64, Ordering::Relaxed);

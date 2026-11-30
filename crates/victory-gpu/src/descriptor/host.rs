@@ -3048,8 +3048,16 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `None` (the slot is not made): not a view kept so. What the slot
+    /// viewed before goes into `retired`, for the caller to retire with the
+    /// rest of its table ([`crate::host::retire_resources`]).
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3091,7 +3099,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep(index, made.kept.clone());
+            self.keep_listed(index, made.kept.as_ref(), retired);
             Some(made.listed)
         })
     }
@@ -3169,6 +3177,22 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::keep`] for [`HostHeap::make_listed`]: `resource` is
+    /// cloned only when the slot viewed another (a reference count shared by
+    /// every recording thread), and that one goes into `retired`.
+    fn keep_listed(&self, index: u32, resource: Option<&ID3D12Resource>, retired: &mut Vec<ID3D12Resource>) {
+        use windows::core::Interface;
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut *slot, resource.cloned()) {
+            retired.push(old);
+        }
+    }
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -6173,11 +6197,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, &mut Vec::new()).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, &mut Vec::new()).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 }
