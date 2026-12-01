@@ -47,6 +47,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | Small objects | **Culled sooner**: small objects disappear at a shorter distance; fewer draws in busy places. |
 | Far vehicles | **Simpler models sooner** for vehicles in the distance. |
 | Texture size | The largest a texture stays on the card. **1024** (default): fits 8 GB cards, blurrier up close. **2048**: sharper close-ups, more video memory and RAM. |
+| Texture RAM | Once the card's memory is full, textures go to the PC's memory, up to this much. **4 GB** (default). **2 GB** or **1 GB** leave that much more RAM free (the game takes 20-25 GB), but textures then sharpen slower, or stay blurry, while the card is full. |
 | Reflections | **Screen-space only** (default): floors, glass and metal reflect what is on screen. **The game's**: also the sky where its rays find nothing, which shows as white grain without ray-traced structures. |
 
 ### Controllers

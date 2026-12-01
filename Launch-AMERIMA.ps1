@@ -49,6 +49,7 @@ $Defaults = [ordered]@{
     Cull       = 'stock'
     Vehicles   = 'stock'
     Textures   = '1024'
+    TextureRam = '4096'
     Reflections = 'screen'
     WriteLog   = $true
     Extra      = ''
@@ -244,12 +245,19 @@ $TextureSizes = @(
     @('1024', '1024 (fits 8 GB cards; blurrier up close)'),
     @('2048', '2048 (sharper close-ups; more video memory and RAM)')
 )
+# Texture RAM: the most textures kept in the PC's memory once the card has no room (VICTORY_TEXTURE_RAM_MB;
+# VICTORY_TEXTURE_RAM=1, Play-VIctory.cmd). It sat full at 4096 MB in the owner's save (run sf2).
+$TextureRams = @(
+    @('4096', '4 GB (default)'),
+    @('2048', '2 GB (2 GB less RAM; textures sharpen slower once the card is full)'),
+    @('1024', '1 GB (3 GB less RAM; more blurry or late textures)')
+)
 $ReflectionKinds = @(
     @('screen', 'Screen-space only (clean floors and glass)'),
     @('game', "The game's (sky where rays find nothing: white grain)")
 )
 $Graphics = [ordered]@{}
-foreach ($k in 'Detail', 'Cull', 'Vehicles', 'Textures', 'Reflections') { $Graphics[$k] = [string]$Settings[$k] }
+foreach ($k in 'Detail', 'Cull', 'Vehicles', 'Textures', 'TextureRam', 'Reflections') { $Graphics[$k] = [string]$Settings[$k] }
 function Graphics-Summary {
     $rf = if ($Graphics.Reflections -eq 'game') { ", game's reflections" } else { '' }
     "Draw distance $(Draw-Percent $Graphics.Detail)%, textures $($Graphics.Textures)$rf"
@@ -261,7 +269,7 @@ function Show-Options {
     $d.FormBorderStyle = 'FixedDialog'
     $d.MaximizeBox = $false
     $d.MinimizeBox = $false
-    $d.ClientSize = New-Object System.Drawing.Size(520, 222)
+    $d.ClientSize = New-Object System.Drawing.Size(520, 256)
     $d.Font = $form.Font
     [void](Add-Label 'Draw distance (%)' 16 $false $d)
     $draw = New-Object System.Windows.Forms.NumericUpDown
@@ -282,6 +290,7 @@ function Show-Options {
         @('Small objects', $Culls, 'Cull'),
         @('Far vehicles', $VehicleDetails, 'Vehicles'),
         @('Texture size', $TextureSizes, 'Textures'),
+        @('Texture RAM', $TextureRams, 'TextureRam'),
         @('Reflections', $ReflectionKinds, 'Reflections')
     )
     $top = 50
@@ -411,7 +420,7 @@ function Title-Patch($s) {
 # The switches for these settings, into this process's environment (the
 # game's window inherits them).
 function Set-Switches($s) {
-    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_TITLE_PATCH', 'VICTORY_TEXTURE_DROP_MIPS_FLOOR', 'VICTORY_RAYMISS_KEEP') {
+    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_TITLE_PATCH', 'VICTORY_TEXTURE_DROP_MIPS_FLOOR', 'VICTORY_RAYMISS_KEEP', 'VICTORY_TEXTURE_RAM_MB') {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
@@ -420,6 +429,7 @@ function Set-Switches($s) {
     if ($patch) { $env:VICTORY_TITLE_PATCH = $patch }
     if ($s.Textures -eq '2048') { $env:VICTORY_TEXTURE_DROP_MIPS_FLOOR = '2048' }
     if ($s.Reflections -eq 'game') { $env:VICTORY_RAYMISS_KEEP = '1' }
+    if ($s.TextureRam -in '2048', '1024') { $env:VICTORY_TEXTURE_RAM_MB = $s.TextureRam }
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {
