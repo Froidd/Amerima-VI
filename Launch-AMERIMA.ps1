@@ -45,6 +45,7 @@ $Defaults = [ordered]@{
     Preset     = 'default'
     FrameGen   = 0
     Streaming  = 'balanced'
+    World      = 'stock'
     WriteLog   = $true
     Extra      = ''
 }
@@ -78,7 +79,7 @@ $form.Text = 'AMERIMA-VI Launcher'
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
-$form.ClientSize = New-Object System.Drawing.Size(560, 556)
+$form.ClientSize = New-Object System.Drawing.Size(560, 590)
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
 $y = 12
@@ -204,6 +205,24 @@ $streamBox = Add-Combo $y $Streamings 366
 Select-Value $streamBox $Streamings $Settings.Streaming
 $y += 34
 
+# World detail: the game's own graphics settings (its settings code in game_scarlett_master.exe 1.0.2.1,
+# CSettingsManager::ApplySettings, after ToLIManl/VIctory-Hydra's engine.rs), <rva>:<bytes there>:<bytes
+# written>, each compared before anything is written. Low: LOD distance 1000 -> 287.5 m (lodScale 1 ->
+# 0.25), small objects culled sooner (smallCullThreshold 1 -> 4.5), vehicles' lower models sooner
+# (vehicleLodBias 0 -> 1.5). Measured standing in the owner's save, one run switching every minute:
+# draws a frame -28 %, preparing -5 ms, copying back -5 ms, 13.7 -> 14.0 fps.
+$WorldLow = '224360a:c5fa1086d4000000c5fa1105e6abf107:b80000803e8905ebabf107c5f96ec090,' +
+    '2243651:c5fa10860c010000c5fa1105eb616004:c705f161600400009040909090909090,' +
+    '2243720:c5fa108684010000e813bcca03:c70526d1d9060000c03f909090'
+$Worlds = @(
+    @('stock', "Stock (the game's own view distances)"),
+    @('low', 'Low (shorter view distances, fewer draws: more FPS in busy places)')
+)
+[void](Add-Label 'World detail' $y $false)
+$worldBox = Add-Combo $y $Worlds 366
+Select-Value $worldBox $Worlds $Settings.World
+$y += 34
+
 # Log
 $logBox = New-Object System.Windows.Forms.CheckBox
 $logBox.Text = 'Write a log (logs\game-<date>.log), for reporting problems'
@@ -259,6 +278,7 @@ function Current-Settings {
     $s.Preset = $Presets[$presetBox.SelectedIndex][0]
     $s.FrameGen = [int]$FrameGens[$fgBox.SelectedIndex][0]
     $s.Streaming = $Streamings[$streamBox.SelectedIndex][0]
+    $s.World = $Worlds[$worldBox.SelectedIndex][0]
     $s.WriteLog = $logBox.Checked
     $s.Extra = $extraBox.Text
     return $s
@@ -267,11 +287,12 @@ function Current-Settings {
 # The switches for these settings, into this process's environment (the
 # game's window inherits them).
 function Set-Switches($s) {
-    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB') {
+    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_TITLE_PATCH') {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
     $env:VICTORY_CONSOLE = $s.Console
+    if ($s.World -eq 'low') { $env:VICTORY_TITLE_PATCH = $WorldLow }
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {
