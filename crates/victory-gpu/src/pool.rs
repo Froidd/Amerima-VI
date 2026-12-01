@@ -621,6 +621,12 @@ pub(crate) unsafe fn texture(
                 if uma && !block_allowed(ram) {
                     return None;
                 }
+                // No new block of the PC's memory past `VICTORY_TEXTURE_RAM_MB`: a texture
+                // made first there (the card without room lately) skipped `ram_room`, and
+                // the pool held 3,026 MB of a 2,048 MB most (run ram2g).
+                if ram && matches!(ram_held(), [held, most] if held >= most) {
+                    return None;
+                }
                 make_texture_block(device, ram)
             })
             .map(|t| (t, ram));
