@@ -598,6 +598,11 @@ struct FgFunctions {
 
 static FG_FUNCTIONS: OnceLock<FgFunctions> = OnceLock::new();
 
+/// Diagnostics: Reflex's options, for frame generation switched in turns
+/// (`VICTORY_AB=<seconds>,VICTORY_FRAMEGEN`).
+#[cfg(feature = "diagnostics")]
+static REFLEX: OnceLock<abi::SlReflexSetOptions> = OnceLock::new();
+
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue, and the queue the swap chain is made on.
 struct Proxies {
@@ -653,6 +658,8 @@ fn framegen_made(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
+    #[cfg(feature = "diagnostics")]
+    let _ = REFLEX.set(reflex);
     tracing::warn!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (frame generation needs it)");
     let queue = proxied_queue(sl, device)?;
     let _ = FG_FUNCTIONS.set(functions);
@@ -935,6 +942,30 @@ pub(crate) fn present_begins(frame: u64, size: [u32; 2]) -> Option<Presenting> {
             unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         }
         false
+    };
+    // Diagnostics: frame generation, and Reflex's low latency with it (the
+    // launcher's off has neither), on and off in turns while the title runs
+    // (`VICTORY_AB=<seconds>,VICTORY_FRAMEGEN`, `crate::ab`).
+    #[cfg(feature = "diagnostics")]
+    let tagged = match crate::ab::pick("VICTORY_FRAMEGEN") {
+        Some(on) => {
+            if on != calls.on && (tagged || calls.on) {
+                if let Some(reflex) = REFLEX.get() {
+                    let options = abi::ReflexOptions {
+                        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+                        mode: if on { abi::REFLEX_LOW_LATENCY } else { abi::REFLEX_OFF },
+                        frame_limit_us: 0,
+                        use_markers_to_optimize: false,
+                        virtual_key: 0,
+                        id_thread: 0,
+                    };
+                    // SAFETY: filled options.
+                    unsafe { (*reflex)(&options) };
+                }
+            }
+            tagged && on
+        }
+        None => tagged,
     };
     if tagged != calls.on {
         let mut options = abi::DlssgOptions::new(if tagged { abi::DLSSG_ON } else { abi::DLSSG_OFF });
