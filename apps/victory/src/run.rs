@@ -259,7 +259,10 @@ fn watch(base: usize, size: usize) {
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
-/// writable title data.
+/// writable title data. With `VICTORY_POKE_EVERY=<s>` the bytes are written
+/// only in every other period of `s` seconds (the first one left alone) and
+/// the title's own put back between, so that one run measures both in the
+/// same scene; each change is said with its Unix time.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn poke(base: usize, size: usize) {
     let Ok(list) = std::env::var("VICTORY_POKE") else {
@@ -272,11 +275,51 @@ fn poke(base: usize, size: usize) {
         .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
         .filter(|&(rva, _)| rva < size)
         .collect();
+    let every = std::env::var("VICTORY_POKE_EVERY")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0);
     std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut title_bytes: Option<Vec<u8>> = None;
         loop {
-            for &(rva, byte) in &pokes {
-                // SAFETY: a byte inside the mapped image, checked above.
-                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+            let on = every.is_none_or(|s| start.elapsed().as_secs() / s % 2 == 1);
+            if on != title_bytes.is_some() {
+                if let Some(old) = title_bytes.take() {
+                    for (&(rva, _), byte) in pokes.iter().zip(old) {
+                        // SAFETY: a byte inside the mapped image, checked above.
+                        unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+                    }
+                } else {
+                    // SAFETY: as below.
+                    title_bytes = Some(
+                        pokes
+                            .iter()
+                            .map(|&(rva, _)| unsafe { ((base + rva) as *const u8).read_volatile() })
+                            .collect(),
+                    );
+                }
+                if every.is_some() {
+                    let unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let title: String = title_bytes
+                        .iter()
+                        .flatten()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    eprintln!(
+                        "VICTORY_POKE {} at {:.1} (title's bytes {title})",
+                        if on { "on" } else { "off" },
+                        unix.as_secs_f64()
+                    );
+                }
+            }
+            if on {
+                for &(rva, byte) in &pokes {
+                    // SAFETY: a byte inside the mapped image, checked above.
+                    unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
