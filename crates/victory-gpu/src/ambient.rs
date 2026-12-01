@@ -53,6 +53,23 @@ pub(crate) enum Role {
     Air,
 }
 
+/// Whether the program is the reflections' miss program: `CS_RayMiss_` and the
+/// eight hex digits of a variant's hash (not `CS_RayMiss_Volumetrics`, nor the
+/// screen probes'). From trustno1-coder/VIctory-NVIDIA.
+pub(crate) fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 9).any(|w| {
+        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+    })
+}
+
+/// Where the miss program writes the reflected light (R11G11B10, half the
+/// picture's size): root parameter and place in its table, in dwords; and
+/// its first root constant, which surfaces its rays are of.
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
+
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
