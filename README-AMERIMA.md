@@ -35,9 +35,19 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | DLSS model | The DLSS preset. Default lets the driver choose. |
 | Frame generation | Shows generated frames between the real ones: smoother motion, the same input delay. **2x** on RTX 40 and 50, **3x and 4x** on RTX 50 only. Needs DLSS on and Windows' *Hardware-accelerated GPU scheduling* on (Settings > Display > Graphics). |
 | Texture streaming | How much of each frame may go to loading textures. **Smooth**: fewest stutters, textures sharpen slowest. **Balanced** (recommended). **Fast loading**: textures arrive sooner, with stutters while many are loading. |
-| World detail | The game's own view-distance settings (its hidden PC settings, which a console picks for itself). **Stock**: the game's. **Low**: lower-detail models sooner (LOD distance 1000 to 287 m), small objects and far vehicles simplified sooner: about a quarter fewer draws a frame and a little more FPS, most in busy places. **Lowest**: Low with the LOD distance at 145 m: about 40 % fewer draws, 11.6 to 13.9 FPS standing at Jason's house, with nearby plants and far objects visibly simpler. Game build 1.0.2.1 only. |
+| Graphics (**Options...**) | The game's own graphics settings (its hidden PC settings, which a console picks for itself) and two of the emulator's, in a window of their own; see below. |
 | Write a log | Saves `logs\game-<date>.log`. Send it with any bug report. |
 | Extra switches | Advanced: `VICTORY_...=value` lines passed to the emulator. |
+
+### Graphics options
+
+| Option | What it does |
+|---|---|
+| Draw distance | A percent from 5 to 200: how far objects keep their detail and how far the world draws (the game's LOD scale). **100**: the game's own. Lower draws less: **25** gives about a quarter fewer draws a frame, **10** about 40 % fewer (11.6 to 13.9 FPS standing at Jason's house), but plants stay plain until you walk into them. Over 100 keeps detail further out, for fewer FPS. The far city's lowest-detail models are drawn at any value. Game build 1.0.2.1 only. |
+| Small objects | **Culled sooner**: small objects disappear at a shorter distance; fewer draws in busy places. |
+| Far vehicles | **Simpler models sooner** for vehicles in the distance. |
+| Texture size | The largest a texture stays on the card. **1024** (default): fits 8 GB cards, blurrier up close. **2048**: sharper close-ups, more video memory and RAM. |
+| Reflections | **Screen-space only** (default): floors, glass and metal reflect what is on screen. **The game's**: also the sky where its rays find nothing, which shows as white grain without ray-traced structures. |
 
 The window title shows **Real FPS** (frames the game renders) and **Shown FPS**
 (frames on screen, frame generation included).
