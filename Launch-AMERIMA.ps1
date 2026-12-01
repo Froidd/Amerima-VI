@@ -209,14 +209,26 @@ $y += 34
 # CSettingsManager::ApplySettings, after ToLIManl/VIctory-Hydra's engine.rs), <rva>:<bytes there>:<bytes
 # written>, each compared before anything is written. Low: LOD distance 1000 -> 287.5 m (lodScale 1 ->
 # 0.25), small objects culled sooner (smallCullThreshold 1 -> 4.5), vehicles' lower models sooner
-# (vehicleLodBias 0 -> 1.5). Measured standing in the owner's save, one run switching every minute:
-# draws a frame -28 %, preparing -5 ms, copying back -5 ms, 13.7 -> 14.0 fps.
+# (vehicleLodBias 0 -> 1.5). The tunables loader (+0x5bfd96a) sets lodScale (+0xa15e200) back to 1 after
+# the settings are applied, when the world loads: its call goes through 18 bytes of padding between two
+# functions (+0x55e6b20) that call the same initializer and write lodScale again. Lowest: lodScale 0.1
+# (145 m). Measured standing in the owner's save, one run switching every minute: Low against stock
+# (abl1) draws -28 %, 13.7 -> 14.0 fps; Lowest against stock (fix1) draws 6,200 -> 3,700, 11.6 -> 13.9
+# fps; nearby plants take their simpler models. Small-object cull 8 added nothing (lowest1).
 $WorldLow = '224360a:c5fa1086d4000000c5fa1105e6abf107:b80000803e8905ebabf107c5f96ec090,' +
     '2243651:c5fa10860c010000c5fa1105eb616004:c705f161600400009040909090909090,' +
-    '2243720:c5fa108684010000e813bcca03:c70526d1d9060000c03f909090'
+    '2243720:c5fa108684010000e813bcca03:c70526d1d9060000c03f909090,' +
+    '5bfd96a:e8d1761ffc:e8b1919eff,' +
+    '55e6b20:cccccccccccccccccccccccccccccccccccc:51e81ae580fcc705d076b7040000803e59c3'
+$WorldLowest = '224360a:c5fa1086d4000000c5fa1105e6abf107:b8cdcccc3d8905ebabf107c5f96ec090,' +
+    '2243651:c5fa10860c010000c5fa1105eb616004:c705f161600400009040909090909090,' +
+    '2243720:c5fa108684010000e813bcca03:c70526d1d9060000c03f909090,' +
+    '5bfd96a:e8d1761ffc:e8b1919eff,' +
+    '55e6b20:cccccccccccccccccccccccccccccccccccc:51e81ae580fcc705d076b704cdcccc3d59c3'
 $Worlds = @(
     @('stock', "Stock (the game's own view distances)"),
-    @('low', 'Low (shorter view distances, fewer draws: more FPS in busy places)')
+    @('low', 'Low (shorter view distances, fewer draws: more FPS in busy places)'),
+    @('lowest', 'Lowest (fastest: plants and far objects visibly simpler)')
 )
 [void](Add-Label 'World detail' $y $false)
 $worldBox = Add-Combo $y $Worlds 366
@@ -293,6 +305,7 @@ function Set-Switches($s) {
     $env:VICTORY_GAME_DIR = $s.GameDir
     $env:VICTORY_CONSOLE = $s.Console
     if ($s.World -eq 'low') { $env:VICTORY_TITLE_PATCH = $WorldLow }
+    if ($s.World -eq 'lowest') { $env:VICTORY_TITLE_PATCH = $WorldLowest }
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {

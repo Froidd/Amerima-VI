@@ -35,6 +35,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | DLSS model | The DLSS preset. Default lets the driver choose. |
 | Frame generation | Shows generated frames between the real ones: smoother motion, the same input delay. **2x** on RTX 40 and 50, **3x and 4x** on RTX 50 only. Needs DLSS on and Windows' *Hardware-accelerated GPU scheduling* on (Settings > Display > Graphics). |
 | Texture streaming | How much of each frame may go to loading textures. **Smooth**: fewest stutters, textures sharpen slowest. **Balanced** (recommended). **Fast loading**: textures arrive sooner, with stutters while many are loading. |
+| World detail | The game's own view-distance settings (its hidden PC settings, which a console picks for itself). **Stock**: the game's. **Low**: lower-detail models sooner (LOD distance 1000 to 287 m), small objects and far vehicles simplified sooner: about a quarter fewer draws a frame and a little more FPS, most in busy places. **Lowest**: Low with the LOD distance at 145 m: about 40 % fewer draws, 11.6 to 13.9 FPS standing at Jason's house, with nearby plants and far objects visibly simpler. Game build 1.0.2.1 only. |
 | Write a log | Saves `logs\game-<date>.log`. Send it with any bug report. |
 | Extra switches | Advanced: `VICTORY_...=value` lines passed to the emulator. |
 
