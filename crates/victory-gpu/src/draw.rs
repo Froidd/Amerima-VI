@@ -3518,12 +3518,20 @@ impl State {
         let out = !keep && !builder && matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA);
         let bit = 1u64 << layer.min(63);
         if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            // What else it writes: a left-out dispatch leaves all of it as it was.
+            let t = p.stages.first().map(|s| s.translated());
+            let uavs: Vec<(RootType, u8, u32)> = t
+                .iter()
+                .flat_map(|t| t.used.iter().filter(|u| u.kind == ResourceType::Uav).map(|u| (u.root, u.slot, u.table_offset_dwords)))
+                .collect();
             tracing::warn!(
                 pipeline = %p.name,
                 layer,
                 left_out = out,
                 keep,
                 builder,
+                ?uavs,
+                stores = t.is_some_and(|t| t.stores),
                 "reflections' miss program dispatched (layer 0: opaque, 1: transparent, then water's; 4294967295: its constant not found)"
             );
         }
@@ -3539,29 +3547,18 @@ impl State {
     /// cannot be cleared the miss program runs as usual (sky grain there,
     /// never another frame's bytes or a clear the card refuses).
     fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) -> bool {
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_GPU_DESCRIPTOR_HANDLE,
-            ID3D12DescriptorHeap,
-        };
-        /// Our own slots for the clears' views (a clear takes one in a
-        /// shader-visible heap and one in a CPU heap), used in turn.
-        struct Slots {
-            shader: ID3D12DescriptorHeap,
-            cpu: ID3D12DescriptorHeap,
-            step: u32,
-            next: u32,
-        }
-        // SAFETY: descriptor heaps are free-threaded; the slots are taken
-        // under the lock.
-        unsafe impl Send for Slots {}
-        const SLOTS: u32 = 4096;
+        /// An all-zero image the output is copied from, of one size.
+        struct Zero((u64, u32), ID3D12Resource);
+        // SAFETY: resources are free-threaded; the list is taken under the lock.
+        unsafe impl Send for Zero {}
         // R11G11B10_FLOAT: what the miss program writes.
         const FORMAT: i32 = 26;
-        const UNORDERED: u32 = 0x8;
-        const ALLOW_UNORDERED: i32 = 0x4;
+        const COPY_DEST: u32 = 0x400;
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static VIEWS: std::sync::Mutex<Option<Slots>> = std::sync::Mutex::new(None);
+        // A copy sets no descriptor heap of ours on the title's list, as the
+        // clear it replaces did: the three GPU hangs (TDR, nvlddmkm 153) of
+        // 2026-12-01 all came in the runs after that clear went in.
+        static ZEROS: std::sync::Mutex<Vec<Zero>> = std::sync::Mutex::new(Vec::new());
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
             return true;
         }
@@ -3603,65 +3600,63 @@ impl State {
             );
             return false;
         }
-        // A host texture made without unordered access (one the host only
-        // samples) takes no clear: recorded anyway, the list it is in failed
-        // to close (0x80070057 on an RTX 4070 Ti, the owner's friend).
-        if made.Flags.0 & ALLOW_UNORDERED == 0 {
-            once!("reflections' miss program writes an image the host made without unordered access: it runs");
-            return false;
-        }
         let Some(host) = crate::host::host() else {
             return false;
         };
-        let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-        if views.is_none() {
-            let heap = |flags| {
-                // SAFETY: a plain heap description.
-                unsafe {
-                    host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: SLOTS,
-                        Flags: flags,
-                        NodeMask: 0,
-                    })
-                }
-            };
-            match (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)) {
-                (Ok(shader), Ok(cpu)) => {
-                    // SAFETY: a plain query.
-                    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-                    *views = Some(Slots { shader, cpu, step, next: 0 });
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    once!(error = %e, "reflections' miss program runs: no heap to clear its output with");
+        let size = (made.Width, made.Height);
+        let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        let zero = match zeros.iter().find(|z| z.0 == size) {
+            Some(z) => z.1.clone(),
+            None => {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: made.Width,
+                    Height: made.Height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: made.Format,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut made_zero: Option<ID3D12Resource> = None;
+                // SAFETY: a plain description; committed memory comes zeroed
+                // (no CREATE_NOT_ZEROED), and it stays a copy source.
+                let got = unsafe {
+                    host.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        None,
+                        &mut made_zero,
+                    )
+                };
+                let Some(z) = got.ok().and(made_zero) else {
+                    once!("reflections' miss program runs: no zero image to copy from");
                     return false;
-                }
+                };
+                zeros.push(Zero(size, z.clone()));
+                z
+            }
+        };
+        drop(zeros);
+        crate::list::ensure_state(list, resource as This, COPY_DEST);
+        let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+        };
+        // SAFETY: an open list; the title's image, now a copy destination,
+        // and a zero image of its size (kept for the run): each slice's first
+        // level, as the whole view the miss program writes through.
+        unsafe {
+            for slice in 0..u32::from(made.DepthOrArraySize) {
+                let level0 = slice * u32::from(made.MipLevels.max(1));
+                list.list.CopyTextureRegion(&subresource(&texture, level0), 0, 0, 0, &subresource(&zero, 0), None);
             }
         }
-        let Some(v) = views.as_mut() else {
-            return false;
-        };
-        let at = (v.next % SLOTS) * v.step;
-        v.next = v.next.wrapping_add(1);
-        crate::list::ensure_state(list, resource as This, UNORDERED);
-        // SAFETY: an open list; a live texture, now in the unordered access
-        // state; slots of our heaps, used again only 4096 clears later.
-        unsafe {
-            let cpu_at = |heap: &ID3D12DescriptorHeap| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + at as usize,
-            };
-            let (shader_cpu, cpu) = (cpu_at(&v.shader), cpu_at(&v.cpu));
-            // The texture's own whole view: the title's view words could
-            // name levels or slices the host texture does not have.
-            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, shader_cpu);
-            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, cpu);
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(at) };
-            list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
-            list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &[0.0; 4], &[]);
-        }
-        once!("reflections: the miss program is left out and its output cleared, screen-space reflections alone (VICTORY_RAYMISS_KEEP=1 runs it)");
-        // The clear set our heap on the list: the next bind sets the title's again.
-        self.host_heaps_set = false;
+        once!("reflections: the miss program is left out and its output zeroed by a copy, screen-space reflections alone (VICTORY_RAYMISS_KEEP=1 runs it)");
         true
     }
 

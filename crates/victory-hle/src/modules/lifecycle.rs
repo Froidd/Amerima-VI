@@ -165,6 +165,33 @@ fn maybe_fullscreen(hwnd: HWND, parent: HWND, style: u32) {
     unsafe { fullscreen(hwnd) };
 }
 
+/// The style and place a window had before [`fullscreen`], for F11 to put back.
+static WINDOWED: Mutex<Option<(u32, RECT)>> = Mutex::new(None);
+
+/// F11: borderless fullscreen, or back to the window it was.
+unsafe fn toggle_fullscreen(hwnd: HWND) {
+    let back = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some((style, r)) = back else {
+        // SAFETY: by the caller.
+        unsafe { fullscreen(hwnd) };
+        return;
+    };
+    // SAFETY: a window of this thread (its procedure runs), as it was.
+    unsafe {
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+    }
+    tracing::info!("borderless fullscreen left (F11)");
+}
+
 /// Removes the frame and uses the entire monitor, including the taskbar area.
 unsafe fn fullscreen(hwnd: HWND) {
     let mut info = MONITORINFO {
@@ -178,6 +205,8 @@ unsafe fn fullscreen(hwnd: HWND) {
             tracing::warn!("could not find the monitor for borderless fullscreen");
             return;
         }
+        let mut was = RECT::default();
+        wm::GetWindowRect(hwnd, &mut was);
         let RECT {
             left,
             top,
@@ -206,7 +235,8 @@ unsafe fn fullscreen(hwnd: HWND) {
             tracing::warn!("could not resize the window for borderless fullscreen");
             return;
         }
-        tracing::info!(width, height, "borderless fullscreen enabled");
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some((original, was));
+        tracing::info!(width, height, "borderless fullscreen enabled (F11: back to the window)");
     }
 }
 
@@ -322,6 +352,17 @@ extern "system" fn window_proc(
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // F11 (not its auto-repeat): borderless fullscreen and back, on the title's window.
+    if message == wm::WM_KEYDOWN
+        && wparam == usize::from(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F11)
+        && lparam & (1 << 30) == 0
+        // SAFETY: a plain query of a window of this thread.
+        && unsafe { wm::GetParent(hwnd) }.is_null()
+    {
+        // SAFETY: the window this procedure runs for, on its own thread.
+        unsafe { toggle_fullscreen(hwnd) };
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
@@ -629,7 +670,7 @@ mod tests {
     fn a_borderless_window_fills_its_monitor() {
         let null = std::ptr::null_mut();
         // SAFETY: create a hidden window owned by this test thread and destroy it after reading it.
-        let (style, rect, monitor) = unsafe {
+        let (style, rect, monitor, back) = unsafe {
             let hwnd = wm::CreateWindowExW(
                 0,
                 w!("STATIC"),
@@ -651,13 +692,22 @@ mod tests {
                 ..Default::default()
             };
             assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+            let read = |hwnd| {
+                let mut rect = RECT::default();
+                assert_ne!(wm::GetWindowRect(hwnd, &mut rect), 0);
+                (wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32, rect)
+            };
+            let before = read(hwnd);
             fullscreen(hwnd);
-            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-            let mut rect = RECT::default();
-            assert_ne!(wm::GetWindowRect(hwnd, &mut rect), 0);
+            let (style, rect) = read(hwnd);
+            // F11 again: the window it was.
+            toggle_fullscreen(hwnd);
+            let after = read(hwnd);
             wm::DestroyWindow(hwnd);
-            (style, rect, info.rcMonitor)
+            let same = |(s, r): (u32, RECT)| (s & (wm::WS_CAPTION | wm::WS_THICKFRAME), r.left, r.top, r.right, r.bottom);
+            (style, rect, info.rcMonitor, same(before) == same(after))
         };
+        assert!(back, "F11 puts the window's frame and place back");
         assert_ne!(style & wm::WS_POPUP, 0);
         assert_eq!(style & (wm::WS_CAPTION | wm::WS_THICKFRAME), 0);
         assert_eq!(

@@ -63,6 +63,10 @@ kinds at once, add `VICTORY_DUALSENSE=1` to Extra switches
 The window title shows **Real FPS** (frames the game renders) and **Shown FPS**
 (frames on screen, frame generation included).
 
+**F11** switches the game between its window and borderless fullscreen (the
+whole monitor, taskbar covered), and back. `VICTORY_FULLSCREEN=1` in Extra
+switches starts it fullscreen.
+
 ## Which cards
 
 | Series | Game | DLSS | Frame generation |
