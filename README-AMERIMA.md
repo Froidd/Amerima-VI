@@ -49,6 +49,16 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | Texture size | The largest a texture stays on the card. **1024** (default): fits 8 GB cards, blurrier up close. **2048**: sharper close-ups, more video memory and RAM. |
 | Reflections | **Screen-space only** (default): floors, glass and metal reflect what is on screen. **The game's**: also the sky where its rays find nothing, which shows as white grain without ray-traced structures. |
 
+### Controllers
+
+Xbox controllers (and any XInput pad) and PlayStation controllers (PS4
+DualShock 4, PS5 DualSense and DualSense Edge, over USB or Bluetooth, with
+rumble) work with no extra software. With no controller, the keyboard drives
+one. While an Xbox pad is connected, PlayStation pads are left out so that a
+remapper (Steam Input, DS4Windows) does not show one pad twice: to use both
+kinds at once, add `VICTORY_DUALSENSE=1` to Extra switches
+(`VICTORY_DUALSENSE=0`: PlayStation pads never).
+
 The window title shows **Real FPS** (frames the game renders) and **Shown FPS**
 (frames on screen, frame generation included).
 
