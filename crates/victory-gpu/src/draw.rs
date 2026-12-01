@@ -3370,8 +3370,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) {
-            self.zero_miss_output(list, p);
+        if self.sky_miss_left_out(p) && self.zero_miss_output(list, p) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -3536,8 +3535,10 @@ impl State {
     /// screen-space resolve does not write afterwards hold no reflection
     /// instead of earlier frames' bytes (coloured blocks and smearing on
     /// glass, trustno1-coder/VIctory-NVIDIA #2764). `VICTORY_RAYMISS_ZERO=0`:
-    /// left as it is.
-    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) {
+    /// left as it is. Whether the dispatch stays left out: where its output
+    /// cannot be cleared the miss program runs as usual (sky grain there,
+    /// never another frame's bytes or a clear the card refuses).
+    fn zero_miss_output(&mut self, list: &HostList, p: &HostPipeline) -> bool {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -3558,33 +3559,34 @@ impl State {
         // R11G11B10_FLOAT: what the miss program writes.
         const FORMAT: i32 = 26;
         const UNORDERED: u32 = 0x8;
+        const ALLOW_UNORDERED: i32 = 0x4;
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static VIEWS: std::sync::Mutex<Option<Slots>> = std::sync::Mutex::new(None);
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_ZERO").is_none_or(|v| v != "0")) {
-            return;
+            return true;
         }
         let (slot, offset) = crate::ambient::MISS_LIGHT;
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
-            return;
+            return false;
         };
         if !t.used.iter().any(|u| {
             u.kind == ResourceType::Uav && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         }) {
-            once!("reflections' miss program without its output at the usual place: not cleared");
-            return;
+            once!("reflections' miss program without its output at the usual place: it runs");
+            return false;
         }
         let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)).cloned() else {
-            return;
+            return false;
         };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else {
-            return;
+            return false;
         };
         let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
         let View::Unordered(resource, _, words) = view else {
-            return;
+            return false;
         };
         let Some(texture) = crate::resource::host_resource(resource as This).cloned() else {
-            return;
+            return false;
         };
         // SAFETY: a live resource.
         let made = unsafe { texture.GetDesc() };
@@ -3597,12 +3599,19 @@ impl State {
             once!(
                 format = made.Format.0,
                 view_format,
-                "reflections' miss program writes another image than the usual one: not cleared"
+                "reflections' miss program writes another image than the usual one: it runs"
             );
-            return;
+            return false;
+        }
+        // A host texture made without unordered access (one the host only
+        // samples) takes no clear: recorded anyway, the list it is in failed
+        // to close (0x80070057 on an RTX 4070 Ti, the owner's friend).
+        if made.Flags.0 & ALLOW_UNORDERED == 0 {
+            once!("reflections' miss program writes an image the host made without unordered access: it runs");
+            return false;
         }
         let Some(host) = crate::host::host() else {
-            return;
+            return false;
         };
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
         if views.is_none() {
@@ -3624,18 +3633,17 @@ impl State {
                     *views = Some(Slots { shader, cpu, step, next: 0 });
                 }
                 (Err(e), _) | (_, Err(e)) => {
-                    once!(error = %e, "reflections' miss program left out: no heap to clear its output with");
-                    return;
+                    once!(error = %e, "reflections' miss program runs: no heap to clear its output with");
+                    return false;
                 }
             }
         }
         let Some(v) = views.as_mut() else {
-            return;
+            return false;
         };
         let at = (v.next % SLOTS) * v.step;
         v.next = v.next.wrapping_add(1);
         crate::list::ensure_state(list, resource as This, UNORDERED);
-        let desc = desc.as_ref().map(std::ptr::from_ref);
         // SAFETY: an open list; a live texture, now in the unordered access
         // state; slots of our heaps, used again only 4096 clears later.
         unsafe {
@@ -3643,8 +3651,10 @@ impl State {
                 ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + at as usize,
             };
             let (shader_cpu, cpu) = (cpu_at(&v.shader), cpu_at(&v.cpu));
-            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, desc, shader_cpu);
-            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, desc, cpu);
+            // The texture's own whole view: the title's view words could
+            // name levels or slices the host texture does not have.
+            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, shader_cpu);
+            host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, cpu);
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(at) };
             list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
             list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &[0.0; 4], &[]);
@@ -3652,6 +3662,7 @@ impl State {
         once!("reflections: the miss program is left out and its output cleared, screen-space reflections alone (VICTORY_RAYMISS_KEEP=1 runs it)");
         // The clear set our heap on the list: the next bind sets the title's again.
         self.host_heaps_set = false;
+        true
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -4755,8 +4766,7 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        if kind == DISPATCH && self.sky_miss_left_out(p) {
-            self.zero_miss_output(list, p);
+        if kind == DISPATCH && self.sky_miss_left_out(p) && self.zero_miss_output(list, p) {
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
