@@ -51,6 +51,7 @@ $Defaults = [ordered]@{
     Textures   = '1024'
     TextureRam = '4096'
     Reflections = 'screen'
+    Pacing     = 'quick'
     WriteLog   = $true
     Extra      = ''
 }
@@ -226,6 +227,9 @@ $y += 34
 # - Texture size: the largest side a texture keeps on the card (VICTORY_TEXTURE_DROP_MIPS_FLOOR;
 #   Play-VIctory.cmd drops up to 4 larger levels, 1024 by default so 8 GB cards have room).
 # - Reflections: screen-space alone leaves out the miss program's sky (VICTORY_RAYMISS_KEEP=1 keeps it).
+# - Frame pacing: smoother sends the next frame while the card runs this one (VICTORY_SUBMIT_FRAMES=2): walking
+#   through the world, the slowest frames (p90) were faster in 26 of 29 phase pairs (120 -> 98-108 ms), the median
+#   2-5 ms slower, and input answers a frame later (same-run A/B, run sf1, 2026-12-02).
 $DrawMin, $DrawMax = 5, 200
 # The saved draw distance as a whole percent in range, or 100 (the game's own).
 function Draw-Percent($v) {
@@ -256,11 +260,16 @@ $ReflectionKinds = @(
     @('screen', 'Screen-space only (clean floors and glass)'),
     @('game', "The game's (sky where rays find nothing: white grain)")
 )
+$FramePacings = @(
+    @('quick', 'Quick (less input lag)'),
+    @('smooth', 'Smoother (fewer slow frames; input a frame later)')
+)
 $Graphics = [ordered]@{}
-foreach ($k in 'Detail', 'Cull', 'Vehicles', 'Textures', 'TextureRam', 'Reflections') { $Graphics[$k] = [string]$Settings[$k] }
+foreach ($k in 'Detail', 'Cull', 'Vehicles', 'Textures', 'TextureRam', 'Reflections', 'Pacing') { $Graphics[$k] = [string]$Settings[$k] }
 function Graphics-Summary {
     $rf = if ($Graphics.Reflections -eq 'game') { ", game's reflections" } else { '' }
-    "Draw distance $(Draw-Percent $Graphics.Detail)%, textures $($Graphics.Textures)$rf"
+    $pc = if ($Graphics.Pacing -eq 'smooth') { ', smoother pacing' } else { '' }
+    "Draw distance $(Draw-Percent $Graphics.Detail)%, textures $($Graphics.Textures)$rf$pc"
 }
 function Show-Options {
     $d = New-Object System.Windows.Forms.Form
@@ -269,7 +278,7 @@ function Show-Options {
     $d.FormBorderStyle = 'FixedDialog'
     $d.MaximizeBox = $false
     $d.MinimizeBox = $false
-    $d.ClientSize = New-Object System.Drawing.Size(520, 256)
+    $d.ClientSize = New-Object System.Drawing.Size(520, 290)
     $d.Font = $form.Font
     [void](Add-Label 'Draw distance (%)' 16 $false $d)
     $draw = New-Object System.Windows.Forms.NumericUpDown
@@ -291,7 +300,8 @@ function Show-Options {
         @('Far vehicles', $VehicleDetails, 'Vehicles'),
         @('Texture size', $TextureSizes, 'Textures'),
         @('Texture RAM', $TextureRams, 'TextureRam'),
-        @('Reflections', $ReflectionKinds, 'Reflections')
+        @('Reflections', $ReflectionKinds, 'Reflections'),
+        @('Frame pacing', $FramePacings, 'Pacing')
     )
     $top = 50
     $boxes = @()
@@ -420,7 +430,7 @@ function Title-Patch($s) {
 # The switches for these settings, into this process's environment (the
 # game's window inherits them).
 function Set-Switches($s) {
-    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_TITLE_PATCH', 'VICTORY_TEXTURE_DROP_MIPS_FLOOR', 'VICTORY_RAYMISS_KEEP', 'VICTORY_TEXTURE_RAM_MB') {
+    foreach ($n in 'VICTORY_FFX', 'VICTORY_DLSS', 'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'VICTORY_TEXTURE_CATCHUP', 'VICTORY_TEXTURE_STAGE_MS', 'VICTORY_TEXTURE_STAGE_MB', 'VICTORY_TITLE_PATCH', 'VICTORY_TEXTURE_DROP_MIPS_FLOOR', 'VICTORY_RAYMISS_KEEP', 'VICTORY_TEXTURE_RAM_MB', 'VICTORY_SUBMIT_FRAMES') {
         Remove-Item "Env:$n" -ErrorAction SilentlyContinue
     }
     $env:VICTORY_GAME_DIR = $s.GameDir
@@ -430,6 +440,7 @@ function Set-Switches($s) {
     if ($s.Textures -eq '2048') { $env:VICTORY_TEXTURE_DROP_MIPS_FLOOR = '2048' }
     if ($s.Reflections -eq 'game') { $env:VICTORY_RAYMISS_KEEP = '1' }
     if ($s.TextureRam -in '2048', '1024') { $env:VICTORY_TEXTURE_RAM_MB = $s.TextureRam }
+    if ($s.Pacing -eq 'smooth') { $env:VICTORY_SUBMIT_FRAMES = '2' }
     # The texture pass's share of a frame (crate::draw::heap_textures: 192 MB and
     # 250 ms a frame on 8 GB cards, three times that while a backlog waits).
     switch ($s.Streaming) {

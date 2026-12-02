@@ -35,7 +35,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | DLSS model | The DLSS preset. Default lets the driver choose. |
 | Frame generation | Shows generated frames between the real ones: smoother motion, the same input delay. **2x** on RTX 40 and 50, **3x and 4x** on RTX 50 only. Needs DLSS on and Windows' *Hardware-accelerated GPU scheduling* on (Settings > Display > Graphics). |
 | Texture streaming | How much of each frame may go to loading textures. **Smooth**: fewest stutters, textures sharpen slowest. **Balanced** (recommended). **Fast loading**: textures arrive sooner, with stutters while many are loading. |
-| Graphics (**Options...**) | The game's own graphics settings (its hidden PC settings, which a console picks for itself) and two of the emulator's, in a window of their own; see below. |
+| Graphics (**Options...**) | The game's own graphics settings (its hidden PC settings, which a console picks for itself) and three of the emulator's, in a window of their own; see below. |
 | Write a log | Saves `logs\game-<date>.log`. Send it with any bug report. |
 | Extra switches | Advanced: `VICTORY_...=value` lines passed to the emulator. |
 
@@ -49,6 +49,7 @@ The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 | Texture size | The largest a texture stays on the card. **1024** (default): fits 8 GB cards, blurrier up close. **2048**: sharper close-ups, more video memory and RAM. |
 | Texture RAM | Once the card's memory is full, textures go to the PC's memory, up to this much. **4 GB** (default). **2 GB** or **1 GB** leave that much more RAM free (the game takes 20-25 GB), but textures then sharpen slower, or stay blurry, while the card is full. |
 | Reflections | **Screen-space only** (default): floors, glass and metal reflect what is on screen. **The game's**: also the sky where its rays find nothing, which shows as white grain without ray-traced structures. |
+| Frame pacing | **Quick** (default): a frame is sent to the card only after the one before is out. **Smoother**: the next frame is sent while the card still runs this one, so the slowest frames come faster (about 120 -> 100 ms walking through the world), but the controls answer one frame later. |
 
 ### Controllers
 

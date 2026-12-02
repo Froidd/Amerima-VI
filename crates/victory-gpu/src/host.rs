@@ -3202,7 +3202,9 @@ fn joins_asked() -> (usize, usize) {
     let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+        // On: `VICTORY_JOIN_PARTS` (8 unless set); off: `VICTORY_JOIN_PARTS_AB` (1 unless set).
+        let [on_parts, off_parts] = [("VICTORY_JOIN_PARTS", 8), ("VICTORY_JOIN_PARTS_AB", 1)].map(|(v, d)| of(v).unwrap_or(d).max(1));
+        return (if on { on_parts } else { off_parts }, lists);
     }
     (parts, lists)
 }
