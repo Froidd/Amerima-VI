@@ -3790,6 +3790,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "diagnostics")]
+mod card_time;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -4423,6 +4425,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    card_time::start(self, list);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -4471,6 +4475,8 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    card_time::middle(self, list);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -4509,6 +4515,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    card_time::end(self, list, true);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -4591,6 +4599,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    card_time::start(self, list);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4614,7 +4624,11 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        card_time::compared(r.shadow.span(), r.span.pieces);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    card_time::end(self, list, false);
                     list.Close()?;
                     list.cast()
                 })()
@@ -4656,6 +4670,8 @@ impl Host {
             return;
         };
         for (check, list) in plan.lists {
+            #[cfg(feature = "diagnostics")]
+            card_time::came_back(&list.1, check);
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
@@ -4755,6 +4771,14 @@ impl Host {
                     })
                     .collect();
                 let fetched = flagged_pieces(&flags);
+                #[cfg(feature = "diagnostics")]
+                for r in plan.ranges.iter().filter(|r| !r.picked && r.compared) {
+                    for p in 0..r.span.pieces {
+                        if differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                            card_time::flagged(r.shadow.span(), r.span.first + p);
+                        }
+                    }
+                }
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
@@ -9155,6 +9179,8 @@ impl Meter {
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        #[cfg(feature = "diagnostics")]
+        card_time::line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
