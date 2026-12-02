@@ -706,6 +706,25 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Of the texture side ([`State::heap_textures`]), nanoseconds since the
+/// last frame line: the queue's bookkeeping before the slots, looks at
+/// uploaded slots again, the mapped and kind checks, making the view,
+/// staging it, the rest; then the slots gone through.
+#[cfg(feature = "diagnostics")]
+pub(crate) static TEXTURE_SPLIT: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// Adds the time since the last mark to a part of [`TEXTURE_SPLIT`].
+#[cfg(feature = "diagnostics")]
+struct Lap(std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Lap {
+    fn at(&mut self, part: usize) {
+        let now = std::time::Instant::now();
+        TEXTURE_SPLIT[part].fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed);
+        self.0 = now;
+    }
+}
 
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
@@ -2764,6 +2783,8 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        #[cfg(feature = "diagnostics")]
+        let mut lap = Lap(std::time::Instant::now());
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2795,6 +2816,8 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
+        #[cfg(feature = "diagnostics")]
+        lap.at(7);
         let mut room = crate::resource::room(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
@@ -2811,27 +2834,39 @@ impl State {
         if room {
             host.texture_slots_room(frame);
         }
+        #[cfg(feature = "diagnostics")]
+        lap.at(8);
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
+        #[cfg(feature = "diagnostics")]
+        lap.at(9);
         let baking = crate::texture::BAKING.get();
         if baking {
             host.texture_slots_bake_written(frame);
         }
         host.texture_slots_short(frame);
+        #[cfg(feature = "diagnostics")]
+        lap.at(10);
         // The slots of textures whose first level with memory (levels on
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
         // has run are made from that.
         host.texture_views_remade();
         host.texture_slots_flip();
+        #[cfg(feature = "diagnostics")]
+        lap.at(11);
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
         if room {
             host.texture_slots_waiting(frame);
         }
+        #[cfg(feature = "diagnostics")]
+        lap.at(12);
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        #[cfg(feature = "diagnostics")]
+        lap.at(13);
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -2849,6 +2884,8 @@ impl State {
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
         Self::card_accounting(heap, host, frame, room);
+        #[cfg(feature = "diagnostics")]
+        lap.at(14);
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -2912,7 +2949,14 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        #[cfg(feature = "diagnostics")]
+        lap.at(0);
         for (index, write) in due {
+            #[cfg(feature = "diagnostics")]
+            {
+                lap.at(5);
+                TEXTURE_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+            }
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
@@ -2945,6 +2989,8 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    lap.at(1);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
@@ -2978,6 +3024,8 @@ impl State {
                     );
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            lap.at(1);
             let mut partly = None;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
@@ -3006,6 +3054,8 @@ impl State {
                     partly = Some(mapped);
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            lap.at(2);
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
@@ -3189,9 +3239,13 @@ impl State {
             {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
+                #[cfg(feature = "diagnostics")]
+                lap.at(3);
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+                #[cfg(feature = "diagnostics")]
+                lap.at(4);
             }
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
@@ -3291,6 +3345,8 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        #[cfg(feature = "diagnostics")]
+        lap.at(5);
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }

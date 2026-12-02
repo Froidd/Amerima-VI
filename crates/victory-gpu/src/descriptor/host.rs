@@ -1019,6 +1019,8 @@ impl QueueLock {
             self.any.store(false, Release);
             std::mem::take(&mut *aside)
         };
+        #[cfg(feature = "diagnostics")]
+        crate::draw::TEXTURE_SPLIT[17].fetch_add(ops.len() as u64, std::sync::atomic::Ordering::Relaxed);
         for op in ops {
             queue.apply(op);
         }
@@ -1091,9 +1093,29 @@ impl TextureQueue {
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
     ///   first 3D frames).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        self.due_census(frame, max).0
+    }
+
+    /// [`TextureQueue::due`] and [`TextureQueue::census`] in one walk of the
+    /// queue. Walked twice, the step took 9.2 ms a frame of the recording
+    /// thread for some 7,000 slots while the world streamed in; once, 6.2
+    /// (run walk1, same-run A/B). Frame times stayed the same: frames
+    /// were not waiting for that thread there.
+    fn due_census(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                c[3] += 1;
+            } else if w.looks > 0 {
+                c[2] += 1;
+            }
+            if w.due > frame {
+                continue;
+            }
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(w.written));
             let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
             class.push((w.written, index, w.write));
         }
@@ -1112,7 +1134,7 @@ impl TextureQueue {
             }
         }
         order.truncate(max);
-        order
+        (order, c)
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1983,8 +2005,22 @@ impl HostHeap {
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         let textures = self.textures.lock();
-        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+        #[cfg(feature = "diagnostics")]
+        let locked = std::time::Instant::now();
+        // `VICTORY_QUEUE_ONE_WALK=0`: walked twice, as before.
+        let (due, census) = if crate::toggled!("VICTORY_QUEUE_ONE_WALK") {
+            textures.due_census(frame, max)
+        } else {
+            (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+        };
+        #[cfg(feature = "diagnostics")]
+        for (part, time) in [(15, locked - began), (16, locked.elapsed())] {
+            crate::draw::TEXTURE_SPLIT[part].fetch_add(time.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        (due, census)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -5676,6 +5712,7 @@ mod tests {
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
         assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        assert_eq!(q.due_census(9, 100), (q.due(9, 100), q.census(9)), "one walk counts as the census does");
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w17 = write(&q, 17);
@@ -5736,6 +5773,7 @@ mod tests {
         assert!(!now.contains(&20) && !now.contains(&21));
         assert!(now.contains(&22) && now.contains(&23));
         assert_eq!(q.census(2)[2], 0, "held slots do not wait for their memory");
+        assert_eq!(q.due_census(2, 100).1, q.census(2));
         // Due again at their frame, in the order they had.
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.

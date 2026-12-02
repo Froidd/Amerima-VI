@@ -7789,6 +7789,35 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    let t: Vec<f64> = crate::draw::TEXTURE_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "textures picked by index per frame: {:.1} ms the queue's bookkeeping, {:.1} looking again at uploaded slots, {:.1} mapped and \
+         kind checks, {:.1} making views, {:.1} staging, {:.1} the rest; {:.0} slots gone through",
+        t[0] / 1e6,
+        t[1] / 1e6,
+        t[2] / 1e6,
+        t[3] / 1e6,
+        t[4] / 1e6,
+        t[5] / 1e6,
+        t[6],
+    );
+    tracing::info!(
+        "the queue's bookkeeping per frame: {:.1} ms the card's budget, {:.1} room and held slots back, {:.1} remapped and \
+         written memory, {:.1} short fills, {:.1} remade views and flips, {:.1} waiting levels, {:.1} the due slots and census, \
+         {:.1} card accounting, {:.1} after it; of the due slots {:.1} ms taking the queue's lock, {:.1} picking them;          {:.0} slot writes noted aside put in",
+        t[7] / 1e6,
+        t[8] / 1e6,
+        t[9] / 1e6,
+        t[10] / 1e6,
+        t[11] / 1e6,
+        t[12] / 1e6,
+        t[13] / 1e6,
+        t[14] / 1e6,
+        t[0] / 1e6,
+        t[15] / 1e6,
+        t[16] / 1e6,
+        t[17],
+    );
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
