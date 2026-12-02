@@ -1,5 +1,5 @@
 # Fills the caches a first start would otherwise fill behind a black screen, with
-# progress (README.md, "Before the first run"). Both steps can be stopped and go on later.
+# progress (docs/README-7900xtx.md, "Before the first run"). Both steps can be stopped and go on later.
 #   scripts\warm.ps1 [-GameDir <dump folder>] [-Build release|diag] [-Jobs 4]
 # 1. `victory shaders`: every shader of the dump translated into the cache (25,756 in
 #    6.3 min on an i5-12400F with 4 workers).
@@ -14,7 +14,7 @@ param(
     [int]$Jobs = 4
 )
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (docs/README-7900xtx.md)."; return }
 if (-not $GameDir -or -not (Test-Path (Join-Path $GameDir 'game_scarlett_master.exe'))) {
     Write-Host 'Give -GameDir or set VICTORY_GAME_DIR to the folder with game_scarlett_master.exe.'; return
 }

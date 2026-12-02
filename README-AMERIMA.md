@@ -12,16 +12,22 @@ the game; none of it is in this repository.
 
 ## First time
 
-1. Get the code: `git clone https://github.com/froidd/Amerima-VI` then
-   `cd Amerima-VI` and `git checkout nvidia-lowmem`.
+1. Get the code: `git clone https://github.com/Froidd/Amerima-VI` then
+   `cd Amerima-VI` (the `main` branch). From a package instead, skip this
+   step and step 3.
 2. Double click **Launch-AMERIMA.cmd**.
 3. Press **Build** and wait until the window says `Finished` (the first build
    takes a while).
 4. Press **Get DLSS files** (NVIDIA Streamline, about 1 GB).
 5. Pick the game folder with **Browse...**.
-6. Optional, once: **Prepare shaders** translates all the game's shaders ahead
-   of time, so the first minutes in the world stutter less.
+6. Once: **Prepare shaders** translates all the game's shaders ahead of time.
+   Without it the first minutes in the world run at a few FPS with parts of
+   it missing, while the shaders are made.
 7. Press **PLAY**.
+
+The game takes 20-27 GB of memory: with 32 GB of RAM, let Windows manage the
+page file (System > Advanced system settings > Performance > Advanced >
+Virtual memory), or a small page file ends it.
 
 The launcher remembers your settings (`%APPDATA%\AMERIMA-VI\launcher.json`).
 
@@ -74,13 +80,18 @@ switches starts it fullscreen.
 |---|---|---|---|
 | RTX 20 | should run | yes | no |
 | RTX 30 | should run | yes | no |
-| RTX 40 | runs (tested: RTX 4060) | yes | 2x |
+| RTX 40 | runs (tested: RTX 4060, RTX 4070 Ti) | yes | 2x |
 | RTX 50 | should run | yes | 2x, 3x, 4x |
 
-Only the RTX 4060 has been tested. The profiles are tuned for 8 GB of video
-memory and a six-core CPU; other PCs may want other settings.
+The profiles are tuned for 8 GB of video memory and a six-core CPU; other PCs
+may want other settings.
 
 ## Updating
 
 Press **Build** again: it runs `git pull` and builds. After an update that
-changes the shader translator, **Prepare shaders** once more.
+changes the shader translator, **Prepare shaders** once more (the update of
+2026-12-02 does).
+
+On 2026-12-02 `main` was replaced by this branch's history (the old one is
+`main-before-overwrite-2026-12-02`): a clone from before then cannot pull. Run
+`git fetch` and `git reset --hard origin/main` once (this drops local changes).
