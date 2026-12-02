@@ -618,7 +618,15 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    // Never over the file this run has mapped: on an RTX 4070 Ti the device
+    // went twice within seconds of a save renamed over it, a trim and a load,
+    // with the handle kept open and no page reading zeros. The new library
+    // waits beside it and takes its place at the next start ([`Blob::of`]).
+    let library_written = match bytes {
+        0 => Ok(()),
+        _ if VIEW[0].load(Ordering::Relaxed) != 0 => std::fs::rename(&tmp, dir.join(NEXT_FILE)),
+        _ => replace_library(dir, &tmp),
+    };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
